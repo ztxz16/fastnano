@@ -1,0 +1,50 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+namespace nano95 {
+struct Config {
+    const char *directory = nullptr;
+    int device = 0, maxTokens = 8192, batch = 1;
+    int slots = 512, residentTokens = 0, prefillTokens = 4096;
+    size_t budget = 0, hostBytes = SIZE_MAX;
+    bool prefix = false;
+    int records = 0;
+    size_t prefixBytes = 0;
+    int pipeline = -1, mtp = 0, tensor = -1, backend = 0; // auto, P2P, NCCL
+    int readers = 24;
+    uint64_t seed = 0;
+    int visionRows = 0;
+};
+struct Sampling {
+    float temperature = 0;
+    int topK = 0;
+    float topP = 1;
+};
+struct Stats {
+    uint64_t hits, misses, gpuBytes, hostBytes, slots, reused, baseSlots, elastic, backend;
+};
+struct DraftStats {
+    uint64_t drafted, accepted, batches[4][4]; // [batch-1][draft width], 0 is ordinary decode
+};
+class Nano;
+Nano *open(const Config &);
+void close(Nano *);
+void warm(Nano *);
+void release(Nano *, int lane);
+// Prefer a free lane with a matching device snapshot. Does not reserve the lane.
+int idleLane(Nano *, const int *ids, int count);
+Stats stats(Nano *);
+DraftStats draftStats(Nano *);
+// Negative token -(i+1) reads row i of the device image embeddings.
+int step(Nano *, int lane, const int *ids = nullptr, int count = 1, bool fresh = false,
+         const Sampling *sampling = nullptr, const void *images = nullptr, int imageRows = 0,
+         float *logits = nullptr, unsigned short *trace = nullptr);
+// Lanes must be unique, ascending, active. Output is request-major (stride width+1).
+void batch(Nano *, int count, const int *lanes, int *out, const Sampling *sampling = nullptr);
+int speculate(Nano *, int count, const int *lanes, int limit, float minP, int *out, int *counts,
+              const Sampling *sampling = nullptr);
+void seal();
+void unseal();
+bool sealed();
+} // namespace nano95

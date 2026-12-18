@@ -1,0 +1,25 @@
+#pragma once
+#include <cstddef>
+#include <string_view>
+
+namespace nano95 {
+inline constexpr std::string_view Pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+constexpr int Vocab = 262144;
+constexpr int Hidden = 3072, Streams = 3;
+constexpr int Heads = 24, K = 128, V = 64, Steps = 3;
+constexpr int Q = Heads * K, Keys = Steps * Q, Values = Steps * Heads * V;
+constexpr int Conv = Q + Keys + Values, Gated = Conv + Heads * V;
+constexpr int GDP = Gated + Heads * (1 + Steps);
+constexpr int AttnHeads = 16, Head = 256, Index = 128, Top = 2048;
+constexpr int Queries = AttnHeads * Head, QKV = Queries + 2 * Head;
+constexpr int CacheRow = 2 * Head + Index;
+constexpr int Sparse = QKV + Index * 5 + 4;
+constexpr int Latent = 768, Experts = 512, Selected = 10, ExpertDim = 4096, DenseDim = 12288;
+constexpr int Splits = 32, Tile = Top / Splits;
+constexpr int ProjectionRows = 64;
+constexpr int MaxPrefill = 4096;
+static_assert(MaxPrefill * Heads * V <= ProjectionRows * AttnHeads * Splits * (Head + 2));
+constexpr size_t MatrixSize = ExpertDim * Latent;
+constexpr size_t ExpertBytes = MatrixSize + MatrixSize / 16;
+constexpr float Eps = 1.0e-5f;
+}

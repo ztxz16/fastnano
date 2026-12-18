@@ -1,0 +1,6 @@
+/build*/
+/out/
+*.log
+*.nsys-rep
+*.safetensors
+*.bin
