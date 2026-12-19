@@ -56,13 +56,13 @@ struct Blas {
     // may see extra rows. Routing, position updates and KV use the true n.
     using Key = std::tuple<uintptr_t,uintptr_t,uintptr_t,int>;
     std::map<Key,Op> ops;
-    int capacity=0;
+    int capacity=0, chunk=0;
     cudaStream_t main=nullptr;
     bool planning=false, planBatch=false;
     int bucket(int n) const {
         if(n<=4) return n;
         if(n>32 && n<64) return 63; // Preserve the sub-64 BF16 path.
-        int unit=n<=32 ? 8 : n<=128 ? 32 : n<=512 ? 64 : n<=1024 ? 128 : 256;
+        int unit=n<=32 ? 8 : n<=128 ? 32 : n<=512 ? 64 : n<=1024 ? 128 : n<=MaxPrefill ? 256 : 1024;
         return std::min((n+unit-1)/unit*unit,capacity);
     }
     template<class F>
@@ -97,29 +97,35 @@ struct Blas {
     cudaEvent_t ready = nullptr, done = nullptr;
     BF *gdpScratch = nullptr;
 
-    // The BF16 copies are needed by Decode. Allocate optional dense
-    // copies only after the full KV and expert pools have been reserved.
+    // BF16 remains available for short tails and cuBLASLt plan misses.
+    // Both Prefill and Decode read the packed weights when available.
 #if CUDART_VERSION >= 12080
     nano_lt::State lt;
     unsigned char *input8 = nullptr;
     void *workspace = nullptr;
     static constexpr size_t workspaceBytes = 32ull << 20;
 #endif
+    template<class Fn>
+    static void denseMatrices(std::vector<Layer> &layers, Fn visit) {
+        for (Layer &l : layers) {
+            if (!l.state) visit(l.out8, l.output, Hidden, Queries);
+            if (l.up) {
+                int d = l.gateDown ? ExpertDim : DenseDim;
+                visit(l.up8, l.up, d, Hidden);
+                visit(l.down8, l.down, Hidden, d);
+            }
+        }
+    }
+
+    static size_t denseBytes(std::vector<Layer> &layers, int chunk) {
+        size_t bytes = packedBytes(chunk, DenseDim);
+        denseMatrices(layers, [&](unsigned char *&, const BF *, int rows, int k) { bytes += packedBytes(rows, k); });
+        return bytes;
+    }
+
     void prepareDense(Storage &gpu, std::vector<Layer> &layers, int chunk) {
 #if CUDART_VERSION >= 12080
-        // Use the same matrix list for sizing and packing the contiguous pool.
-        auto matrices = [&](auto visit) {
-            for (Layer &l : layers) {
-                if (!l.state) visit(l.out8, l.output, Hidden, Queries);
-                if (l.up) {
-                    int d = l.gateDown ? ExpertDim : DenseDim;
-                    visit(l.up8, l.up, d, Hidden);
-                    visit(l.down8, l.down, Hidden, d);
-                }
-            }
-        };
-        size_t bytes = packedBytes(chunk, DenseDim);
-        matrices([&](unsigned char *&, const BF *, int rows, int k) { bytes += packedBytes(rows, k); });
+        size_t bytes = denseBytes(layers, chunk);
         size_t free, total;
         check(cudaMemGetInfo(&free, &total));
         if (free < bytes + workspaceBytes + (1ull << 30) ||
@@ -127,7 +133,7 @@ struct Blas {
         workspace = gpu.make<unsigned char>(workspaceBytes);
         input8 = gpu.make<unsigned char>(bytes);
         auto *next = input8 + packedBytes(chunk, DenseDim);
-        matrices([&](unsigned char *&dst, const BF *src, int rows, int k) {
+        denseMatrices(layers, [&](unsigned char *&dst, const BF *src, int rows, int k) {
             dst = next;
             next += packedBytes(rows, k);
             PackDense<<<(rows * k / 8 + 255) / 256, 256>>>(src, dst, rows, k);
@@ -172,9 +178,10 @@ struct Blas {
         if (handle) cublasDestroy(handle);
     }
 
-    void init(cudaStream_t s, Storage &gpu, int chunk) {
+    void init(cudaStream_t s, Storage &gpu, int rows, int limit) {
         main=s;
-        capacity=chunk;
+        capacity=rows;
+        chunk=limit;
         constexpr size_t bytes = 32ull << 20;
         void *work = gpu.make<unsigned char>(bytes);
         require(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS &&
@@ -281,7 +288,8 @@ inline void denseRows(Blas &blas, Work w, int n, int rows, int k, BF *weight, BF
     // the largest dense input and output, including GEMM bucket padding.
     static_assert(GDP >= Hidden + DenseDim && DenseDim >= Queries && DenseDim >= ExpertDim);
     auto *temp = w.projected + blas.capacity * k;
-    if (blas.planning && blas.planBatch && n <= Top) project(n, w.projected, temp);
+    if (blas.planning && n > blas.chunk) return;
+    if (blas.planning && blas.planBatch) project(n, w.projected, temp);
     if (batch) projectSpans(*batch, src, k, out, rows, w.projected, temp, s, project);
     else project(n, src, out);
 }
@@ -297,15 +305,29 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             blas.gemm(m, Latent, Hidden, l.gateDown + Experts * Hidden, in, out, 2 * Hidden);
         };
         auto *temp = reinterpret_cast<BF *>(w.parts);
-        if (blas.planning && blas.planBatch && n <= Top) {
+        if (blas.planning && blas.planBatch && n <= blas.chunk) {
             gate(n, w.projected, w.parts);
             down(n, w.projected, temp);
         }
-        if (batch) projectSpans(*batch, w.shortcut, 2 * Hidden, w.router, Experts, w.projected, w.parts, s, gate);
-        else gate(n, w.shortcut, w.router);
-        if (batch)
-            projectSpans(*batch, w.shortcut, 2 * Hidden, w.latent, Latent, w.projected, temp, s, down);
-        else down(n, w.shortcut, w.latent);
+        if (batch) {
+            // The gate and latent projections share one input. Reuse both
+            // the staged rows and the output workspace in stream order.
+            for (int j = 0; j < batch->size; ++j) {
+                const auto &span = batch->spans[j];
+                Work row = span.view(w);
+                check(cudaMemcpyAsync(w.projected, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
+                                      cudaMemcpyDeviceToDevice, s));
+                gate(span.count, w.projected, w.parts);
+                check(cudaMemcpyAsync(row.router, w.parts, span.count * Experts * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, s));
+                down(span.count, w.projected, temp);
+                check(cudaMemcpyAsync(row.latent, temp, span.count * Latent * sizeof(BF),
+                                      cudaMemcpyDeviceToDevice, s));
+            }
+        } else {
+            gate(n, w.shortcut, w.router);
+            down(n, w.shortcut, w.latent);
+        }
     }
     if (l.state) {
         auto project = [&](int m, BF *in, BF *out) { blas.gemm(m, GDP, Hidden, l.project, in, out); };
@@ -342,7 +364,9 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                 PrepareGDP<<<dim3(Heads, count), 32 * (Steps + 1), 0, s>>>(part, local);
                 AdvanceHistory<<<(Conv + 255) / 256, 256, 0, s>>>(part, local, count);
             }
-            RecurrentGDP<<<dim3(Heads, V / RowsPerBlock, lanes), RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
+            dim3 grid(Heads, V / RowsPerBlock, lanes);
+            if (lanes == 4) RecurrentGDP<1><<<grid, RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
+            else RecurrentGDP<<<grid, RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
             NormalizeHeads<true><<<dim3(Heads / 4, n), 128, 0, s>>>(w, l.oNorm);
         }
         auto output = [&](int m, BF *in, BF *out) {
@@ -359,29 +383,40 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
         if (batch && batch->small)
             projectSpans(*batch, w.input, Hidden, w.projected, GDP, w.sharedUp, w.expertUp, s, qkv);
         else qkv(n, w.input, w.projected);
-        // Short prompts do not query the sparse index, but the keys must
-        // still match single-lane Prefill when Decode later crosses Top.
+        // Short prompts only need the index keys. Longer spans query
+        // their own index with the same projections as standalone Prefill.
         constexpr int key = QKV + 4 * Index;
+        auto queries = [&](int m, BF *in, BF *out) {
+            blas.gemm(m, 4 * Index, Hidden, l.project + QKV * Hidden, in, out + QKV, Hidden, GDP);
+        };
         auto keys = [&](int m, BF *in, BF *out) {
             blas.gemm(m, Index + 4, Hidden, l.project + key * Hidden, in + Hidden,
                       out + key, 2 * Hidden, GDP);
         };
         static_assert(DenseDim >= 2 * Hidden && Selected * ExpertDim >= GDP);
-        if (blas.planning && blas.planBatch && n <= Top) keys(n, w.sharedUp, w.expertUp);
+        if (blas.planning && blas.planBatch && n <= blas.chunk) {
+            if (n > Top) queries(n, w.sharedUp, w.expertUp);
+            keys(n, w.sharedUp, w.expertUp);
+        }
         if (batch) {
             for (int j = 0; j < batch->size; ++j) {
                 const auto &span = batch->spans[j];
                 Work row = span.view(w);
+                if (span.count > Top) {
+                    check(cudaMemcpyAsync(w.sharedUp, row.indexQ, span.count * Hidden * sizeof(BF),
+                                          cudaMemcpyDeviceToDevice, s));
+                    queries(span.count, w.sharedUp, w.expertUp);
+                }
                 check(cudaMemcpyAsync(w.sharedUp, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
                                       cudaMemcpyDeviceToDevice, s));
                 keys(span.count, w.sharedUp, w.expertUp);
-                check(cudaMemcpy2DAsync(row.projected + key, GDP * sizeof(BF), w.expertUp + key, GDP * sizeof(BF),
-                                        (Index + 4) * sizeof(BF), span.count, cudaMemcpyDeviceToDevice, s));
+                int begin = span.count > Top ? QKV : key;
+                check(cudaMemcpy2DAsync(row.projected + begin, GDP * sizeof(BF), w.expertUp + begin, GDP * sizeof(BF),
+                                        (Sparse - begin) * sizeof(BF), span.count, cudaMemcpyDeviceToDevice, s));
                 sparseAttention(row, span.layers[layer], span.count, span.count, s, true);
             }
         } else {
-            blas.gemm(n, 4 * Index, Hidden, l.project + QKV * Hidden, w.indexQ,
-                      w.projected + QKV, Hidden, GDP);
+            queries(n, w.indexQ, w.projected);
             keys(n, w.shortcut, w.projected);
             if (!blas.planning) sparseAttention(w, l, n, end, s, true);
         }

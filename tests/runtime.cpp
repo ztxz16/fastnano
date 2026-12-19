@@ -12,6 +12,49 @@ static void expect(bool ok,const char *msg) {
     if(!ok) { fprintf(stderr, "FAIL %s\n",msg); std::_Exit(2); }
 }
 
+static void checkSlices(Nano *m,int *ids,bool prefix,bool mtp) {
+    // A mostly high-rank prompt exercises the draft candidate list. Use
+    // different token prefixes for the reference and the in-flight lanes.
+    for(int i=0;i<4096;++i) ids[i]=34000+(i*67)%217000;
+    constexpr int len=3703;
+    int expected[33];
+    expected[0]=step(m,3,ids+19,len,true);
+    for(int i=1;i<33;++i) expected[i]=step(m,3);
+    release(m,3);
+    // Evict the device checkpoint and the reference from the 90 MiB LRU.
+    step(m,3,ids+90,len,true);
+    release(m,3);
+    Prompt cancel{ids+3,len,{},3};
+    expect(!prefillSlice(m,cancel),"suspend incoming prompt");
+    release(m,3);
+    int lanes[]={0,1,2},out[16],sizes[4];
+    for(int i:lanes) step(m,i,ids+80+i,281+i,true);
+    expect(idleLane(m,ids,0)==3,"cancel incoming prompt");
+    Prompt incoming{ids+19,len,{},3};
+    int yields=0;
+    while(!prefillSlice(m,incoming)) {
+        expect(idleLane(m,nullptr,0)==-1,"paused lane not idle");
+        if(mtp) {
+            int n=yields==1?1:3;
+            int width=speculate(m,n,lanes,3,yields==0?0:-1,out,sizes);
+            expect(width==(yields==0?3:0),"preserve fixed drafts and bound interleaved auto decode");
+            if(!width) for(int j=0;j<n;++j) expect(sizes[j]==1,"one committed token per active lane");
+        } else batch(m,3,lanes,out);
+        ++yields;
+    }
+    expect(yields>=2 && !incoming.reused,"long prefill must yield");
+    int actual[33]={incoming.token};
+    for(int i=1;i<33;++i) actual[i]=step(m,3);
+    for(int i=0;i<4;++i) release(m,i);
+    if(prefix) {
+        Prompt hit{incoming.ids,len,{},3};
+        expect(prefillSlice(m,hit) && hit.reused==(len-1)/64*64 && hit.token==actual[0],"sliced prefix hit");
+        release(m,3);
+    }
+    expect(std::equal(actual,actual+33,expected),"sliced prefill continuation");
+    puts("PASS prefill interleaved with decode and cancellation");
+}
+
 static void checkPrefill(Nano *m,const int *ids,bool prefix,bool mtp) {
     int lanes[]={0,1,2,3}, out[16], counts[4];
     // Uneven spans exercise scratch reuse, prefix tails and shifted draft KV.
@@ -49,8 +92,8 @@ static void checkPrefill(Nano *m,const int *ids,bool prefix,bool mtp) {
         }
     }
     for(int i:lanes) release(m,i);
-    Prompt pair[]={{ids+63,1536},{ids+74,1536,{.8f,1,.9f}},{ids+80,1536}};
-    expect(prefill(m,pair,3)==2 && pair[2].lane==-1,"leave excess prompts pending");
+    Prompt pair[]={{ids+63,1536},{ids+74,1536,{.8f,1,.9f}},{ids+80,97}};
+    expect(prefill(m,pair,3)==2 && pair[2].lane==-1,"leave incompatible prompts pending");
     for(int i=0;i<2;++i) release(m,pair[i].lane);
     if(prefix) {
         Prompt hit[]={{ids+74,1536},{ids+80,1536}};
@@ -111,6 +154,10 @@ int main(int argc,char **argv) try {
     seal();
     if(is("packed") || is("mtp") || is("plain") || is("nccl") || is("cold"))
         checkPrefill(m,prompt.data(),c.prefix,c.mtp);
+    if(is("packed") || is("mtp") || is("plain")) {
+        checkSlices(m,prompt.data(),c.prefix,c.mtp);
+        for(int i=0;i<c.maxTokens;++i) prompt[i]=1000+i%1000;
+    }
     if(is("packed")) { unseal(); return 0; }
     int lanes[]={0,1,2,3},out[16]{},sizes[4]{};
     Sampling cfg[]={{},{.7f,1,.9f},{.8f,20,.95f},{1.f,0,.9f}};

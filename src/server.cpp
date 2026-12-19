@@ -107,7 +107,7 @@ struct Call {
     View name,args;
 };
 enum class Mode {Content,Think,Name,Args};
-enum class Phase {Idle,Read,Ready,Generate,Write};
+enum class Phase {Idle,Read,Received,Ready,Prefill,Generate,Write};
 struct Client {
     int fd=-1;
     Phase phase=Phase::Idle;
@@ -408,7 +408,7 @@ struct Service {
         return c.limit>0 && c.limit<=room && c.calls.ok;
     }
     void disconnect(Client &c) {
-        if(c.phase==Phase::Generate) release(model,c.lane);
+        if(c.phase==Phase::Generate || c.phase==Phase::Prefill) release(model,c.lane);
         if(c.fd>=0) ::close(c.fd);
         c.fd=-1;c.phase=Phase::Idle;
     }
@@ -509,33 +509,50 @@ struct Service {
         // The vision tower reuses one device feature buffer. Consume it
         // before parsing another image, but collect text through this poll.
         if(!c.images) {c.phase=Phase::Ready;return;}
-        c.lane=idleLane(model,nullptr,0);
-        if(c.lane<0) return c.bad();
+        Prompt p{c.ids.data(),int(c.ids.size()),c.sample,idleLane(model,nullptr,0)};
+        if(p.lane<0) return c.bad();
+        p.token=step(model,p.lane,p.ids,p.count,true,c.sample.temperature?&c.sample:nullptr,
+                     features(vision),c.images);
+        p.reused=stats(model).reused;
+        started(c,p);
+    }
+    void started(Client &c,const Prompt &p) {
+        c.lane=p.lane;
+        c.reused=p.reused;
         if(c.stream) {c.output.add(sse);c.delta(opt.name,"role","assistant");}
         owner[c.lane]=&c;
         c.phase=Phase::Generate;
-        int id=step(model,c.lane,c.ids.data(),int(c.ids.size()),true,c.sample.temperature?&c.sample:nullptr,
-                    features(vision),c.images);
-        c.reused=stats(model).reused;
-        acceptToken(c,id);
+        acceptToken(c,p.token);
+        if(c.output.n) flush(c);
+    }
+    void advancePrefill(Client &c) {
+        Prompt p{c.ids.data(),int(c.ids.size()),c.sample,c.phase==Phase::Prefill?c.lane:-1};
+        if(prefillSlice(model,p)) started(c,p);
+        else {
+            c.lane=p.lane;
+            c.phase=Phase::Prefill;
+        }
     }
     void startReady() {
+        // Only Decode may borrow the workspace while a prompt is suspended.
+        // Defer image encoding too, as the vision tower has one feature buffer.
+        for(auto &c:clients) if(c.phase==Phase::Prefill) return advancePrefill(c);
+        for(auto &c:clients) if(c.phase==Phase::Received) start(c);
+        bool busy=false;
+        Client *oldest=nullptr;
+        for(auto &c:clients) {
+            busy|=c.phase==Phase::Generate && !c.output.n;
+            if(c.phase==Phase::Ready && (!oldest || c.serial<oldest->serial)) oldest=&c;
+        }
+        if(!oldest) return;
+        if(busy) return advancePrefill(*oldest);
         Client *pending[4];
         Prompt prompts[4];
         int n=0;
         auto submit=[&] {
             for(int i=0;i<n;) {
-                int started=prefill(model,prompts+i,n-i);
-                for(int j=0;j<started;++j,++i) {
-                    auto &c=*pending[i];
-                    c.lane=prompts[i].lane;
-                    c.reused=prompts[i].reused;
-                    if(c.stream) {c.output.add(sse);c.delta(opt.name,"role","assistant");}
-                    owner[c.lane]=&c;
-                    c.phase=Phase::Generate;
-                    acceptToken(c,prompts[i].token);
-                    if(c.output.n) flush(c);
-                }
+                int count=prefill(model,prompts+i,n-i);
+                for(int j=0;j<count;++j,++i) started(*pending[i],prompts[i]);
             }
             n=0;
         };
@@ -587,14 +604,15 @@ struct Service {
             if(!c.size || c.size>buf.cap-c.body) return c.bad();
         }
         if(buf.n>c.body+c.size) return c.bad();
-        if(buf.n==c.body+c.size) start(c);
+        if(buf.n==c.body+c.size) c.phase=Phase::Received;
     }
     void loop() {
         while(!ending) {
             bool hungry=false,idle=false;
             for(auto &c:clients) {
                 idle|=c.phase==Phase::Idle;
-                hungry|=c.phase==Phase::Generate && c.output.n==0;
+                hungry|=c.phase==Phase::Received || c.phase==Phase::Ready || c.phase==Phase::Prefill ||
+                        (c.phase==Phase::Generate && c.output.n==0);
                 short events=POLLRDHUP | (c.phase==Phase::Read?POLLIN:0);
                 if(c.output.n>c.sent) events|=POLLOUT;
                 fds[c.slot+1]={c.fd,events,0};

@@ -50,6 +50,10 @@ int step(Nano *, int lane, const int *ids = nullptr, int count = 1, bool fresh =
 // Start a compatible prefix of 1-4 text requests. Returns the number started.
 // Each completed entry receives its lane, first token and prefix hit length.
 int prefill(Nano *, Prompt *prompts, int count);
+// Allow Decode between groups of layers of one incoming prompt. On false,
+// keep the prompt unchanged and resume it before starting any other Prefill.
+// release(m, prompt.lane) cancels a suspended prompt.
+bool prefillSlice(Nano *, Prompt &prompt);
 // Lanes must be unique, ascending, active. Output is request-major (stride width+1).
 void batch(Nano *, int count, const int *lanes, int *out, const Sampling *sampling = nullptr);
 int speculate(Nano *, int count, const int *lanes, int limit, float minP, int *out, int *counts,

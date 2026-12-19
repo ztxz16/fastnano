@@ -523,30 +523,36 @@ struct GdpBatch {
     struct Span { float *state; int first, count; } spans[4];
 };
 
-__global__ void RecurrentGDP(Work w, Layer l, int count, GdpBatch batch = {}) {
+template<int Ahead = 2>
+__global__ void RecurrentGDP(const __grid_constant__ Work w, const __grid_constant__ Layer l, int count,
+                             const __grid_constant__ GdpBatch batch = {}) {
+    // Keep the large argument structs in parameter memory. Mutating the
+    // per-lane pointers in those structs forces a local copy per thread.
+    auto *stateBase = l.state;
+    auto *output = w.parts;
     auto *inputs = reinterpret_cast<const GdpInputs *>(w.expertUp);
     if (gridDim.z > 1) {
         auto span = batch.spans[blockIdx.z];
-        l.state = span.state;
+        stateBase = span.state;
         inputs += span.first * Heads;
-        w.parts += span.first * Heads * V;
+        output += span.first * Heads * V;
         count = span.count;
     }
     int h = blockIdx.x, r = blockIdx.y * RowsPerBlock + threadIdx.x / GdpLanes;
     int lane = threadIdx.x % GdpLanes;
-    float4 *base = reinterpret_cast<float4 *>(l.state + (h * V + r) * K) + lane;
+    float4 *base = reinterpret_cast<float4 *>(stateBase + (h * V + r) * K) + lane;
     float4 state[GdpGroups];
     #pragma unroll
     for (int i = 0; i < GdpGroups; ++i) state[i] = base[i * GdpLanes];
     const auto *seq = inputs + h * count;
-    GdpRow next[2];
+    GdpRow next[Ahead];
     next[0].load(seq[0], lane, r);
-    next[1].load(seq[min(1, count - 1)], lane, r);
+    if constexpr (Ahead == 2) next[1].load(seq[min(1, count - 1)], lane, r);
     #pragma unroll 2
     for (int token = 0; token < count; ++token) {
         GdpRow cur = next[0];
-        next[0] = next[1];
-        next[1].load(seq[min(token + 2, count - 1)], lane, r);
+        if constexpr (Ahead == 2) next[0] = next[1];
+        next[Ahead - 1].load(seq[min(token + Ahead, count - 1)], lane, r);
         #pragma unroll
         for (auto &v : state) {
             v.x *= cur.factors.w;
@@ -569,7 +575,7 @@ __global__ void RecurrentGDP(Work w, Layer l, int count, GdpBatch batch = {}) {
             #pragma unroll
             for (int d = GdpLanes / 2; d; d >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, d);
             if (j == Steps) {
-                if (!lane) w.parts[(token * Heads + h) * V + r] = rounded(dot);
+                if (!lane) output[(token * Heads + h) * V + r] = rounded(dot);
             } else {
                 float beta = j == 0 ? cur.factors.x : j == 1 ? cur.factors.y : cur.factors.z;
                 float delta = (cur.values[j] - dot) * beta;

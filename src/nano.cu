@@ -142,6 +142,14 @@ struct BatchCost {
     }
 };
 
+struct WorkspaceSize {
+    size_t bytes = 0;
+    template<class T> T *make(size_t count) {
+        bytes += sizeof(T) * count;
+        return nullptr;
+    }
+};
+
 class Nano {
     std::unique_ptr<TensorParallel> tp;
     int rank = 0;
@@ -153,6 +161,10 @@ class Nano {
     DraftStats counters{};
     std::map<uint64_t, Graph> batchGraphs;
     BF *debug = nullptr;
+    // A decode round can overwrite at most 4 lanes x (3 drafts + 1) rows.
+    static constexpr int DecodeRows = 4 * (3 + 1);
+    BF *paused = nullptr;
+    int pausedLane = -1, nextLayer = 0;
     int *batchChoices = nullptr;
     BF *wire = nullptr;
     Connection previous{};
@@ -416,8 +428,24 @@ class Nano {
         }
     }
 
+    // Save only the rows that Decode can overwrite. The remaining rows
+    // stay in place. No intermediate rounding or change of GEMM shape.
+    void preserve(bool save) {
+        BF *ptr = paused;
+        auto transfer = [&](BF *data, int streams) {
+            int count = DecodeRows * streams * Hidden;
+            check(cudaMemcpyAsync(save ? ptr : data, save ? data : ptr,
+                                  count * sizeof(BF), cudaMemcpyDeviceToDevice, stream.handle));
+            ptr += count;
+        };
+        transfer(w.residual, Streams);
+        transfer(w.update, 1);
+        transfer(w.extra, 1);
+    }
+
     void body(int n, int end, BF *trace, bool withHead = true, bool verify = false,
-              const Lanes *lanes = nullptr, const PrefillBatch *packed = nullptr) {
+              const Lanes *lanes = nullptr, const PrefillBatch *packed = nullptr,
+              size_t first = 0, size_t stop = SIZE_MAX) {
         dim3 rows(1, 1, n);
         cudaStream_t s = stream.handle;
         Connection prev = previous;
@@ -429,7 +457,17 @@ class Nano {
         const BF *lastResidual = trace ? w.residual + (n - 1) * Streams * Hidden : nullptr;
         bool extra = rank == 2;
         if (rank == 2) PipelineBoundary<false><<<dim3(Boundary / 256, n), 256, 0, s>>>(w, wire);
-        for (size_t i = 0; i < layers.size(); ++i) {
+        if (first) {
+            const auto &l = layers[first - 1];
+            prev = l.up ? l.ffn : l.mixer;
+            extra = l.gateDown != nullptr;
+            preserve(false);
+        }
+        for (size_t i = first; i < layers.size(); ++i) {
+            if (i == stop) {
+                preserve(true);
+                return;
+            }
             const auto &l = layers[i];
             bool moe = l.gateDown != nullptr;
             if (i == 0 && packed) {
@@ -690,39 +728,7 @@ public:
         // Keep the original workspace for tight budgets and small sessions.
         chunk = budget || expertSlots < Experts ? ProjectionRows :
                 std::clamp(capacity / ProjectionRows * ProjectionRows, ProjectionRows, kv.prefillTokens);
-        int maxRoutes = chunk * Selected;
-        if (rank) wire = gpu.make<BF>(chunk * Boundary);
-        w.jobs = gpu.make<Job>(maxJobs(maxRoutes));
-        w.numJobs = gpu.make<int>(1);
-        w.images = gpu.make<const BF *>(1);
-        w.routes = gpu.make<int>(maxRoutes);
-        w.order = gpu.make<int>(maxRoutes);
-        if (budget || tp || expertSlots < Experts) w.sorted = gpu.make<int>(maxRoutes);
-        w.indices = gpu.make<int>(chunk * Top);
-        w.residual = gpu.make<BF>(chunk * Streams * Hidden);
-        w.input = gpu.make<BF>(chunk * Hidden);
-        w.shortcut = gpu.make<BF>(chunk * 2 * Hidden);
-        w.indexQ = gpu.make<BF>(chunk * Hidden);
-        w.projected = gpu.make<BF>(chunk * GDP);
-        w.mix = gpu.make<BF>(chunk * Queries);
-        w.update = gpu.make<BF>(chunk * Hidden);
-        w.extra = gpu.make<BF>(chunk * Hidden);
-        w.latent = gpu.make<BF>(chunk * Latent);
-        w.expertUp = gpu.make<BF>(chunk * Selected * ExpertDim);
-        w.expertDown = gpu.make<BF>(chunk * Selected * Latent);
-        w.sharedUp = gpu.make<BF>(chunk * DenseDim);
-        w.router = gpu.make<float>(chunk * Experts);
-        w.weights = gpu.make<float>(chunk * Selected);
-        w.scores = gpu.make<unsigned>(size_t(capacity) * ProjectionRows);
-        w.parts = gpu.make<float>(ProjectionRows * AttnHeads * Splits * (Head + 2));
-        w.logits = gpu.make<float>(Vocab * (1 + depth) * std::min(batch, 4));
-        if (batch > 1) batchChoices = gpu.make<int>(4);
-        w.capacity = capacity;
-        blas.init(stream.handle,gpu,chunk);
-        if (!tp && !budget && expertSlots == Experts)
-            blas.overlap(gpu.make<BF>(chunk * Heads * sizeof(GdpInputs) / sizeof(BF)));
         kvBytes = (layers.size() - recurrent) * 2 * Head * sizeof(BF);
-        if (tp) tp->init(ckpt, chunk, budget, gpu);
         slotBytes = moeLayers * (tp ? sizeof(Shard) : ExpertBytes);
         size_t kvPool = batch * size_t(hot) * kvBytes;
         for (int i = 0; i < batch; ++i) {
@@ -752,6 +758,65 @@ public:
             }
         }
         select(0);
+        w.scores = gpu.make<unsigned>(size_t(capacity) * ProjectionRows);
+        w.logits = gpu.make<float>(Vocab * (1 + depth) * std::min(batch, 4));
+        if (batch > 1) batchChoices = gpu.make<int>(4);
+        w.capacity = capacity;
+        // Only the packed prompt workspace grows. Budget KV, experts,
+        // dense weights and a driver reserve before admitting extra spans.
+        BF *scratch = nullptr;
+        auto buffers = [&](auto &storage, Work &w, int workspace) {
+            int maxRoutes = workspace * Selected;
+            if (rank) wire = storage.template make<BF>(workspace * Boundary);
+            w.jobs = storage.template make<Job>(maxJobs(maxRoutes));
+            w.numJobs = storage.template make<int>(1);
+            w.images = storage.template make<const BF *>(1);
+            w.routes = storage.template make<int>(maxRoutes);
+            w.order = storage.template make<int>(maxRoutes);
+            if (budget || tp || expertSlots < Experts) w.sorted = storage.template make<int>(maxRoutes);
+            w.indices = storage.template make<int>(workspace * Top);
+            w.residual = storage.template make<BF>(workspace * Streams * Hidden);
+            w.input = storage.template make<BF>(workspace * Hidden);
+            w.shortcut = storage.template make<BF>(workspace * 2 * Hidden);
+            w.indexQ = storage.template make<BF>(workspace * Hidden);
+            w.projected = storage.template make<BF>(workspace * GDP);
+            w.mix = storage.template make<BF>(workspace * Queries);
+            w.update = storage.template make<BF>(workspace * Hidden);
+            w.extra = storage.template make<BF>(workspace * Hidden);
+            w.latent = storage.template make<BF>(workspace * Latent);
+            w.expertUp = storage.template make<BF>(workspace * Selected * ExpertDim);
+            w.expertDown = storage.template make<BF>(workspace * Selected * Latent);
+            w.sharedUp = storage.template make<BF>(workspace * DenseDim);
+            w.router = storage.template make<float>(workspace * Experts);
+            w.weights = storage.template make<float>(workspace * Selected);
+            w.parts = storage.template make<float>(std::max(ProjectionRows * AttnHeads * Splits * (Head + 2), workspace * Heads * V));
+            if (!tp && !budget && expertSlots == Experts)
+                scratch = storage.template make<BF>(workspace * Heads * sizeof(GdpInputs) / sizeof(BF));
+        };
+        int workspace = chunk;
+        bool fullBatch = !budget && !tp && !rank && slots == Experts && hot == capacity && batch > 1 && chunk == MaxPrefill;
+        if (fullBatch) {
+            size_t free, total;
+            check(cudaMemGetInfo(&free, &total));
+            size_t fixed = kvPool + slots * slotBytes + (2ull << 30) + blas.denseBytes(layers, chunk);
+            for (int n = std::min(batch, 4); n > 1; --n) {
+                WorkspaceSize estimate;
+                Work probe{};
+                buffers(estimate, probe, n * chunk);
+                if (fixed + estimate.bytes <= free) {
+                    workspace = n * chunk;
+                    break;
+                }
+            }
+        }
+        buffers(gpu, w, workspace);
+        // Between layers this plane is dead. Decode and short draft
+        // repairs only touch the first DecodeRows rows.
+        static_assert(Boundary <= Selected * ExpertDim && 2 * DecodeRows <= MaxPrefill);
+        if (fullBatch) paused = w.expertUp + DecodeRows * Selected * ExpertDim;
+        blas.init(stream.handle, gpu, workspace, chunk);
+        if (scratch) blas.overlap(scratch);
+        if (tp) tp->init(ckpt, chunk, budget, gpu);
         if (budget || tp) {
             // Leave room for CUDA graphs, cuBLAS, registration and allocator
             // overhead. The configured budget limits this session's allocations.
@@ -856,6 +921,7 @@ public:
     void release(int lane) {
         std::lock_guard<std::mutex> guard(lock);
         select(lane);
+        if (pausedLane == lane) pausedLane = -1;
         sequence().length = 0;
         if (liveSpan) {
             auto &prefix = sequence().prefix;
@@ -958,12 +1024,16 @@ public:
             require(base[j] > 0 && base[j] + limit + 1 <= capacity, "invalid MTP context length");
             longest = std::max(longest, base[j]);
         }
+        // A new prompt is waiting for the next group of layers. Keep the
+        // gap short without teaching the cost model a forced decision.
+        bool interleaved = pausedLane >= 0 && minP < 0 && !params;
         BatchCost *cost = minP < 0 && batch > 1 ? &costs[params != nullptr][batch-1] : nullptr;
         double started = cost ? nowMs() : 0;
-        if (cost && cost->usePlain()) {
-            decodeBatch(lanes, out, params);
+        if (interleaved || (cost && cost->usePlain())) {
+            if (batch == 1) out[0] = run(nullptr, 1, false, nullptr, nullptr, lanes[0], nullptr, 0, nullptr);
+            else decodeBatch(lanes, out, params);
             std::fill_n(counts, batch, 1);
-            cost->plain.observe(nowMs() - started, batch);
+            if (!interleaved) cost->plain.observe(nowMs() - started, batch);
             ++counters.batches[batch-1][0];
             return 0;
         }
@@ -1159,7 +1229,8 @@ public:
         auto &prefix = seq.prefix;
         require(!second || !residuals, "residual tracing requires one GPU");
         require(count > 0 && count <= capacity - (fresh ? 0 : seq.length), "invalid length or context limit");
-        require(fresh || seq.length, "start a new sequence before appending");
+        require(fresh || seq.length > 0, "start a new sequence before appending");
+        require(pausedLane == -1 || (!fresh && !ids), "resume or release the paused prompt first");
         require(ids || (!fresh && count == 1), "missing input");
         require(imageRows >= 0 && (!imageRows || (images && fresh)), "invalid image buffer");
         for (int i = 0; ids && i < count; ++i) require(ids[i] >= -imageRows && ids[i] < Vocab, "invalid token");
@@ -1227,7 +1298,6 @@ public:
 
     int finishPrompt(const int *ids, int count, int end, int done, int saveAt, int skip,
                      const Sampling *params, float *logits = nullptr, unsigned short *residuals = nullptr) {
-        auto &seq = sequence();
         auto s = stream.handle;
         // Use identical target projections with or without MTP. Only
         // project the vocabulary for the final hidden row of the chunk.
@@ -1253,7 +1323,7 @@ public:
             }
         }
         if (residuals) {
-            size_t n = seq.layers.size() * Streams * Hidden;
+            size_t n = sequence().layers.size() * Streams * Hidden;
             body(tail, end, debug);
             check(cudaMemcpyAsync(residuals, debug, n * sizeof(BF), cudaMemcpyDeviceToHost, s));
         } else if (tail > 1) {
@@ -1261,6 +1331,12 @@ public:
         } else {
             execute(1, end, true);
         }
+        return readToken(ids, end, saveAt, skip, params, logits);
+    }
+
+    int readToken(const int *ids, int end, int saveAt, int skip, const Sampling *params, float *logits) {
+        auto &seq = sequence();
+        auto s = stream.handle;
         int token;
         // The token buffer is also the next decode input. Only the first
         // pipeline stage reads it, so a sampled ID needs just one upload.
@@ -1295,7 +1371,58 @@ public:
         seq.length = end;
         return token;
     }
+    bool cached(const Sequence &seq, const Prompt &p) const {
+        return match(seq.prefix, p.ids, p.count) ||
+               std::any_of(saved.begin(), saved.end(), [&](const auto &r) { return match(r.ids, p.ids, p.count); });
+    }
+
+    bool slice(Prompt &p) {
+        require(p.ids && p.count > 0 && p.count <= capacity, "invalid prompt");
+        int lane = p.lane == -1 ? findIdle(p.ids, p.count) : p.lane;
+        select(lane);
+        auto &seq = sequence();
+        int save = seq.snapshot ? (p.count - 1) / ProjectionRows * ProjectionRows : 0;
+        int n = save ? save : p.count;
+        auto s = stream.handle;
+        if (pausedLane == -1) {
+            require(!seq.length, "expected idle lane");
+            if (!paused || n < 1024 || n > chunk || (save && cached(seq, p))) {
+                startPrompts(&p, 1);
+                return true;
+            }
+            for (int i = 0; i < p.count; ++i) require(unsigned(p.ids[i]) < Vocab, "invalid text token");
+            if (p.sampling.temperature) (void)SamplingRows(&p.sampling, 1);
+            seq.prefix.clear();
+            seq.reused = p.reused = 0;
+            seq.length = -p.count; // reserved and not yet decodable
+            p.lane = pausedLane = lane;
+            nextLayer = 0;
+            reset();
+            check(cudaMemcpyAsync(w.tokens, p.ids, p.count * sizeof(int), cudaMemcpyHostToDevice, s));
+        }
+        require(pausedLane == lane && seq.length == -p.count, "resume the same prompt");
+        // Scale the layer budget inversely with prompt length. Keep whole
+        // GEMMs, convolution history, KV rows and the prefix boundary intact.
+        int layers = int(seq.layers.size());
+        int rounds = 1 + n / 1024;
+        int stop = nextLayer + (layers + rounds - 1) / rounds;
+        body(n, n, nullptr, !save, false, nullptr, nullptr, nextLayer, stop);
+        if (stop < layers) {
+            nextLayer = stop;
+            check(cudaStreamSynchronize(s));
+            return false;
+        }
+        auto *params = p.sampling.temperature ? &p.sampling : nullptr;
+        if (save) {
+            checkpoint(true);
+            p.token = finishPrompt(p.ids, p.count, p.count, save, save, 0, params);
+        } else p.token = readToken(p.ids, p.count, 0, 0, params, nullptr);
+        pausedLane = -1;
+        return true;
+    }
+
     int startPrompts(Prompt *requests, int count) {
+        require(pausedLane == -1, "resume or release the paused prompt first");
         PrefillBatch pack{};
         int lanes[4], rows = 0;
         bool snapshot = false;
@@ -1310,12 +1437,10 @@ public:
             const auto &seq = sequences[id];
             int save = seq.snapshot ? (p.count - 1) / ProjectionRows * ProjectionRows : 0;
             int n = save ? save : p.count;
-            if (rank || n < 2 || n > Top || rows + n > chunk ||
+            if (rank || n < 2 || n > chunk || rows + n > blas.capacity ||
                 (j && (snapshot != bool(save) || pack.small != (n <= 128)))) break;
             pack.small = n <= 128;
-            if (save && (match(seq.prefix, p.ids, p.count) ||
-                std::any_of(saved.begin(), saved.end(), [&](const auto &r) {return match(r.ids,p.ids,p.count); })))
-                break;
+            if (save && cached(seq, p)) break;
             snapshot = save != 0;
             pack.spans[j] = {seq.layers.data(), seq.tokens, seq.position, rows, n};
             rows += n;
@@ -1433,15 +1558,15 @@ public:
         // Adding a projection now also prebuilds its replay automatically.
         blas.planning=true;
         blas.planBatch = !rank && sequences.size() > 1;
-        for(int n=1;n<=chunk;) {
+        for(int n=1;n<=blas.capacity;) {
             auto &layers=sequence().layers;
             for(size_t i=0;i<layers.size();++i) {
                 const auto &l=layers[i];
                 prefillMixer(blas,w,l,n,n,stream.handle);
                 if(l.up) prefillFFN(blas,w,l,n,stream.handle,caches[i],slots,tp.get());
             }
-            if(depth) draftPrefill(n,w.input);
-            if (n==chunk) break;
+            if(depth && n <= chunk) draftPrefill(n,w.input);
+            if (n==blas.capacity) break;
             n=blas.bucket(n+1);
         }
         blas.planning=false;
@@ -1480,6 +1605,9 @@ public:
             if (liveSpan) for(size_t i=0;i<caches.size();++i)
                 if (sequence().layers[i].backing) caches[i].resize(sequence().layers[i],maxSlots,s);
             body(2,capacity,nullptr,true);
+            if (peak == 4 && !rank)
+                RecurrentGDP<1><<<dim3(Heads, V / RowsPerBlock, 4), RowsPerBlock * GdpLanes, 0, s>>>(
+                    w, sequence().layers[0], 2);
             if(rank!=2) SaveToken<<<1,1,0,s>>>(w.position,w.tokens,w.tokens,true);
             check(cudaStreamEndCapture(s,&probe));
         } catch(...) {
@@ -1565,6 +1693,11 @@ int prefill(Nano *m,Prompt *prompts,int count) {
     std::lock_guard locked(m->lock);
     require(prompts && count>=1 && count<=4,"invalid prompt batch");
     return m->startPrompts(prompts,count);
+}
+bool prefillSlice(Nano *m,Prompt &prompt) {
+    DeviceGuard guard(m->device);
+    std::lock_guard locked(m->lock);
+    return m->slice(prompt);
 }
 void batch(Nano *m,int n,const int *lanes,int *out,const Sampling *params) {
     DeviceGuard guard(m->device);

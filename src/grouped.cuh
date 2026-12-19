@@ -106,12 +106,6 @@ __device__ __forceinline__ void tensorTile(Work w, const Record &rec, const Job 
     constexpr int D = Up ? Latent : ExpertDim, Blocks = TileRows / 8;
     int lane = threadIdx.x % 32, r = lane / 4, sub = lane % 4;
     int first = rowId() * 16 * Fragments + r;
-    int slots[2 * Blocks];
-    #pragma unroll
-    for (int i = 0; i < 2 * Blocks; ++i) {
-        int t = 8 * (i / 2) + 2 * sub + i % 2;
-        slots[i] = order[t < job.count ? t : 0];
-    }
     const BF *input[Blocks];
     float acc[Fragments][Blocks][4] = {};
     #pragma unroll
@@ -153,6 +147,13 @@ __device__ __forceinline__ void tensorTile(Work w, const Record &rec, const Job 
             }
         }
     }
+    // The output permutation is only needed after the MMA loop.
+    int slots[2 * Blocks];
+    #pragma unroll
+    for (int i = 0; i < 2 * Blocks; ++i) {
+        int t = 8 * (i / 2) + 2 * sub + i % 2;
+        slots[i] = order[t < job.count ? t : 0];
+    }
     #pragma unroll
     for (int c = 0; c < Fragments; ++c) {
         #pragma unroll
@@ -177,9 +178,9 @@ __device__ __forceinline__ void groupedTile(Work w, const Record &rec, const Job
 }
 
 template<bool Up>
-__global__ void TensorExpert(Work w, Layer l) {
+__global__ void __launch_bounds__(128, 4) TensorExpert(Work w, Layer l) {
     if (blockIdx.y >= *w.numJobs) return;
-    const auto &job = w.jobs[blockIdx.y];
+    const Job job = w.jobs[blockIdx.y];
     groupedTile<Up>(w, l.expert(job.expert), job);
 }
 
