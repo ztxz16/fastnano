@@ -14,7 +14,7 @@ namespace fastnano {
 struct Options {
     Config config;
     Sampling sampling;
-    int port=0, limit=2048;
+    int port=0, limit=2048, extraLanes=0;
     float draft=0;
     const char *host="127.0.0.1",*name="fastnano",*prompt=nullptr,*effort="low";
     const char *image=nullptr;

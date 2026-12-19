@@ -1581,40 +1581,34 @@ public:
         int end = fresh ? count : seq.length + count;
         seq.length = 0;
         reserveContext(end);
-        int skip = 0, saveAt = 0;
-        if (fresh) {
-            auto hit = imageRows ? PrefixHit{0, saved.end()} : lookup(seq, ids, count);
-            saveAt = imageRows ? 0 : seq.snapshotAt(count);
-            skip = hit.rows;
-            restore(hit);
+        int saveAt = 0;
+        PrefixHit hit{0, saved.end()};
+        if (fresh && !imageRows) {
+            hit = lookup(seq, ids, count);
+            saveAt = seq.snapshotAt(count);
         }
         if (second) {
             DeviceGuard guard(second->device);
             second->select(lane);
             second->reserveContext(end);
             if (fresh) {
-                auto &peer = second->sequence();
-                if (skip) {
-                    if (int(peer.prefix.size()) != skip || !std::equal(peer.prefix.begin(), peer.prefix.end(), ids)) {
-                        auto &records = second->saved;
-                        auto match = std::find_if(records.begin(), records.end(), [&](const auto &item) {
-                            return int(item.ids.size()) == skip && std::equal(item.ids.begin(), item.ids.end(), ids);
-                        });
-                        require(match != records.end(), "inconsistent pipeline checkpoint");
-                        second->transferPrefix(*match, false);
-                        records.splice(records.begin(), records, match);
-                    }
-                    second->checkpoint(false);
-                } else second->reset();
-                peer.prefix.clear();
-                peer.reused = skip;
+                // Each stage may lend a different amount of KV to experts.
+                // Only resume from a boundary both stages can still restore.
+                PrefixHit peer{0, second->saved.end()};
+                if (hit.rows) peer = second->lookup(second->sequence(), ids, hit.rows + 1);
+                while (hit.rows != peer.rows) {
+                    if (hit.rows > peer.rows) hit = lookup(seq, ids, peer.rows + 1);
+                    else peer = second->lookup(second->sequence(), ids, hit.rows + 1);
+                }
+                second->restore(peer);
             }
         }
+        if (fresh) restore(hit);
         // Host snapshots can migrate between lanes. Restore the token history
         // as well as KV so the draft candidate list sees the right prompt.
         if (ids) check(cudaMemcpyAsync(w.tokens + end - count, ids, count * sizeof(int), cudaMemcpyHostToDevice, s));
         if (depth && !fresh) advanceDraft(Lanes(&lane,1));
-        return finishPrompt(ids, count, end, skip, saveAt, params, logits, residuals);
+        return finishPrompt(ids, count, end, hit.rows, saveAt, params, logits, residuals);
     }
 
     int finishPrompt(const int *ids, int count, int end, int done, int saveAt,

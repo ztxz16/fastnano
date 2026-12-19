@@ -37,7 +37,7 @@ static void checkSlices(Engine *m,int *ids,bool prefix,bool mtp) {
         if(mtp) {
             int n=yields==1?1:3;
             int width=speculate(m,n,lanes,3,yields==0?0:-1,out,sizes);
-            expect(width==(yields==0?3:0),"preserve fixed drafts and bound interleaved auto decode");
+            expect(width==(yields==0?std::min(3,int(stats(m).baseSlots)/30-1):0),"preserve fixed drafts and bound interleaved auto decode");
             if(!width) for(int j=0;j<n;++j) expect(sizes[j]==1,"one committed token per active lane");
         } else batch(m,3,lanes,out);
         ++yields;
@@ -231,6 +231,13 @@ int main(int argc,char **argv) try {
         c.maxTokens=13312;
         c.prefixBytes=256ull<<20; // must fit the long prefix to recycle it
     }
+    // Even when 512 experts cannot fit, KV must be able to reclaim
+    // borrowed slots and restore them after the last request releases.
+    const bool partial=is("elastic-small") || is("tp-elastic-small");
+    if(partial) {
+        if(is("tp-elastic-small")) {c.tensor=1;c.backend=2;}
+        c.prefixBytes=128ull<<20;
+    }
     if(is("cold")) c.residentTokens=128;
     if(is("plain")) c.mtp=0;
     std::vector<int> prompt(c.maxTokens);
@@ -242,6 +249,7 @@ int main(int argc,char **argv) try {
     auto x=stats(m);
     printf("base=%lu max=%lu elastic=%lu backend=%lu host=%lu gpu=%lu\n",x.baseSlots,x.slots,x.elastic,x.backend,x.hostBytes,x.gpuBytes);
     warm(m);
+    if (is("tp-elastic-small")) warm(m); // repeated warm-up must preserve the captured plans
     seal();
     if(is("packed") || is("mtp") || is("plain") || is("tp") || is("nccl") || is("cold"))
         checkPrefill(m,prompt.data(),c.prefix,c.mtp);
@@ -267,13 +275,19 @@ int main(int argc,char **argv) try {
     batch(m,4,lanes,out,cfg);
     for(int i=0;i<4;++i) expect(out[i]>=0 && out[i]<262144,"sampling");
     if(c.mtp) {
+        int lanesPerBatch=std::min(4,int(x.baseSlots)/20);
+        int maximum=std::min(3,int(x.baseSlots)/(10*lanesPerBatch)-1);
+        auto before=draftStats(m);
         for(int width=1;width<=3;++width) {
-            int n=speculate(m,4,lanes,width,0,out,sizes,cfg);
-            for(int i=0;i<4;++i) expect(sizes[i]>=1 && sizes[i]<=n+1,"MTP count");
+            int n=speculate(m,lanesPerBatch,lanes,width,0,out,sizes,cfg);
+            expect(n==std::min(width,maximum),"fixed MTP width under memory pressure");
+            for(int i=0;i<lanesPerBatch;++i) expect(sizes[i]>=1 && sizes[i]<=n+1,"MTP count");
         }
-        speculate(m,4,lanes,3,-1,out,sizes);
         auto d=draftStats(m);
-        expect(d.drafted>=24 && d.accepted<=d.drafted && d.batches[3][3]>0,"MTP statistics");
+        expect(d.drafted-before.drafted==uint64_t(lanesPerBatch*(1+std::min(2,maximum)+maximum)) &&
+               d.accepted<=d.drafted && d.batches[lanesPerBatch-1][maximum]>before.batches[lanesPerBatch-1][maximum],
+               "MTP statistics");
+        speculate(m,lanesPerBatch,lanes,3,-1,out,sizes);
     }
     for(int i=0;i<4;++i) release(m,i);
     if (is("mtp")) {
@@ -307,7 +321,23 @@ int main(int argc,char **argv) try {
         prompt[3]=1004+i;
         step(m,0,prompt.data(),65+i*64,true);
     }
-    if(!is("pipe")) {
+    if(is("pipe")) {
+        // Replace the host records while one lane retains its own snapshot.
+        // A new lane must compute from scratch after eviction.
+        prompt[0] = 2024;
+        int ref = step(m, 1, prompt.data(), 129, true);
+        release(m, 1);
+        for (int i = 0; i < 4; ++i) {
+            prompt[0] = 3000 + i;
+            step(m, 0, prompt.data(), 129, true);
+        }
+        prompt[0] = 2024;
+        expect(step(m, 2, prompt.data(), 129, true) == ref && !stats(m).reused, "pipeline eviction");
+        expect(step(m, 1, prompt.data(), 129, true) == ref && stats(m).reused == 128, "pipeline replay");
+        release(m, 1);
+        release(m, 2);
+        puts("PASS pipeline eviction and replay");
+    } else {
         auto v=step(m,0,prompt.data(),37,true,nullptr,nullptr,0,nullptr,trace.data());
         expect(v==step(m,0,prompt.data(),37,true),"trace equality");
     }
@@ -326,15 +356,20 @@ int main(int argc,char **argv) try {
         }
         puts("PASS prompt boundaries");
     }
-    if(c.budget) {
-        expect(x.elastic && x.slots==512 && x.slots>x.baseSlots,"elastic plan");
-        int n=c.maxTokens-(c.tensor>=0?1428:2856)+1;
-        step(m,0,prompt.data(),n,true);
+    if(c.budget || partial) {
+        expect(x.elastic && (partial ? x.slots<512 : x.slots==512) && x.slots>x.baseSlots,"elastic plan");
+        int n=partial?c.maxTokens-64:c.maxTokens-(c.tensor>=0?1428:2856)+1;
+        int token=step(m,0,prompt.data(),n,true);
         printf("after prefill %lu slots",stats(m).slots);
         expect(stats(m).slots==x.baseSlots,"shrink");
         release(m,0);
         printf(" after release %lu slots\n",stats(m).slots);
         expect(stats(m).slots==x.slots,"return KV");
+        if(partial) {
+            expect(step(m,2,prompt.data(),n,true)==token && stats(m).reused==uint64_t((n-1)/64*64),
+                   "cross-lane restore after changing the expert span");
+            release(m,2);
+        }
     } else if (!is("hybrid")) {
         step(m,0,prompt.data(),2050,true);
         step(m,0);

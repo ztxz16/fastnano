@@ -1,5 +1,7 @@
 #include "app.h"
+#include "shape.h"
 #include "replicas.h"
+#include <rapidjson/document.h>
 #include <sys/mman.h>
 #include <cerrno>
 #include <chrono>
@@ -29,53 +31,130 @@ float real(View s) {
     valid(err==std::errc{} && p==s.data()+s.size() && std::isfinite(x),"expected number");
     return x;
 }
+size_t memory(View s) {
+    size_t unit=1;
+    if(s.ends_with('g') || s.ends_with('G')) unit=1ull<<30;
+    if(s.ends_with('m') || s.ends_with('M')) unit=1ull<<20;
+    if(unit>1) s.remove_suffix(1);
+    uint64_t n=0;
+    auto [p,err]=std::from_chars(s.data(),s.data()+s.size(),n);
+    valid(err==std::errc{} && p==s.data()+s.size() && n<=SIZE_MAX/unit,"invalid memory limit");
+    return n*unit;
+}
+
+struct TieredKV {
+    bool specified=false, enabled=false;
+    int context=0, resident=0, prefill=0;
+    size_t host=SIZE_MAX;
+    void parse(View v) {
+        valid(!specified,"repeated --kvmem");
+        specified=enabled=true;
+        while(!v.empty() && View(" \t\r\n").find(v.front())!=View::npos) v.remove_prefix(1);
+        if(!v.starts_with('{')) {
+            resident=number(v);
+            valid(resident>0,"expected positive KVMem resident length");
+            return;
+        }
+        rapidjson::Document d;
+        d.Parse(v.data(),v.size());
+        valid(!d.HasParseError() && d.IsObject(),"expected a KVMem object");
+        for(auto &m:d.GetObject()) {
+            View name(m.name.GetString(),m.name.GetStringLength());
+            const auto &x=m.value;
+            if(name=="enabled") {
+                valid(x.IsBool(),"invalid KVMem enabled");
+                enabled=x.GetBool();
+            } else if(name=="host_mib") {
+                if(x.IsString() && View(x.GetString(),x.GetStringLength())=="auto") continue;
+                valid(x.IsUint64() && x.GetUint64() && x.GetUint64()<=(SIZE_MAX>>20),"invalid KVMem host budget");
+                host=x.GetUint64()<<20;
+            } else {
+                valid(x.IsInt() && x.GetInt()>0,"expected a positive KVMem size");
+                if(name=="max_tokens") context=x.GetInt();
+                else if(name=="resident_tokens") resident=x.GetInt();
+                else if(name=="prefill_tokens") prefill=x.GetInt();
+                else throw std::runtime_error("unknown KVMem option");
+            }
+        }
+    }
+};
+
 Options parse(int argc,char **argv) {
     Options o;
     auto &c=o.config;
     c.directory=argv[1];
     bool batchSet=false,prefixSet=false,recordsSet=false,bytesSet=false;
+    TieredKV kv;
+    int tokens=0, totalBatch=0;
+    bool contextSet=false, tiersSet=false;
     for(int i=2;i<argc;++i) {
-        View key=argv[i];
+        if(!View(argv[i]).starts_with("--") && !o.prompt) {o.prompt=argv[i];continue;}
+        std::string normalized=argv[i];
+        std::replace(normalized.begin(),normalized.end(),'_','-');
+        View key=normalized;
         if(key=="--ids") {o.printIds=true;continue;}
         if(key=="--prefix" || key=="--no-prefix") {c.prefix=key=="--prefix";prefixSet=true;continue;}
-        if(!key.starts_with("--") && !o.prompt) {o.prompt=argv[i];continue;}
         valid(++i<argc,"missing argument");
         auto a=argv[i];
         View v=a;
-        if(key=="--device") c.device=number(v);
-        else if(key=="--tp") c.tensor=number(v);
-        else if(key=="--pipeline") c.pipeline=number(v);
-        else if(key=="--replicas") {
-            while(!v.empty()) {
-                auto p=v.find(',');
-                int id=number(v.substr(0,p));
-                valid(std::find(o.devices.begin(),o.devices.end(),id)==o.devices.end(),"duplicate device");
-                o.devices.push_back(id);
-                if(p==View::npos) break;
-                v.remove_prefix(p+1);
+        if(key=="--device" || key=="--replicas" || key=="--tp" || key=="--pipeline" || key=="--tensor-device") {
+            bool pipeline=key=="--pipeline" || (key=="--device" && v.starts_with("cudapp="));
+            if(pipeline && v.starts_with("cudapp=")) v.remove_prefix(7);
+            if(v.starts_with("cuda:")) v.remove_prefix(5);
+            std::vector<int> ids;
+            for(;;) {
+                auto pos=v.find(',');
+                int id=number(v.substr(0,pos));
+                valid(std::find(ids.begin(),ids.end(),id)==ids.end(),"duplicate device");
+                ids.push_back(id);
+                if(pos==View::npos) break;
+                v.remove_prefix(pos+1);
+            }
+            if(key=="--replicas" || (key=="--device" && !pipeline && ids.size()>1)) {
+                valid(o.devices.empty(),"repeated replica list");
+                o.devices=std::move(ids);
+            } else if(key=="--device" && !pipeline) c.device=ids[0];
+            else {
+                valid(ids.size()<=2 && (!pipeline || key!="--device" || ids.size()==2),"expected two GPUs");
+                if(ids.size()==2) c.device=ids[0];
+                if(pipeline) c.pipeline=ids.back();
+                else c.tensor=ids.back();
             }
         }
         else if(key=="--tp-backend") c.backend=v=="auto"?0:v=="nccl"?2:v=="p2p"?1:-1;
-        else if(key=="--context") c.maxTokens=number(v);
+        else if(key=="--context" || key=="--max-context" || key=="--max-context-length") {
+            c.maxTokens=number(v);contextSet=true;
+        }
+        else if(key=="--tokens") {tokens=number(v);valid(tokens>0,"expected a positive total token limit");}
         else if(key=="--batch") {c.batch=number(v);batchSet=true;}
-        else if(key=="--slots") c.slots=number(v);
-        else if(key=="--resident") c.residentTokens=number(v);
-        else if(key=="--prefill") c.prefillTokens=number(v);
-        else if(key=="--host-mib") c.hostBytes=size_t(number(v))<<20;
-        else if(key=="--budget-mib") c.budget=size_t(number(v))<<20;
+        else if(key=="--max-batch") {totalBatch=number(v);valid(totalBatch>0,"invalid total batch");}
+        else if(key=="--slots" || key=="--expert-slots") c.slots=number(v);
+        else if(key=="--kvmem") kv.parse(v);
+        else if(key=="--resident" || key=="--kv-resident") {c.residentTokens=number(v);tiersSet=true;}
+        else if(key=="--prefill" || key=="--prefill-tokens") c.prefillTokens=number(v);
+        else if(key=="--host-mib") {c.hostBytes=size_t(number(v))<<20;tiersSet=true;}
+        else if(key=="--budget-mib" || key=="--gpu-budget-mib") c.budget=size_t(number(v))<<20;
+        else if(key=="--auto-gpu-memory-limit") {
+            c.budget=memory(v);valid(c.budget>=(1u<<20),"GPU budget below 1 MiB");
+        }
+        else if(key=="--prefix-cache") {
+            valid(v=="true" || v=="false" || v=="1" || v=="0","invalid prefix cache flag");
+            c.prefix=v=="true" || v=="1";prefixSet=true;
+        }
         else if(key=="--prefix-mib") {c.prefixBytes=size_t(number(v))<<20;bytesSet=true;}
-        else if(key=="--records") {c.records=number(v);recordsSet=true;}
+        else if(key=="--prefix-cache-l2-bytes") {c.prefixBytes=memory(v);bytesSet=true;}
+        else if(key=="--records" || key=="--prefix-cache-snapshot-max-records") {c.records=number(v);recordsSet=true;}
         else if(key=="--readers") c.readers=number(v);
         else if(key=="--vision") c.visionRows=number(v);
         else if(key=="--image") o.image=a;
         else if(key=="--mtp") c.mtp=number(v);
-        else if(key=="--draft-min-p") o.draft=v=="auto"?-1:real(v);
+        else if(key=="--draft-min-p" || key=="--mtp-min-p") o.draft=v=="auto"?-1:real(v);
         else if(key=="--seed") c.seed=number(v);
         else if(key=="--temperature") o.sampling.temperature=real(v);
         else if(key=="--top-k") o.sampling.topK=number(v);
         else if(key=="--top-p") o.sampling.topP=real(v);
-        else if(key=="--max-tokens") o.limit=number(v);
-        else if(key=="--effort") o.effort=a;
+        else if(key=="--max-tokens" || key=="--max-new-tokens") o.limit=number(v);
+        else if(key=="--effort" || key=="--reasoning-effort") o.effort=a;
         else if(key=="--port") o.port=number(v);
         else if(key=="--host") o.host=a;
         else if(key=="--model-name") o.name=a;
@@ -87,14 +166,38 @@ Options parse(int argc,char **argv) {
         if(c.prefix && !bytesSet) c.prefixBytes=512ull<<20;
         if(c.prefix && !recordsSet) c.records=8;
     }
+    int replicas=std::max(1,int(o.devices.size()));
+    if(totalBatch) {
+        valid(!batchSet && totalBatch>=replicas && totalBatch<=128,"invalid aggregate --max-batch or conflicting --batch");
+        c.batch=totalBatch/replicas;
+        o.extraLanes=totalBatch%replicas;
+    }
+    valid(c.batch>0 && c.batch<=128 && replicas<=128,"invalid batch size or replica count");
+    int lanes=c.batch*replicas+o.extraLanes;
+    if(kv.enabled) {
+        valid(!tiersSet,"choose --kvmem or --resident/--host-mib");
+        if(contextSet && kv.context) valid(kv.context<=c.maxTokens,"KVMem exceeds context");
+        if(kv.context) c.maxTokens=kv.context;
+        else if(!contextSet) c.maxTokens=1048576;
+        if(kv.prefill) c.prefillTokens=kv.prefill;
+        c.hostBytes=kv.host;
+    }
+    if(tokens) c.maxTokens=std::min(c.maxTokens,tokens/lanes);
+    if(kv.enabled) c.residentTokens=kv.resident?kv.resident:std::min(c.maxTokens,8192);
+    valid(c.maxTokens>0 && c.maxTokens<=1048576 && c.residentTokens<=c.maxTokens,"invalid context or resident length");
+    valid(c.prefillTokens>=ProjectionRows && c.prefillTokens<=MaxPrefill && c.prefillTokens%ProjectionRows==0,"invalid prefill length");
+    if(c.residentTokens)
+        valid(size_t(c.maxTokens-c.residentTokens)*KvRowBytes*lanes<=c.hostBytes,"host budget cannot hold all cold KV rows");
+    valid(c.tensor<0 || (c.tensor!=c.device && c.pipeline<0),"TP needs two distinct devices without pipeline");
+    valid(c.pipeline<0 || (c.pipeline!=c.device && !c.mtp),"pipeline needs distinct devices and MTP disabled");
     valid(!(o.port && (o.prompt || o.image || o.printIds)),"choose a CLI prompt or --port");
     valid(!c.backend || c.tensor>=0,"--tp-backend needs --tp");
     if(o.image && !c.visionRows) c.visionRows=std::min(3025,c.maxTokens);
     valid(o.devices.empty() || (o.port && c.pipeline<0 && c.tensor<0),"replicas require single-card server");
-    valid(c.maxTokens>0 && c.maxTokens<=1048576 && c.batch>=1 && c.batch<=128 && c.mtp<=3 &&
+    valid(c.mtp<=3 &&
           c.backend>=0 && o.port<=65535 && o.limit>=1 && (!o.draft || c.mtp) &&
           (o.draft==-1 || (o.draft>=0 && o.draft<=1)),"invalid engine options");
-    valid(o.sampling.temperature>=0 && o.sampling.temperature<=100 && o.sampling.topK<=262144 &&
+    valid(o.sampling.temperature>=0 && o.sampling.temperature<=100 && o.sampling.topK<=Vocab &&
           o.sampling.topP>0 && o.sampling.topP<=1,"invalid sampling parameters");
     valid(View(o.effort)=="low" || View(o.effort)=="high" || View(o.effort)=="max","invalid reasoning effort");
     return o;
@@ -198,6 +301,8 @@ int main(int argc,char **argv) try {
     if(argc<2 || View(argv[1])=="--help") {
         puts("fastnano MODEL \"question\" [--image file] [--mtp 3 --draft-min-p auto]\n"
              "fastnano MODEL --port 8000 [--host 127.0.0.1 --batch 4 --vision 3025]\n"
+             "       [--device 0 --tp 1 | --pipeline 1 | --replicas 0,1]\n"
+             "       [--context 8192 --resident 1024 | --kvmem 1024 --tokens 32768]\n"
              "See README.md for memory, sampling and multi-GPU options.");
         return argc<2?2:0;
     }
@@ -215,6 +320,7 @@ int main(int argc,char **argv) try {
         if(pid==0) {
             if(prctl(PR_SET_PDEATHSIG,SIGTERM)<0 || getppid()!=supervisor) return 1;
             o.config.device=device;
+            if(int(pids.size())<o.extraLanes) ++o.config.batch;
             return app(o,weights);
         }
         pids.push_back(pid);
