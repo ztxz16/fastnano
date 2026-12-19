@@ -5,8 +5,7 @@
 namespace fastnano {
 
 __global__ void SetSpan(int *span, int n) {
-    span[0] = 0;
-    span[1] = n;
+    *span = n;
 }
 
 // Permanent GPU slots and host rows are disjoint. The original LRU owns
@@ -42,11 +41,11 @@ __device__ void MapMisses(int *hostRow, int base, int *missing, const int *dest,
 template <int Threads, int Queries>
 __global__ void PlanExperts(cuda::ExpertCacheView view, int *ids, int n, int *missing, int *dest, int *count,
                             int *hostRow, int base) {
-    using namespace cuda::expert_cache_detail;
-    LruEnsureBlock<Threads, Experts / Threads, Queries>(view, ids, 0, Experts, n, ids, missing, dest, count,
-                                                        AlwaysAdmit{});
-    __syncthreads();
-    MapMisses(hostRow, base, missing, dest, *count);
+    cuda::expert_cache_detail::LruEnsureBlock<Threads, Queries>(view, ids, n, missing, dest, count);
+    if (hostRow) {
+        __syncthreads();
+        MapMisses(hostRow, base, missing, dest, *count);
+    }
 }
 
 // With at least half of all experts resident, one swap pass is sufficient.
@@ -64,8 +63,7 @@ __global__ void Partition(Work w, int n, cuda::ExpertCacheView v, int *map, int 
     __syncthreads();
     // CUDA graph replay can have a different number of KV-backed slots.
     // Empty borrowed slots precede occupied slots in victim order.
-    v.RefreshSpan();
-    int active = v.slotCount ? v.slotCount : v.slots;
+    int active = v.active();
     int old = v.keyToSlot[k];
     int occupant = k < active ? v.slotKeys[k] : -1;
     score[k] = occupant >= 0 ? count[occupant] : -1;
@@ -355,21 +353,11 @@ struct Cache {
         if (active == Experts) fill(l, dim3(32, Experts), s);
     }
 
-    // The common LRU resolves duplicate requests once and protects every hit.
-    // All route IDs have been read into shared memory before slot writeback.
     void ensure(Layer l, int *ids, int n, cudaStream_t s) const {
-        if (hostRow) {
-            plan(l, ids, n, s);
-            // A few CTAs already saturate mapped PCIe transfers. Too many
-            // concurrent read/write pairs slow down the in-place exchange.
-            fill(l, dim3(n == Selected ? 8 : 4, n), s);
-            return;
-        }
-        bool ok = n == Selected
-            ? cuda::EnsureExpertCache<Selected>(view, ids, 0, Experts, n, ids, missing, dest, count, 128, s)
-            : cuda::EnsureExpertCache<Experts>(view, ids, 0, Experts, n, ids, missing, dest, count, 256, s);
-        require(ok, "invalid expert tile");
-        fill(l, dim3(n == Selected ? 128 : 16, n), s);
+        plan(l, ids, n, s);
+        // In-place exchange needs fewer concurrent mapped read/write pairs.
+        int blocks = hostRow ? (n == Selected ? 8 : 4) : (n == Selected ? 128 : 16);
+        fill(l, dim3(blocks, n), s);
     }
 };
 

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace fastnano {
@@ -11,6 +12,8 @@ constexpr int Q = Heads * K, Keys = Steps * Q, Values = Steps * Heads * V;
 constexpr int Conv = Q + Keys + Values, Gated = Conv + Heads * V;
 constexpr int GDP = Gated + Heads * (1 + Steps);
 constexpr int AttnHeads = 16, Head = 256, Index = 128, Top = 2048;
+constexpr int SparseLayers = 8;
+constexpr size_t KvRowBytes = SparseLayers * 2 * Head * sizeof(uint16_t);
 constexpr int Queries = AttnHeads * Head, QKV = Queries + 2 * Head;
 constexpr int CacheRow = 2 * Head + Index;
 constexpr int Sparse = QKV + Index * 5 + 4;

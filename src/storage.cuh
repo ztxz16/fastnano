@@ -36,9 +36,9 @@ struct Storage {
     std::vector<std::unique_ptr<cuda::MappedHostBuffer>> mapped;
     size_t bytes = 0, hostBytes = 0;
 
-    cuda::MappedHostBuffer &host(size_t n) {
+    cuda::MappedHostBuffer &host(size_t n, int fd = -1, size_t offset = 0) {
         mapped.emplace_back(new cuda::MappedHostBuffer);
-        check(mapped.back()->Allocate(n));
+        check(mapped.back()->Allocate(n, fd, offset));
         hostBytes += n;
         return *mapped.back();
     }

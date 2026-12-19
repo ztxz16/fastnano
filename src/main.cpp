@@ -1,4 +1,7 @@
 #include "app.h"
+#include "replicas.h"
+#include <sys/mman.h>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -112,7 +115,7 @@ std::string imageFile(const char *name) {
     if(bits) s+=table[(buf<<(6-bits))&63];
     return s;
 }
-int app(const Options &o) {
+int app(const Options &o,int fd=-1) {
     Config c=o.config;
     auto t=Clock::now();
     Tekken tok(c.directory,c.maxTokens);
@@ -128,7 +131,8 @@ int app(const Options &o) {
     t=Clock::now();
     std::unique_ptr<Vision,decltype(&freeVision)> vision(c.visionRows?loadVision(c):nullptr,freeVision);
     if(vision) {fprintf(stderr,"vision %.3fs\n",elapsed(t));t=Clock::now();}
-    std::unique_ptr<Engine,decltype(&fastnano::close)> model(open(c),fastnano::close);
+    std::unique_ptr<Engine,decltype(&fastnano::close)> model(openReplica(c,fd),fastnano::close);
+    if(fd>=0) ::close(fd);
     auto m=model.get();
     auto stats0=stats(m);
     fprintf(stderr,"model %.3fs device %d experts %lu..%lu GPU %.2f GiB CPU %.2f GiB\n",
@@ -200,6 +204,9 @@ int main(int argc,char **argv) try {
     auto o=parse(argc,argv);
     valid(o.prompt || o.port,"supply a prompt or --port");
     if(o.devices.empty()) return app(o);
+    if(o.devices.size()==1) {o.config.device=o.devices[0];o.devices.clear();return app(o);}
+    int weights=memfd_create("fastnano-experts",MFD_CLOEXEC);
+    valid(weights>=0,"cannot create shared replica weights");
     const pid_t supervisor=getpid();
     std::vector<pid_t> pids;
     for(int device:o.devices) {
@@ -208,15 +215,19 @@ int main(int argc,char **argv) try {
         if(pid==0) {
             if(prctl(PR_SET_PDEATHSIG,SIGTERM)<0 || getppid()!=supervisor) return 1;
             o.config.device=device;
-            return app(o);
+            return app(o,weights);
         }
         pids.push_back(pid);
     }
+    ::close(weights);
     int status=0;
-    pid_t finished=pids.size()==o.devices.size()?wait(&status):-1;
+    pid_t finished=-1;
+    if(pids.size()==o.devices.size()) {
+        do {finished=wait(&status);} while(finished<0 && errno==EINTR);
+    }
     for(auto p:pids) if(p!=finished) kill(p,SIGTERM);
     while(wait(nullptr)>0) {}
-    return status==0 && pids.size()==o.devices.size()?0:1;
+    return finished>0 && WIFEXITED(status) && WEXITSTATUS(status)==0?0:1;
 } catch(const std::exception &e) {
     unseal();
     fprintf(stderr,"%s\n",e.what());return 1;

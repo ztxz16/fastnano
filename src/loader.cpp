@@ -1,10 +1,12 @@
 #include "loader.h"
+#include "replicas.h"
 #include "storage.cuh"
 #include <rapidjson/document.h>
 #include <fstream>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <mutex>
 #include <sys/stat.h>
@@ -13,6 +15,35 @@
 #include <unistd.h>
 
 namespace fastnano {
+// POSIX record locks belong to a process, even when the file descriptor
+// was inherited from a common parent. A partial load is never published.
+// The last byte marks a published file. Its payload grows by whole
+// expert layers, so an interrupted writer cannot leave a valid marker.
+ReplicaWeights::ReplicaWeights(int file, size_t bytes) : fd(file), requested(bytes) {
+    if (fd < 0) return;
+    while (lockf(fd, F_LOCK, 0) < 0) require(errno == EINTR, "cannot lock replica weights");
+    locked = true;
+    struct stat st{};
+    require(fstat(fd, &st) == 0, "cannot inspect replica weights");
+    if (st.st_size) {
+        require(st.st_size % (ExpertBytes * Experts) == 1, "incomplete replica weights");
+        ready = st.st_size - 1;
+    }
+    if (ready < requested) require(ftruncate(fd, requested) == 0, "cannot size replica weights");
+    else publish();
+}
+
+void ReplicaWeights::publish() {
+    if (!locked) return;
+    if (ready < requested) require(ftruncate(fd, requested + 1) == 0, "cannot publish replica weights");
+    require(lockf(fd, F_ULOCK, 0) == 0, "cannot unlock replica weights");
+    locked = false;
+}
+
+ReplicaWeights::~ReplicaWeights() {
+    if (locked && lockf(fd, F_ULOCK, 0) < 0) perror("replica weights unlock");
+}
+
 namespace {
 constexpr size_t chunk = 8u << 20;
 void readAll(int fd, size_t offset, char *p, size_t count) {

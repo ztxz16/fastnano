@@ -1,16 +1,12 @@
 #pragma once
 
-
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <vector>
-#if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 namespace fastnano { namespace cuda {
 
@@ -30,44 +26,42 @@ public:
     void *Host() const { return host_; }
     void *Device() const { return device_; }
     size_t Size() const { return size_; }
-    size_t Registrations() const { return registrations_.size(); }
     void Reset() {
         if (!host_) return;
-        {
-#if defined(__linux__)
         if (mappedBytes_) {
             for (void *ptr : registrations_) cudaHostUnregister(ptr);
             munmap(host_, mappedBytes_);
-        } else
-#endif
-        cudaFreeHost(host_);
-        }
+        } else cudaFreeHost(host_);
         host_ = device_ = nullptr;
-        mappedBytes_ = 0;
+        mappedBytes_ = size_ = 0;
         registrations_.clear();
     }
-    cudaError_t Allocate(size_t bytes) {
+    cudaError_t Allocate(size_t bytes, int fd = -1, size_t fileOffset = 0) {
         Reset();
         if (!bytes) return cudaErrorInvalidValue;
-        size_=bytes;
-        cudaError_t state = cudaHostAlloc(&host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
-        if (state == cudaSuccess) {
-            state = cudaHostGetDevicePointer(&device_, host_, 0);
-            if (state == cudaSuccess && device_) return cudaSuccess;
-            Reset();
+        cudaError_t state = cudaErrorMemoryAllocation;
+        if (fd < 0) {
+            state = cudaHostAlloc(&host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+            if (state == cudaSuccess) {
+                state = cudaHostGetDevicePointer(&device_, host_, 0);
+                if (state == cudaSuccess && device_) {
+                    size_ = bytes;
+                    return cudaSuccess;
+                }
+                Reset();
+                cudaGetLastError();
+                return state == cudaSuccess ? cudaErrorInvalidValue : state;
+            }
             cudaGetLastError();
-            return state == cudaSuccess ? cudaErrorInvalidValue : state;
+            host_ = nullptr;
         }
-        cudaGetLastError();
-        host_ = nullptr;
-#if defined(__linux__)
         const long pageSize = sysconf(_SC_PAGESIZE);
         if (pageSize <= 0) return state;
         const size_t page = size_t(pageSize);
         if (bytes > std::numeric_limits<size_t>::max() - (page - 1)) return state;
         const size_t extent = (bytes + page - 1) / page * page;
         void *mapping = mmap(nullptr, extent, PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                             fd < 0 ? (MAP_PRIVATE | MAP_ANONYMOUS) : MAP_SHARED, fd, fileOffset);
         if (mapping == MAP_FAILED) return cudaErrorMemoryAllocation;
         host_ = mapping;
         mappedBytes_ = extent;
@@ -97,10 +91,8 @@ public:
             }
             offset += count;
         }
+        size_ = bytes;
         return cudaSuccess;
-#else
-        return state;
-#endif
     }
 };
 

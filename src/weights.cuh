@@ -60,8 +60,8 @@ class Checkpoint {
 public:
     void split(Storage &storage) { densePeer = &storage; }
 
-    BF *embedding() {
-        if (!densePeer) return bf("tok_embeddings.weight", Vocab, Hidden);
+    BF *embedding(bool mapped) {
+        if (!densePeer && !mapped) return bf("tok_embeddings.weight", Vocab, Hidden);
         // Read only the selected rows over PCIe. Leave VRAM for the expert pool.
         auto &buf = gpu.host(size_t(Vocab) * Hidden * sizeof(BF));
         copy("tok_embeddings.weight", buf.Host(), "BF16", Vocab, Hidden, true);
@@ -107,9 +107,8 @@ public:
 
     // Read each tensor once. TP splits complete output rows into adjacent
     // records, ready for a cache miss without further repacking.
-    void experts(Layer &l, int layer, bool hybrid, const int *order = nullptr) {
+    void experts(Layer &l, int layer, bool hybrid, const int *order = nullptr, Expert *host = nullptr) {
         std::string p = layer < 0 ? "mtp_layers.0.experts." : "layers." + std::to_string(layer) + ".experts.";
-        Expert *host = nullptr;
         if (hybrid) {
             auto &records = gpu.host((Experts - l.residentSlots) * ExpertBytes);
             host = static_cast<Expert *>(records.Host());

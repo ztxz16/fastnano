@@ -156,11 +156,7 @@ struct TensorParallel {
     bool nccl = false;
     // NCCL builds host tasks in ncclGroupEnd. When sealed, use persistent
     // two-rank transfers on a set of pre-captured staging sizes.
-    struct Link {
-        cudaGraphExec_t exec{};
-        ~Link() { if(exec) cudaGraphExecDestroy(exec); }
-    };
-    Link links[3][32];
+    cudaGraphExec_t links[3][32]{};
     int lastPower=0;
     size_t linkBytes=0;
     int scratchRows = 0;
@@ -209,10 +205,7 @@ struct TensorParallel {
     ~TensorParallel() {
         int previous = main;
         cudaGetDevice(&previous);
-        for (auto &row:links) for(auto &link:row) if(link.exec) {
-            cudaGraphExecDestroy(link.exec);
-            link.exec=nullptr;
-        }
+        for (auto &row : links) for (auto link : row) if (link) cudaGraphExecDestroy(link);
         for (auto c : comm) if (c) ncclCommDestroy(c);
         cudaSetDevice(peer);
 #ifdef FASTNANO_SM75
@@ -256,7 +249,6 @@ struct TensorParallel {
         require(prop.major * 10 + prop.minor >= 75, "TP peer requires SM75 or newer");
         size_t total;
         check(cudaMemGetInfo(&available, &total));
-        if (budget) available = std::min(available, budget);
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
         head = ckpt.vocabShard(storage, 1, prop);
@@ -286,7 +278,7 @@ struct TensorParallel {
                 if (c == '-') denseRows += DenseDim;
             }
             size_t fixed = (denseRows * Hidden + 16 * Keys + 16 * DenseDim) * sizeof(BF);
-            splitDense = available >= storage.bytes + fixed + (size_t(2) << 30);
+            splitDense = (budget ? std::min(available, budget) : available) >= storage.bytes + fixed + (size_t(2) << 30);
         }
 #endif
         if (nccl || splitDense) cachePlan = storage.make<int>(2 * Experts + 1);
@@ -368,7 +360,7 @@ struct TensorParallel {
         int power=12;
         while((size_t(1)<<power)<std::max(bytes[0],bytes[1])) ++power;
         finish(s);
-        check(cudaGraphLaunch(links[mask-1][power].exec,s));
+        check(cudaGraphLaunch(links[mask-1][power],s));
         begin(s);
         bytes[0]=bytes[1]=0;
         for(auto t:transfers) {
@@ -403,10 +395,10 @@ struct TensorParallel {
                 }
                 check(cudaStreamEndCapture(s,&graph));
                 auto &link=links[m-1][power];
-                auto result=cudaGraphInstantiate(&link.exec,graph,0);
+                auto result=cudaGraphInstantiate(&link,graph,0);
                 cudaGraphDestroy(graph);
                 check(result);
-                check(cudaGraphLaunch(link.exec,s));
+                check(cudaGraphLaunch(link,s));
             }
         }
         check(cudaStreamSynchronize(s));
