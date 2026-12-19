@@ -85,15 +85,26 @@ __global__ void DraftInput(Work batch, Draft d, const BF *embedding, const BF *h
     }
 }
 
+template<int N>
 __global__ void DraftLinear(Work w, const BF *matrix) {
     int row = rowId();
-    auto value = dot<2 * Hidden>(matrix + row * 2 * Hidden, w.row(blockIdx.y).shortcut);
-    if (!(threadIdx.x & 31)) w.residual[blockIdx.y * Hidden + row] = BF(value);
+    dotRows<N, 2 * Hidden>(matrix + row * 2 * Hidden, w.shortcut, 2 * Hidden, w.residual + row, Hidden);
+}
+
+// On an ordinary step only the shifted KV and index key are committed.
+// Keep the projection layout used by SparseCache, skipping query and router rows.
+template<int N>
+__global__ void DraftKeys(Work w, const BF *matrix) {
+    int i = rowId();
+    bool index = i >= 2 * Head;
+    int row = Queries + i + (index ? 4 * Index : 0);
+    dotRows<N, Hidden>(matrix + row * Hidden, index ? w.shortcut + Hidden : w.input,
+                       index ? 2 * Hidden : Hidden, w.projected + row, GDP);
 }
 
 // The draft block has a single residual stream. Both routing and the
 // latent projection read the shortcut before attention.
-template<int Stage>
+template<int Stage, bool KeysOnly = false>
 __global__ void DraftNorm(Work batch, Layer l, const BF *norm) {
     Work w = batch.row(blockIdx.z);
     // DraftLinear writes one packed residual stream, unlike the target's three.
@@ -112,7 +123,7 @@ __global__ void DraftNorm(Work batch, Layer l, const BF *norm) {
     float sum = 0.f;
     for (int j = 0; j < 4; ++j) {
         int i = threadIdx.x + j * 768;
-        if (Stage == 0) w.shortcut[i] = BF(x[j] * inv * float(l.shortcut.norm[i]));
+        if (Stage == 0 && !KeysOnly) w.shortcut[i] = BF(x[j] * inv * float(l.shortcut.norm[i]));
         x[j] = rounded(x[j] * inv * float(norm[i]));
         w.input[i] = Stage == 2 ? BF(x[j]) : activation8(x[j]);
         if (Stage == 0) {
@@ -120,7 +131,7 @@ __global__ void DraftNorm(Work batch, Layer l, const BF *norm) {
             sum += x[j];
         }
     }
-    if (Stage == 0) {
+    if (Stage == 0 && !KeysOnly) {
         float mean = blockSum(sum) / Hidden;
         ss = 0.f;
         for (float &v : x) {

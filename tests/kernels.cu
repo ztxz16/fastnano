@@ -32,6 +32,35 @@ struct Buffers {
     ~Buffers() { for (auto p : blocks) cudaFree(p); }
 };
 
+// Exhaust BF16 bit patterns at representative scales. Probe both sides of
+// every E4M3 half-way point in FP32 as well as exact ties and signed zero.
+__global__ void checkE4M3(int *errors) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float x = float(__ushort_as_bfloat16(i));
+    float scale = __uint_as_float((127 + int(blockIdx.y) * 8 - 16) << 23);
+    if (i >= 65536) {
+        i -= 65536;
+        if (i >= 126 * 3) return;
+        __nv_fp8_e4m3 a{}, b{};
+        a.__x = i / 3;
+        b.__x = i / 3 + 1;
+        unsigned mid = __float_as_uint((float(a) + float(b)) * .5f);
+        x = __uint_as_float(mid + (i % 3) - 1) * scale;
+    }
+    BF ref = BF(float(__nv_fp8_e4m3(x / scale)) * scale);
+    BF got = fp8(x, scale);
+    if (__bfloat16_as_ushort(ref) != __bfloat16_as_ushort(got)) atomicAdd(errors, 1);
+}
+
+static void testE4M3() {
+    Buffers b;
+    auto *errors = b.make<int>(1);
+    *errors = 0;
+    checkE4M3<<<dim3(258, 5), 256>>>(errors);
+    check(cudaDeviceSynchronize());
+    expect(*errors == 0, "E4M3 saturation and rounding");
+}
+
 static void testSelection() {
     Buffers b;
     Work w{};
@@ -56,6 +85,81 @@ static void testSelection() {
         }
     }
 }
+
+static void testParallelSelection() {
+    constexpr int width = 2, rows = 4, capacity = MaxRanges * RangeKeys;
+    Buffers b;
+    Work w{};
+    w.capacity = capacity;
+    w.indices = b.make<int>(rows * Top);
+    w.scores = b.make<unsigned>(rows * capacity);
+    w.parts = b.make<float>(rows * AttnHeads * Splits * (Head + 2));
+    AttentionBatch batch{};
+    batch.width = width;
+    int *pos = b.make<int>(2);
+    pos[0] = Top - 1;
+    pos[1] = capacity - width;
+    for (int i = 0; i < 2; ++i) batch.spans[i].position = pos + i;
+    std::mt19937 rng(72);
+    for (unsigned mask : {0u, 255u, 0xffffffffu}) {
+        std::fill_n(w.indices, rows * Top, -1);
+        for (int i = 0; i < rows * capacity; ++i) w.scores[i] = rng() & mask;
+        selectTiles(w, capacity, nullptr, 0, rows, batch);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < rows; ++i) {
+            int n = pos[i / width] + i % width + 1;
+            const auto *keys = w.scores + size_t(i) * capacity;
+            std::vector<int> ref(n);
+            std::iota(ref.begin(), ref.end(), 0);
+            std::partial_sort(ref.begin(), ref.begin() + Top, ref.end(), [&](int x, int y) {
+                return keys[x] == keys[y] ? x < y : keys[x] > keys[y];
+            });
+            std::sort(ref.begin(), ref.begin() + Top);
+            for (int j = 0; j < Top; ++j)
+                expect(w.indices[i * Top + j] == (n > Top ? ref[j] : -1), "parallel causal top-k");
+        }
+    }
+}
+
+#ifdef FASTNANO_SM75
+static void testPackedIndex() {
+    constexpr int width = 3, rows = 6, cap = Top + 113;
+    Buffers b;
+    Work w{};
+    w.capacity = cap;
+    w.position = b.make<int>(1);
+    w.projected = b.make<BF>(rows * GDP);
+    w.scores = b.make<unsigned>(rows * cap);
+    AttentionBatch batch{};
+    batch.width = width;
+    int *pos = b.make<int>(2);
+    pos[0] = Top - 1;
+    pos[1] = cap - width;
+    std::mt19937 rng(730);
+    auto value = [&] { return BF(float(int(rng() % 65536) - 32768) / 32768.f); };
+    for (int i = 0; i < rows * GDP; ++i) w.projected[i] = value();
+    BF *packed[2];
+    for (int i = 0; i < 2; ++i) {
+        auto *keys = b.make<BF>(cap * Index);
+        packed[i] = b.make<BF>(cap * Index);
+        batch.spans[i] = {pos + i, keys, nullptr};
+        for (int j = 0; j < cap * Index; ++j) {
+            int a = j % Index;
+            int offset = (a % 8) * 16 + a % 32 / 8 * 4 + a / 32;
+            packed[i][j - a + offset] = keys[j] = value();
+        }
+    }
+    check(cudaMemset(w.scores, 0, rows * cap * sizeof(unsigned)));
+    IndexScores<<<dim3(16, 1, rows), 128>>>(w, nullptr, 0, batch);
+    check(cudaDeviceSynchronize());
+    std::vector<unsigned> reference(w.scores, w.scores + rows * cap);
+    for (int i = 0; i < 2; ++i) batch.spans[i].index = packed[i];
+    check(cudaMemset(w.scores, 0, rows * cap * sizeof(unsigned)));
+    TiledIndex<2, GDP, true><<<dim3(2, 32, 2), 128>>>(w, nullptr, 0, width, batch);
+    check(cudaDeviceSynchronize());
+    expect(std::equal(reference.begin(), reference.end(), w.scores), "packed multi-lane index scores");
+}
+#endif
 
 template<int N, int Dim>
 __global__ void checkPackedDot(BF *w, unsigned char *packed, BF *out, int rows) {
@@ -129,10 +233,18 @@ static void testPrefillAttention() {
     fill(l.kv - (capacity - 1) * l.kvStride, capacity * l.kvStride);
     auto run = [&](bool tensor) {
         check(cudaMemset(w.scores, 0, n * capacity * sizeof(unsigned)));
+#ifdef FASTNANO_SM75
+        if (tensor) TiledIndex<3><<<dim3((n + 2) / 3, 128), 128>>>(w, l.index, 0, n);
+#else
         if (tensor) PrefillIndex<<<dim3(5, (n + 3) / 4), 128>>>(w, l.index, 0, n);
+#endif
         else IndexScores<<<dim3(5, 1, n), 128>>>(w, l.index, 0);
         SelectPositions<<<dim3(1, 1, n), 256>>>(w);
+#ifdef FASTNANO_SM75
+        if (tensor) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, n), Head>>>(w, l, 0);
+#else
         if (tensor) PrefillAttention<<<dim3(Splits, 1, n), 128>>>(w, l, 0);
+#endif
         else AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, l, 0);
         AttentionMerge<<<dim3(AttnHeads, 1, n), Head>>>(w, 0);
         check(cudaDeviceSynchronize());
@@ -150,6 +262,45 @@ static void testPrefillAttention() {
     }
     std::cout << "Sparse attention relative L2 " << std::sqrt(error / power) << '\n';
     expect(power > 0 && error < 1.e-5 * power, "tensor sparse attention");
+
+    // Reuse the selection plane without clearing it. Several rows reference
+    // the same cold positions on either side of the top-k boundary.
+    l.hot = Top / 2;
+    l.cold = b.make<BF>((capacity - l.hot) * 2 * Head);
+    for (int i = l.hot; i < capacity; ++i)
+        std::copy_n(l.kv - i * l.kvStride, 2 * Head, l.cold + (i - l.hot) * 2 * Head);
+    w.stage = b.make<BF>(n * Top * 2 * Head);
+    MarkCold<<<dim3((Top + 255) / 256, n), 256>>>(w, l.hot);
+    GatherCold<<<dim3(Top, 1, n), 2 * Head / 8>>>(w, l, 0, w.scores);
+    AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, l, 0, {}, w.scores);
+    AttentionMerge<<<dim3(AttnHeads, 1, n), Head>>>(w, 0);
+    check(cudaDeviceSynchronize());
+    expect(std::equal(mix.begin(), mix.end(), w.mix), "shared cold attention");
+
+    // Far positions alias the same slots as the most recent ones. Only
+    // the latter are eligible for promotion across verification graphs.
+    constexpr int window = 37;
+    l.recent = {b.make<BF>(window * 2 * Head), b.make<int>(window), window};
+    std::fill_n(l.recent.tags, window, 0);
+    for (int pass = 0; pass < 2; ++pass) {
+        GatherCold<<<dim3(Top, 1, n), 2 * Head / 8>>>(w, l, 0, w.scores);
+        AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, l, 0, {}, w.scores);
+        AttentionMerge<<<dim3(AttnHeads, 1, n), Head>>>(w, 0);
+        check(cudaDeviceSynchronize());
+        expect(std::equal(mix.begin(), mix.end(), w.mix), "recent vs staged attention");
+    }
+    // Rejected proposals leave a stale suffix. A rewrite at the same
+    // position must replace the cached data even on a previous tag hit.
+    int pos = *w.position;
+    expect(l.recent.tags[pos % window] == pos + 1, "promote selected KV");
+    for (float x : {1.f, -2.f}) {
+        std::fill_n(w.projected + Queries, 2 * Head, BF(x));
+        SparseCache<<<4, Experts>>>(w, l);
+        check(cudaDeviceSynchronize());
+        auto recent = l.recent.data + (pos % window) * 2 * Head;
+        auto cold = l.cold + (pos - l.hot) * 2 * Head;
+        expect(float(recent[0]) == x && std::equal(cold, cold + 2 * Head, recent), "rewrite after rollback");
+    }
 }
 
 static void testIndexBatch() {
@@ -173,7 +324,11 @@ static void testIndexBatch() {
         check(cudaMemset(w.indices, 0xff, (first + span) * Top * sizeof(int)));
         for (int at = first; at < first + span; at += group) {
             int n = std::min(group, first + span - at);
+#ifdef FASTNANO_SM75
+            TiledIndex<3><<<dim3((n + 2) / 3, 128), 128>>>(w, keys, at, n);
+#else
             PrefillIndex<<<dim3(8, (n + 3) / 4), 128>>>(w, keys, at, n);
+#endif
             SelectPositions<<<dim3(1, 1, n), 256>>>(w, at);
         }
         check(cudaDeviceSynchronize());
@@ -329,6 +484,21 @@ static void testGrouped(bool direct) {
             }
         }
     }
+#ifdef FASTNANO_SM75
+    // The accelerated P2P path converts the routed activations in place.
+    // Check the packed result against the unmodified BF16 rows above.
+    std::vector<BF> reference(w.expertDown, w.expertDown + routes * Latent);
+    w.corrections = b.make<short>(routes * FixStride);
+    PackLatent<<<n, Latent / 8>>>(w);
+    TensorExpert<true><<<dim3(ExpertDim / TensorColumns, maxJobs(routes)), 128>>>(w, l);
+    IndexTiny<<<maxJobs(routes), 256>>>(w);
+    TensorExpert<false><<<dim3(Latent / TensorColumns, maxJobs(routes)), 128>>>(w, l);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < routes * Latent; ++i) {
+        float x = float(reference[i]);
+        expect(std::abs(x - float(w.expertDown[i])) <= 1.e-5f + .008f * std::abs(x), "packed MXFP4");
+    }
+#endif
 }
 
 static void testRecurrence() {
@@ -410,6 +580,52 @@ static void testRecurrence() {
     }
 }
 
+static void testVocabulary() {
+    constexpr int rows = 4, stride = 9;
+    Buffers b;
+    auto *bits = b.make<unsigned short>(rows * Hidden);
+    for (int i = 0; i < rows * Hidden; ++i)
+        bits[i] = (VocabHead::MinExponent << 7) + (i % 2048) + ((i & 4) << 13);
+    bits[Hidden] = 0;
+    bits[2 * Hidden + 257] = 0x3f80;
+    std::fill_n(bits + 3 * Hidden, Hidden, 0x8000);
+    auto *layout = b.make<VocabHead::Row>(rows);
+    InspectVocab<<<rows, 256>>>(bits, layout);
+    check(cudaDeviceSynchronize());
+    expect(!layout[0].raw && layout[1].raw == 1 && layout[2].raw == 2 &&
+           layout[3].raw == (1u << VocabHead::Blocks) - 1, "BF16 block masks");
+    unsigned units = 0;
+    for (int r = 0; r < rows; ++r) units = layout[r].place(units);
+    auto *data = b.make<unsigned>(32 * units);
+    Work ref{}, packed{};
+    ref.input = packed.input = b.make<BF>(4 * Hidden);
+    ref.logits = b.make<float>(stride * 4);
+    packed.logits = b.make<float>(stride * 4);
+    for (int i = 0; i < 4 * Hidden; ++i) ref.input[i] = BF(float(i % 109 - 54) / 32);
+    PackVocab<<<rows, VocabHead::Blocks * 32>>>(bits, layout, data);
+    auto compare = [&]<int N>() {
+        BatchVocabulary<N><<<1, rows * 32>>>(ref, reinterpret_cast<BF *>(bits), stride);
+        PackedVocabulary<N><<<1, rows * 32>>>(packed, {nullptr, layout, data}, stride);
+        check(cudaDeviceSynchronize());
+        for (int j = 0; j < N; ++j)
+            expect(std::equal(ref.logits + j * stride, ref.logits + j * stride + rows,
+                              packed.logits + j * stride), "packed vocabulary logits");
+    };
+    compare.operator()<1>();
+    compare.operator()<2>();
+    compare.operator()<3>();
+    compare.operator()<4>();
+
+    // The high IDs in a P2P shortlist are relative to the second shard.
+    auto *list = b.make<Candidates>(1);
+    list->size = rows;
+    for (int i = 0; i < rows; ++i) list->ids[i] = Vocab / 2 + i;
+    packed.logits = b.make<float>(Common + rows);
+    RecentVocabulary<<<1, rows * 32>>>(packed, {}, list, {nullptr, layout, data});
+    check(cudaDeviceSynchronize());
+    expect(std::equal(ref.logits, ref.logits + rows, packed.logits + Common), "peer draft row mapping");
+}
+
 static void testCandidates() {
     Buffers buffers;
     auto *tokens = buffers.make<int>(Recent + 2);
@@ -444,10 +660,16 @@ int main() try {
     cudaDeviceProp prop{};
     if (!count) return 77;
     check(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major < 8) return 77;
+    if (prop.major * 10 + prop.minor < 75) return 77;
+    testE4M3();
     testSelection();
+    testParallelSelection();
+#ifdef FASTNANO_SM75
+    testPackedIndex();
+#endif
     testDensePack();
     testCandidates();
+    testVocabulary();
     testPrefillAttention();
     testIndexBatch();
     testRouterAndCache();

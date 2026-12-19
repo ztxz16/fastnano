@@ -96,7 +96,19 @@ static void checkCachedBatch(Engine *m,const int *ids) {
         expect(token==expected[i][0] && step(m,p.lane)==expected[i][1],"cached vs serial");
         release(m,p.lane);
     }
-    // Zero or one row before the last input forces the serial suffix path.
+    // Each snapshot ends right before the last input. Join all final
+    // tokens and verify that the draft advances exactly once.
+    for (int i:lanes) rows[i].count=2113;
+    expect(prefill(m,rows,4)==4,"join cached final tokens");
+    batch(m,4,lanes,next);
+    for (auto &p:rows) {
+        expect(p.reused==2112,"final token hit length");
+        release(m,p.lane);
+        expect(step(m,p.lane,p.ids,p.count,true)==p.token && step(m,p.lane)==next[p.lane],
+               "cached final token vs serial");
+        release(m,p.lane);
+    }
+    // A mixture of zero, one and longer rows keeps the serial suffix path.
     for (int i:lanes) rows[i].count=2113+i;
     expect(prefill(m,rows,4)==4,"pack short cached continuations");
     batch(m,4,lanes,next);
@@ -106,6 +118,29 @@ static void checkCachedBatch(Engine *m,const int *ids) {
         expect(step(m,p.lane,p.ids,p.count,true)==p.token && step(m,p.lane)==next[p.lane],
                "short cached suffix vs serial");
         release(m,p.lane);
+    }
+    // Force a fresh GEMM in each lane. Build four independent references,
+    // then replace the prompt starts to evict their device snapshots.
+    int reference[4][4];
+    for (int i:lanes) {
+        rows[i]={ids+587+53*i,1025,{},i};
+        reference[i][0]=step(m,i,rows[i].ids,1025,true);
+        for(int j=1;j<4;++j) reference[i][j]=step(m,i);
+        release(m,i);
+    }
+    for(int i:lanes) {
+        step(m,i,ids+800+13*i,129,true);
+        release(m,i);
+    }
+    for (int i=0;i<4;i+=2) {
+        expect(prefill(m,rows+i,2)==2,"pack independent 1024-row projections");
+        for(int j=0;j<2;++j)
+            expect(!rows[i+j].reused && rows[i+j].token==reference[i+j][0],"fresh paired prefill");
+        for(int t=1;t<4;++t) {
+            batch(m,2,lanes+i,next);
+            for(int j=0;j<2;++j) expect(next[j]==reference[i+j][t],"paired prefill vs serial");
+        }
+        for(int j=0;j<2;++j) release(m,i+j);
     }
     puts("PASS cached prefill across sparse boundary");
 }
@@ -189,6 +224,7 @@ int main(int argc,char **argv) try {
     if(is("many")) c.batch=7;
     if(is("pipe")) { c.pipeline=1; c.mtp=0; }
     if(is("tp") || is("nccl") || is("tp-elastic")) {c.tensor=1;c.backend=is("tp")?0:2;}
+    if(is("tp-cold")) { c.tensor=1; c.residentTokens=1024; c.prefillTokens=2048; }
     if(is("hybrid")) { c.slots=160;c.residentTokens=64; }
     if(is("elastic") || is("tp-elastic")) {
         c.budget=(is("elastic")?59184ull:35512ull)<<20;
@@ -207,10 +243,10 @@ int main(int argc,char **argv) try {
     printf("base=%lu max=%lu elastic=%lu backend=%lu host=%lu gpu=%lu\n",x.baseSlots,x.slots,x.elastic,x.backend,x.hostBytes,x.gpuBytes);
     warm(m);
     seal();
-    if(is("packed") || is("mtp") || is("plain") || is("nccl") || is("cold"))
+    if(is("packed") || is("mtp") || is("plain") || is("tp") || is("nccl") || is("cold"))
         checkPrefill(m,prompt.data(),c.prefix,c.mtp);
-    if(is("mtp") || is("plain")) checkCachedBatch(m,prompt.data());
-    if(is("packed") || is("mtp") || is("plain")) {
+    if(is("mtp") || is("plain") || is("tp") || is("tp-cold")) checkCachedBatch(m,prompt.data());
+    if(is("packed") || is("mtp") || is("plain") || is("tp") || is("tp-cold")) {
         checkSlices(m,prompt.data(),c.prefix,c.mtp);
         for(int i=0;i<c.maxTokens;++i) prompt[i]=1000+i%1000;
     }
@@ -218,7 +254,10 @@ int main(int argc,char **argv) try {
     int lanes[]={0,1,2,3},out[16]{},sizes[4]{};
     Sampling cfg[]={{},{.7f,1,.9f},{.8f,20,.95f},{1.f,0,.9f}};
     int first=step(m,0,prompt.data(),71,true,nullptr,nullptr,0,logits.data());
-    expect(idleLane(m,prompt.data(),71)==1,"never claim a live lane");
+    // A lane without a saved device prefix takes precedence over one
+    // with history, regardless of lane number.
+    int idle=idleLane(m,prompt.data(),71);
+    expect(idle>0 && idle<c.batch,"never claim a live lane");
     int repeat=step(m,1,prompt.data(),71,true);
     expect(first==repeat && stats(m).reused==64,"cross-lane prefix");
     printf("first=%d next=%d\n",first,step(m,0));
@@ -246,6 +285,22 @@ int main(int argc,char **argv) try {
         expect(idleLane(m,prompt.data(),193)!=2,"include the MTP follow token");
         prompt[192]--;
         prompt[0]=1000;
+    }
+    if (c.mtp && is("tp")) {
+        // Cross the sparse boundary with IDs on both shards. Exercise
+        // single-lane plain probes followed by real adaptive verification.
+        for (int i=0; i<2049; ++i) prompt[i]=34000+(i*67)%217000;
+        int lane=2;
+        step(m,lane,prompt.data(),2049,true);
+        bool plain=false,verified=false;
+        for (int i=0; i<8; ++i) {
+            int width=speculate(m,1,&lane,3,-1,out,sizes);
+            expect(sizes[0]>=1 && sizes[0]<=width+1,"adaptive single-lane count");
+            plain |= width==0;
+            verified |= width>0;
+        }
+        expect(plain && verified,"adaptive single-lane paths");
+        release(m,lane);
     }
     puts("PASS prefix batch sampling");
     for(int i=0;i<5;++i) {

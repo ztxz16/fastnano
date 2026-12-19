@@ -22,15 +22,18 @@ struct AttentionBatch {
 
 // Round in groups of 128 like the FP8 DSA cache, storing the resulting values
 // in BF16 for the native dot products. The final CTA handles shortcut routing.
+template<bool KeysOnly = false>
 __global__ void SparseCache(Work batch, const __grid_constant__ Layer l, const __grid_constant__ AttentionBatch lanes = {}) {
     const Work w = batch.row(blockIdx.z);
     if (blockIdx.x == 9) {
-        route(w, l.routerBias);
+        if (l.routerBias) route(w, l.routerBias);
         return;
     }
     if (threadIdx.x >= 128) return;
     __shared__ float partial[4];
-    int i = threadIdx.x, group = blockIdx.x;
+    // The five-block draft update writes only KV and the index key.
+    // Its query rows are uninitialized, so skip those groups entirely.
+    int i = threadIdx.x, group = KeysOnly && blockIdx.x == 4 ? 8 : blockIdx.x;
     BF *p = w.projected + Queries + group * Index;
     float x = float(p[i]);
     if (group == 8) {
@@ -53,10 +56,20 @@ __global__ void SparseCache(Work batch, const __grid_constant__ Layer l, const _
     int pos = lanes.position(w, blockIdx.z);
     if (group == 8) {
         BF *index = lanes.width ? lanes.spans[blockIdx.z / lanes.width].index : l.index;
+#ifdef FASTNANO_SM75
+        // One 8-lane group scores a key. Store the four terms of each
+        // original lane consecutively, including the draft and replay KV.
+        i = (i % 8) * 16 + (i % 32) / 8 * 4 + i / 32;
+#endif
         index[pos * Index + i] = q;
     } else if (group < 4) {
         BF *dest = lanes.width ? lanes.spans[blockIdx.z / lanes.width].kv - size_t(pos) * l.kvStride : l.kvRow(pos);
         dest[group * Index + i] = l.draft ? BF(x) : q;
+        // Also replace rejected speculative rows, even when not selected.
+        if (l.recent.rows && pos >= l.hot) {
+            l.recent.row(pos)[group * Index + i] = q;
+            if (!group && !i) l.recent.tags[pos % l.recent.rows] = pos + 1;
+        }
     } else {
         p[i] = q;
     }
@@ -90,6 +103,246 @@ __global__ void IndexScores(Work batch, const BF *cache, int first, const __grid
         }
         if (!lane) w.scores[r] = scoreKey(total);
     }
+}
+
+// Keep the exact four-term scalar FMA chain and the reference warp tree.
+// A subwarp evaluates one key for adjacent queries. Fold the high
+// lane bits in registers, then reduce the low bits with shuffles in
+// exactly the same order as IndexScores. Tail keys read the final live
+// row so every lane of a participating warp reaches the same shuffles.
+template <int Tokens, int Pitch = GDP, bool Packed = false>
+__global__ void TiledIndex(Work batch, const BF *cache, int first, int count,
+                           const __grid_constant__ AttentionBatch lanes = {}) {
+    constexpr int Lanes = 8, Width = 32 / Lanes;
+    static_assert(Index == 128);
+    int token = blockIdx.x * Tokens;
+    int last = min(Tokens, count - token);
+    int base = blockIdx.z * count;
+    int pos = lanes.position(batch, first + base + token);
+    if (lanes.width) cache = lanes.spans[blockIdx.z].index;
+    int key = (blockIdx.y * blockDim.x + threadIdx.x) / Lanes;
+    if (pos + last <= Top || (key & ~(Width - 1)) >= pos + last) return;
+    int lane = threadIdx.x & (Lanes - 1);
+    float q[Tokens][4][Width][4], weight[Tokens][4];
+#pragma unroll
+    for (int t = 0; t < Tokens; t++) {
+        auto p = batch.projected + (first + base + token + min(t, last - 1)) * Pitch + (Pitch == GDP ? QKV : 0);
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+#pragma unroll
+            for (int u = 0; u < Width; u++) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) q[t][h][u][i] = float(p[h * Index + i * 32 + lane + u * Lanes]);
+            }
+            weight[t][h] = float(p[5 * Index + h]);
+        }
+    }
+    for (; (key & ~(Width - 1)) < pos + last; key += gridDim.y * blockDim.x / Lanes) {
+        float k[Width][4];
+        const BF *src = cache + min(key, pos + last - 1) * Index;
+        if constexpr (Packed) {
+#pragma unroll
+            for (int u = 0; u < Width; u += 2) {
+                Vec8 v = *reinterpret_cast<const Vec8 *>(src + lane * Width * 4 + u * 4);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) k[u + i / 4][i % 4] = float(v.a[i]);
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < Width; u++) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) k[u][i] = float(src[i * 32 + lane + u * Lanes]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < Tokens; t++) {
+            float total = 0;
+#pragma unroll
+            for (int h = 0; h < 4; h++) {
+                float sum[Width] = {};
+#pragma unroll
+                for (int u = 0; u < Width; u++) {
+#pragma unroll
+                    for (int i = 0; i < 4; i++) sum[u] = fmaf(q[t][h][u][i], k[u][i], sum[u]);
+                }
+#pragma unroll
+                for (int d = Width / 2; d; d /= 2) {
+#pragma unroll
+                    for (int u = 0; u < d; u++) sum[u] += sum[u + d];
+                }
+                float value = sum[0];
+#pragma unroll
+                for (int d = Lanes / 2; d; d /= 2) value += __shfl_xor_sync(0xffffffff, value, d, Lanes);
+                total = fmaf(fmaxf(0.f, value), weight[t][h], total);
+            }
+            if (!lane && t < last && pos + t >= Top && key <= pos + t)
+                batch.scores[(base + token + t) * batch.capacity + key] = scoreKey(total);
+        }
+    }
+}
+
+constexpr int ParallelSelectionMin = 16384;
+// Parallel radix passes for decode and long prefill tiles reuse idle
+// attention scratch. Each block writes its own histogram, then one CTA
+// identifies the next cutoff byte.
+constexpr int RadixBlocks = 64, RangeKeys = 1024, MaxRanges = 1024;
+struct Selection {
+    unsigned prefix, needed;
+    // Compact the ambiguous top-16-bit bucket. At most 32 matches
+    // per warp, with an exact rescan for overflow (including ties).
+    int length[RadixBlocks][8];
+    unsigned keys[RadixBlocks][256];
+    union {
+        int hist[RadixBlocks][256];
+        uint2 ranges[MaxRanges];
+    };
+};
+static_assert(sizeof(Selection) <= AttnHeads * Splits * (Head + 2) * sizeof(float));
+
+__global__ void CountDigits(Work w, int shift, int first, const __grid_constant__ AttentionBatch lanes) {
+    int row = first + blockIdx.y;
+    int n = lanes.position(w, row) + 1;
+    if (n <= Top) return;
+    auto &work = reinterpret_cast<Selection *>(w.parts)[blockIdx.y];
+    unsigned mask = shift == 24 ? 0u : 0xffffffffu << (shift + 8);
+    unsigned prefix = shift == 24 ? 0 : work.prefix;
+    __shared__ int hist[256];
+    int id = threadIdx.x;
+    hist[id] = 0;
+    __syncthreads();
+    int lane = id & 31;
+    int warp = id / 32;
+    int count = shift ? 0 : work.length[blockIdx.x][warp];
+    bool packed = !shift && count <= 32;
+    int size = packed ? warp * 32 + count : n;
+    for (int k = packed ? id : blockIdx.x * 256 + id; k - lane < size; k += RadixBlocks * 256) {
+        unsigned key = 0;
+        if (k < size) key = packed ? work.keys[blockIdx.x][id] : w.scores[blockIdx.y * w.capacity + k];
+        bool match = k < size && (key & mask) == prefix;
+        if (shift == 8) {
+            unsigned hits = __ballot_sync(0xffffffff, match);
+            if (!hits) continue;
+            int offset = count + __popc(hits & ((1u << lane) - 1));
+            if (match && offset < 32) work.keys[blockIdx.x][warp * 32 + offset] = key;
+            count += __popc(hits);
+        }
+        if (match) {
+            int digit = (key >> shift) & 255;
+            if (shift < 16) atomicAdd(hist + digit, 1);
+            else {
+                unsigned m = __match_any_sync(__activemask(), digit);
+                if (lane == __ffs(m) - 1) atomicAdd(hist + digit, __popc(m));
+            }
+        }
+    }
+    if (shift == 8 && !lane) work.length[blockIdx.x][warp] = count;
+    __syncthreads();
+    work.hist[blockIdx.x][id] = hist[id];
+}
+
+__global__ void ChooseDigit(Work w, int shift, int first, const __grid_constant__ AttentionBatch lanes) {
+    if (lanes.position(w, first + blockIdx.y) + 1 <= Top) return;
+    auto &work = reinterpret_cast<Selection *>(w.parts)[blockIdx.y];
+    int id = threadIdx.x, lane = id & 31, warp = id / 32;
+    int target = shift == 24 ? Top : work.needed;
+    unsigned prefix = shift == 24 ? 0u : work.prefix;
+    __shared__ int sums[8];
+    int count = 0;
+#pragma unroll 8
+    for (int i = 0; i < RadixBlocks; ++i) count += work.hist[i][id];
+    int r = count;
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        int other = __shfl_down_sync(0xffffffff, r, d);
+        if (lane + d < 32) r += other;
+    }
+    if (!lane) sums[warp] = r;
+    __syncthreads();
+    for (int i = warp + 1; i < 8; ++i) r += sums[i];
+    if (r >= target && r - count < target) {
+        work.prefix = prefix | unsigned(id) << shift;
+        work.needed = target - (r - count);
+    }
+}
+
+// One warp processes a contiguous range, first counting the two kinds
+// of winners and then emitting in stable order, including ties.
+template <bool Emit>
+__global__ void ScanWinners(Work w, int first, const __grid_constant__ AttentionBatch lanes) {
+    int row = first + blockIdx.y;
+    int n = lanes.position(w, row) + 1;
+    if (n <= Top) return;
+    auto &work = reinterpret_cast<Selection *>(w.parts)[blockIdx.y];
+    int lane = threadIdx.x & 31;
+    unsigned prefix = work.prefix;
+    int needed = work.needed;
+    int range = rowId();
+    int start = range * RangeKeys;
+    if (start >= n) return;
+    uint2 offsets{};
+    if constexpr (Emit) offsets = work.ranges[range];
+    unsigned lower = (1u << lane) - 1;
+#pragma unroll 4
+    for (int i = start; i < min(n, start + RangeKeys); i += 32) {
+        int j = i + lane;
+        unsigned key = j < n ? w.scores[blockIdx.y * w.capacity + j] : 0;
+        bool gt = key > prefix;
+        bool eq = j < n && key == prefix;
+        unsigned higher = __ballot_sync(0xffffffff, gt);
+        unsigned equal = __ballot_sync(0xffffffff, eq);
+        if constexpr (Emit) {
+            int skip = offsets.y + __popc(equal & lower);
+            if (gt || (eq && skip < needed))
+                w.indices[row * Top + offsets.x + __popc(higher & lower) + min(needed, skip)] = j;
+        }
+        offsets.x += __popc(higher);
+        offsets.y += __popc(equal);
+    }
+    if (!Emit && !lane) work.ranges[range] = offsets;
+}
+
+__device__ inline uint2 prefixScan(uint2 a) {
+    int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        unsigned x = __shfl_up_sync(0xffffffff, a.x, d);
+        unsigned y = __shfl_up_sync(0xffffffff, a.y, d);
+        if (lane >= d) {
+            a.x += x;
+            a.y += y;
+        }
+    }
+    return a;
+}
+
+__global__ void ScanRanges(Work w, int first, const __grid_constant__ AttentionBatch lanes) {
+    if (lanes.position(w, first + blockIdx.y) + 1 <= Top) return;
+    auto &work = reinterpret_cast<Selection *>(w.parts)[blockIdx.y];
+    int id = threadIdx.x, lane = id & 31, warp = id / 32;
+    int ranges = (lanes.position(w, first + blockIdx.y)) / RangeKeys + 1;
+    uint2 x = id < ranges ? work.ranges[id] : uint2{};
+    uint2 sum = prefixScan(x);
+    __shared__ uint2 offset[32];
+    if (lane == 31) offset[warp] = sum;
+    __syncthreads();
+    if (!warp) {
+        uint2 a = lane ? offset[lane - 1] : uint2{};
+        __syncwarp();
+        offset[lane] = prefixScan(a);
+    }
+    __syncthreads();
+    if (id < ranges) work.ranges[id] = make_uint2(offset[warp].x + sum.x - x.x, offset[warp].y + sum.y - x.y);
+}
+
+inline void selectTiles(Work w, int bound, cudaStream_t s, int first, int rows, AttentionBatch lanes = {}) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        CountDigits<<<dim3(RadixBlocks, rows), 256, 0, s>>>(w, shift, first, lanes);
+        ChooseDigit<<<dim3(1, rows), 256, 0, s>>>(w, shift, first, lanes);
+    }
+    int blocks = (bound + 8 * RangeKeys - 1) / (8 * RangeKeys);
+    ScanWinners<false><<<dim3(blocks, rows), 256, 0, s>>>(w, first, lanes);
+    ScanRanges<<<dim3(1, rows), MaxRanges, 0, s>>>(w, first, lanes);
+    ScanWinners<true><<<dim3(blocks, rows), 256, 0, s>>>(w, first, lanes);
 }
 
 // One radix selection per token, shared by all 16 heads. Resolve ties by
@@ -174,23 +427,154 @@ __global__ void SelectPositions(Work batch, int first = 0, const __grid_constant
 // Resolve cold rows once per query for all 16 heads. The full index stays
 // on device, so a long-context step reads at most Top rows from host memory.
 constexpr int StageRows = 8;
-__global__ void GatherCold(Work batch, Layer l, int first) {
+__global__ void StageContiguous(BF *dst, const BF *src, const int *position, int count, int hot) {
+    int n = *position + count - hot;
+    for (int row = blockIdx.x; row < n; row += gridDim.x) {
+        int i = row * (2 * Head / 8) + threadIdx.x;
+        reinterpret_cast<Vec8 *>(dst)[i] = reinterpret_cast<const Vec8 *>(src)[i];
+    }
+}
+
+// Keep only entries that cannot be overwritten even if every ID
+// in the next tile is new. One warp claims each miss. The following
+// kernel resolves the IDs after all copies finish, so no warp spins.
+// The table and its monotonic counter live for one attention call.
+__global__ void StageSelected(Work w, Layer l, int first, int count, int slots, int *table) {
+    int lane = threadIdx.x & 31;
+    int cutoff = table[0];
+    for (int i = rowId(); i < count * Top; i += gridDim.x * (blockDim.x / 32)) {
+        int slot = -1;
+        int pos = w.indices[first * Top + i];
+        if (pos < l.hot) continue;
+        if (!lane) {
+            int *entry = table + 2 + pos - l.hot;
+            int old = atomicAdd(entry, 0);
+            if (old >= 0 && old <= cutoff && atomicCAS(entry, old, -1) == old) {
+                int next = atomicAdd(table + 1, 1) + 1;
+                atomicExch(entry, next);
+                slot = next % slots;
+            }
+        }
+        slot = __shfl_sync(0xffffffff, slot, 0);
+        if (slot >= 0) {
+            auto src = reinterpret_cast<const Vec8 *>(l.kvRow(pos));
+            auto dst = reinterpret_cast<Vec8 *>(w.stage + size_t(slot) * 2 * Head);
+#pragma unroll
+            for (int j = lane; j < 2 * Head / 8; j += 32) dst[j] = src[j];
+        }
+    }
+}
+
+__global__ void ResolveSelected(int *ids, int count, int hot, int slots, int *table) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (!i) table[0] = max(0, table[1] + ProjectionRows * Top - slots);
+    if (i < count * Top && ids[i] >= hot) ids[i] = hot + table[2 + ids[i] - hot] % slots;
+}
+
+// Verification visits several top-k lists of the same sequence. The score
+// plane is dead after selection. Assign each selected cold position exactly
+// one staging row, including when the window straddles the top-k boundary.
+// No clear is needed: every lookup is preceded by a write in this window.
+__global__ void MarkCold(Work batch, int hot) {
+    int token = blockIdx.y, row = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = *batch.position + token + 1;
+    if (row >= Top || row >= n) return;
+    int slot = token * Top + row;
+    int pos = n <= Top ? row : batch.indices[slot];
+    if (pos >= hot) atomicExch(batch.scores + pos, unsigned(slot));
+}
+
+__global__ void GatherCold(Work batch, Layer l, int first, const unsigned *shared = nullptr) {
     int row = blockIdx.x, token = first + blockIdx.z;
     int n = *batch.position + token + 1;
     if (row >= n) return;
     int pos = n <= Top ? row : batch.indices[token * Top + row];
-    if (pos < l.hot) return;
+    if (pos < l.hot || (shared && shared[pos] != blockIdx.z * Top + row)) return;
     const BF *src = l.cold + (pos - l.hot) * 2 * Head;
     BF *dst = batch.stage + (blockIdx.z * Top + row) * 2 * Head;
+    if (l.recent.rows && pos >= *batch.position + int(gridDim.z) - l.recent.rows) {
+        __shared__ bool hit;
+        if (!threadIdx.x) {
+            int &tag = l.recent.tags[pos % l.recent.rows];
+            hit = tag == pos + 1;
+            tag = pos + 1;
+        }
+        __syncthreads();
+        if (hit) return;
+        dst = l.recent.row(pos);
+    }
     reinterpret_cast<Vec8 *>(dst)[threadIdx.x] = reinterpret_cast<const Vec8 *>(src)[threadIdx.x];
 }
 
-__device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, int j) {
+__device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, int j,
+                                        const unsigned *shared = nullptr) {
     int pos = n <= Top ? j : w.indices[j];
-    return pos < l.hot ? l.kvRow(pos) : w.stage + (blockIdx.z * Top + j) * 2 * Head;
+    if (pos < l.hot || l.cold == w.stage) return l.kvRow(pos);
+    if (l.recent.rows && pos >= *w.position + int(gridDim.z) - l.recent.rows) return l.recent.row(pos);
+    unsigned slot = shared ? shared[pos] : blockIdx.z * Top + j;
+    return w.stage + slot * 2 * Head;
 }
 
-__global__ void AttentionTiles(Work batch, const __grid_constant__ Layer l, int first, const __grid_constant__ AttentionBatch lanes = {}) {
+// Keep queries in registers and reuse each K and V across heads. Splitting
+// only the heads preserves the scalar reduction and summation order.
+template <int HeadsPerWarp>
+__global__ void SharedAttention(Work batch, Layer l, int first) {
+    constexpr int H = HeadsPerWarp;
+    int token = first + blockIdx.z, start = blockIdx.x * Tile;
+    Work w = batch.row(token);
+    int n = *w.position + token + 1, len = min(n - start, Tile);
+    if (len <= 0) return;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int head = blockIdx.y * H;
+    __shared__ const BF *rows[Tile];
+    __shared__ float scores[H][Tile];
+    if (threadIdx.x < len) rows[threadIdx.x] = attentionRow(w, l, n, start + threadIdx.x);
+    Vec8 q[H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) q[h] = reinterpret_cast<const Vec8 *>(w.projected + (head + h) * Head)[lane];
+    __syncthreads();
+    for (int i = warp; i < len; i += 8) {
+        Vec8 k = reinterpret_cast<const Vec8 *>(rows[i])[lane];
+        float a[H] = {};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#pragma unroll
+            for (int h = 0; h < H; ++h) a[h] = fmaf(float(k.a[j]), float(q[h].a[j]), a[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            float x = warpSum(a[h]);
+            if (!lane) scores[h][i] = x * (1.f / 16.f);
+        }
+    }
+    __syncthreads();
+    if (warp < H) {
+        float x = lane < len ? scores[warp][lane] : -CUDART_INF_F;
+        float y = lane + 32 < len ? scores[warp][lane + 32] : -CUDART_INF_F;
+        float m = warpMax(fmaxf(x, y));
+        scores[warp][lane] = expf(x - m);
+        scores[warp][lane + 32] = expf(y - m);
+        if (!lane) w.parts[((head + warp) * Splits + blockIdx.x) * (Head + 2) + Head] = m;
+    }
+    __syncthreads();
+    float v[H] = {};
+#pragma unroll 8
+    for (int i = 0; i < len; ++i) {
+        float x = float(rows[i][Head + threadIdx.x]);
+#pragma unroll
+        for (int h = 0; h < H; ++h) v[h] = fmaf(scores[h][i], x, v[h]);
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) w.parts[((head + h) * Splits + blockIdx.x) * (Head + 2) + threadIdx.x] = v[h];
+    if (!warp && lane < H) {
+        float total = 0;
+        for (int i = 0; i < len; ++i) total += scores[lane][i];
+        w.parts[((head + lane) * Splits + blockIdx.x) * (Head + 2) + Head + 1] = total;
+    }
+}
+
+__global__ void AttentionTiles(Work batch, const __grid_constant__ Layer l, int first,
+                               const __grid_constant__ AttentionBatch lanes = {}, const unsigned *shared = nullptr) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
     int h = blockIdx.y, start = blockIdx.x * Tile, n = lanes.position(w, token) + 1;
@@ -204,7 +588,7 @@ __global__ void AttentionTiles(Work batch, const __grid_constant__ Layer l, int 
         if (lanes.width) {
             int pos = n <= Top ? j : w.indices[j];
             rows[t] = lanes.spans[token / lanes.width].kv - size_t(pos) * l.kvStride;
-        } else rows[t] = attentionRow(w, l, n, j);
+        } else rows[t] = attentionRow(w, l, n, j, shared);
     }
     __syncthreads();
     for (int j = t >> 5; j < len; j += 8) {

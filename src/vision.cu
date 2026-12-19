@@ -17,6 +17,26 @@ using namespace nvcuda;
 // the 588-column patch projection and arbitrary image dimensions.
 __global__ void linear(const B *x,const B *weight,B *y,int n,int k,int d) {
     int t=threadIdx.x,r=blockIdx.y*32,c=blockIdx.x*32;
+#if __CUDA_ARCH__ < 800
+    // Turing lacks BF16 WMMA. Reuse each BF16 tile and accumulate
+    // directly in FP32, including the unaligned 588-column patch input.
+    __shared__ float a[32][16], b[16][32];
+    float acc[8] = {};
+    for(int i=0;i<k;i+=16) {
+        for(int j=t;j<512;j+=128) {
+            int z=i+j%16, p=r+j/16;
+            a[j/16][j%16]=p<n && z<k ? float(x[p*k+z]) : 0.f;
+            b[j%16][j/16]=z<k ? float(weight[(c+j/16)*k+z]) : 0.f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for(int z=0;z<16;++z)
+            #pragma unroll
+            for(int j=0;j<8;++j) acc[j]=fmaf(a[t/32+4*j][z],b[z][t%32],acc[j]);
+        __syncthreads();
+    }
+    for(int j=0;j<8;++j) if(r+t/32+4*j<n) y[(r+t/32+4*j)*d+c+t%32]=B(acc[j]);
+#else
     int row=(t/64)*16,col=((t/32)%2)*16;
     __shared__ B a[32*16],b[32*16];
     __shared__ float result[32*32];
@@ -39,6 +59,7 @@ __global__ void linear(const B *x,const B *weight,B *y,int n,int k,int d) {
     wmma::store_matrix_sync(result+row*32+col,acc,32,wmma::mem_row_major);
     __syncthreads();
     for(int j=t;j<1024;j+=128) if(r+j/32<n) y[(r+j/32)*d+c+j%32]=B(result[j]);
+#endif
 }
 __global__ void patches(const uchar4 *src,int sw,int sh,int w,int h,B *out) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;

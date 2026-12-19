@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels.cuh"
+#include "batch.cuh"
 #include "storage.cuh"
 #include <algorithm>
 #include <tuple>
@@ -12,25 +12,29 @@ namespace fastnano {
 class Checkpoint {
     Storage &gpu;
     Reader reader;
-    struct Conversion { BF *out; int count; size_t offset; };
+    int readers;
+    struct Conversion { BF *out; int count; size_t offset; int part; };
     std::vector<Conversion> conversions;
     std::vector<std::tuple<std::string,int,int>> scales;
-    size_t scaleCount = 0;
+    size_t scaleCount[2]{};
+    Storage *densePeer = nullptr;
     int primary = 0, peer = -1;
     BF *coldBase = nullptr;
     int coldLayer = 0;
 
     void copy(const std::string &name, void *out, const char *dtype, int rows, int cols = 0,
-              bool host = false, int part = -1) {
-        reader.tensor(name, out, dtype, rows, cols, host ? -1 : (part == 1 ? peer : primary), part);
+              bool host = false, int part = -1, int cut = 0) {
+        reader.tensor(name, out, dtype, rows, cols, host ? -1 : (part == 1 ? peer : primary), part, cut);
     }
 
-    void matrix(const std::string &name, BF *out, int rows, int cols, bool mx) {
-        copy(name + ".weight", out, "BF16", rows, cols);
+    void matrix(const std::string &name, BF *out, int rows, int cols, bool mx, int part = -1) {
+        copy(name + ".weight", out, "BF16", rows, cols, false, part);
         if (mx) {
-            conversions.push_back({out, rows * cols, scaleCount});
+            int count = rows * cols / (part < 0 ? 1 : 2);
+            auto &offset = scaleCount[part == 1];
+            conversions.push_back({out, count, offset, part});
             scales.emplace_back(name + ".qscale_weight", rows, cols / 32);
-            scaleCount += size_t(rows) * cols / 32;
+            offset += count / 32;
         }
     }
 
@@ -54,10 +58,47 @@ class Checkpoint {
     }
 
 public:
-    BF *vocabShard(Storage &owner, int rank) {
-        auto out = owner.make<BF>(size_t(Vocab / 2) * Hidden);
+    void split(Storage &storage) { densePeer = &storage; }
+
+    BF *embedding() {
+        if (!densePeer) return bf("tok_embeddings.weight", Vocab, Hidden);
+        // Read only the selected rows over PCIe. Leave VRAM for the expert pool.
+        auto &buf = gpu.host(size_t(Vocab) * Hidden * sizeof(BF));
+        copy("tok_embeddings.weight", buf.Host(), "BF16", Vocab, Hidden, true);
+        return static_cast<BF *>(buf.Device());
+    }
+
+    VocabHead vocabShard(Storage &owner, int rank, const cudaDeviceProp &prop) {
+        constexpr int rows = Vocab / 2;
+        constexpr size_t elements = size_t(rows) * Hidden;
+        if (prop.major == 7 && prop.minor == 5) {
+            // Load before allocating the expert pool. Only the final
+            // representation is charged to the persistent memory budget.
+            Storage tmp;
+            auto input = tmp.make<unsigned short>(elements);
+            copy("output.weight", input, "BF16", Vocab, Hidden, false, rank);
+            reader.flush(readers);
+            auto masks = tmp.make<VocabHead::Row>(rows);
+            InspectVocab<<<rows, 256>>>(input, masks);
+            check(cudaGetLastError());
+            std::vector<VocabHead::Row> layout(rows);
+            constexpr size_t bytes = rows * sizeof(VocabHead::Row);
+            check(cudaMemcpy(layout.data(), masks, bytes, cudaMemcpyDeviceToHost));
+            unsigned units = 0;
+            for (auto &row : layout) units = row.place(units);
+            if (size_t(units) * 128 + bytes < elements * sizeof(BF)) {
+                auto index = owner.make<VocabHead::Row>(rows);
+                auto data = owner.make<unsigned>(units * 32);
+                check(cudaMemcpy(index, layout.data(), bytes, cudaMemcpyHostToDevice));
+                PackVocab<<<rows, VocabHead::Blocks * 32>>>(input, index, data);
+                check(cudaGetLastError());
+                check(cudaStreamSynchronize(nullptr));
+                return {nullptr, index, data};
+            }
+        }
+        auto out = owner.make<BF>(elements);
         copy("output.weight", out, "BF16", Vocab, Hidden, false, rank);
-        return out;
+        return {out};
     }
 
     Connection boundary(int layer) {
@@ -66,46 +107,74 @@ public:
 
     // Read each tensor once. TP splits complete output rows into adjacent
     // records, ready for a cache miss without further repacking.
-    void experts(Layer &l, int layer, bool hybrid) {
+    void experts(Layer &l, int layer, bool hybrid, const int *order = nullptr) {
         std::string p = layer < 0 ? "mtp_layers.0.experts." : "layers." + std::to_string(layer) + ".experts.";
         Expert *host = nullptr;
         if (hybrid) {
-            auto &records = gpu.host(Experts * ExpertBytes);
+            auto &records = gpu.host((Experts - l.residentSlots) * ExpertBytes);
             host = static_cast<Expert *>(records.Host());
-            l.backing = static_cast<const Expert *>(records.Device());
+            l.backing = static_cast<Expert *>(records.Device());
         }
         for (int i = 0; i < Experts; ++i) {
-            auto base = p + std::to_string(i);
-            auto schedule = [&](auto &rec, int part) {
-                copy(base + ".w1.weight", rec.w1, "U8", ExpertDim, Latent / 2, host, part);
-                copy(base + ".w2.weight", rec.w2, "U8", Latent, ExpertDim / 2, host, part);
-                copy(base + ".w1.weight_scale", rec.s1, "U8", ExpertDim, Latent / 32, host, part);
-                copy(base + ".w2.weight_scale", rec.s2, "U8", Latent, ExpertDim / 32, host, part);
-            };
-            if (!l.localShard) schedule(host ? host[i] : l.expert(i), -1);
-            else for (int r = 0; r < 2; ++r) {
-                auto *target = host ? reinterpret_cast<Shard *>(host+i)+r
-                                    : (r ? l.peerShard : l.localShard)+i*l.expertStride;
-                schedule(*target, r);
+            auto base = p + std::to_string(order ? order[i] : i);
+            bool cold = host && i >= l.residentSlots;
+            auto *row = cold ? host + (i - l.residentSlots) : nullptr;
+            if (!l.localShard.data || l.placement.total) {
+                auto *record = row;
+                int device = cold ? -1 : primary;
+                if (!cold && l.placement.total) {
+                    int slot = l.placement.locate(i);
+                    if (slot < 0) device = peer;
+                    record = reinterpret_cast<Expert *>(slot < 0 ? l.peerShard.at(~slot) : l.localShard.at(slot));
+                } else if (!cold) record = &l.expert(i);
+                reader.tensor(base + ".w1.weight", record->w1, "U8", ExpertDim, Latent / 2, device);
+                reader.tensor(base + ".w2.weight", record->w2, "U8", Latent, ExpertDim / 2, device);
+                reader.tensor(base + ".w1.weight_scale", record->s1, "U8", ExpertDim, Latent / 32, device);
+                reader.tensor(base + ".w2.weight_scale", record->s2, "U8", Latent, ExpertDim / 32, device);
+                continue;
+            }
+            for (int r = 0; r < 2; ++r) {
+                const auto &shard = r ? l.peerShard : l.localShard;
+                auto *dst = cold ? reinterpret_cast<unsigned char *>(row) + r * l.localShard.bytes()
+                                 : shard.at(i * l.expertStride);
+                copy(base + ".w1.weight", dst, "U8", ExpertDim, Latent / 2, cold, r, l.localShard.up);
+                dst += shard.up * Latent / 2;
+                copy(base + ".w2.weight", dst, "U8", Latent, ExpertDim / 2, cold, r, l.localShard.down);
+                dst += shard.down * ExpertDim / 2;
+                copy(base + ".w1.weight_scale", dst, "U8", ExpertDim, Latent / 32, cold, r, l.localShard.up);
+                dst += shard.up * Latent / 32;
+                copy(base + ".w2.weight_scale", dst, "U8", Latent, ExpertDim / 32, cold, r, l.localShard.down);
             }
         }
     }
 
-    void finish(int threads) {
-        Storage scratch;
-        float *all = scratch.make<float>(scaleCount);
+    void flush() { reader.flush(readers); }
+
+    void finish() {
+        Storage scratch[2];
+        float *all[2]{};
+        for (int r = 0; r < 2; ++r) if (scaleCount[r]) {
+            DeviceGuard guard(r ? peer : primary);
+            all[r] = scratch[r].make<float>(scaleCount[r]);
+        }
         for (size_t i = 0; i < scales.size(); ++i) {
             auto &[name, rows, cols] = scales[i];
-            copy(name, all + conversions[i].offset, "F32", rows, cols);
+            auto &op = conversions[i];
+            copy(name, all[op.part == 1] + op.offset, "F32", rows, cols, false, op.part);
         }
-        reader.finish(threads);
-        for (auto &op : conversions)
-            ConvertMX8<<<(op.count + 255)/256, 256>>>(op.out, all + op.offset, op.count);
-        check(cudaGetLastError());
-        check(cudaStreamSynchronize(nullptr));
+        reader.finish(readers);
+        for (int r = 0; r < 2; ++r) if (scaleCount[r]) {
+            DeviceGuard guard(r ? peer : primary);
+            for (auto &op : conversions) if ((op.part == 1) == r)
+                ConvertMX8<<<(op.count + 255)/256, 256>>>(op.out, all[r] + op.offset, op.count);
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(nullptr));
+            scratch[r].clear();
+        }
     }
 
-    Checkpoint(Storage &gpu, const std::string &dir, int other) : gpu(gpu), reader(dir), peer(other) {
+    Checkpoint(Storage &gpu, const std::string &dir, int other, int threads)
+        : gpu(gpu), reader(dir), readers(threads), peer(other) {
         check(cudaGetDevice(&primary));
     }
 
@@ -129,7 +198,8 @@ public:
         if (draft) l.mixer.norm = bf(p + "attention_norm.weight", Hidden);
         else l.mixer = connection(p, "attention");
         bool delta = !draft && Pattern[i] == 'M';
-        l.project = gpu.make<BF>((delta ? GDP : Sparse) * Hidden);
+        bool split = densePeer && !draft;
+        l.project = gpu.make<BF>((delta ? GDP - (split ? Keys : 0) : Sparse) * Hidden);
         BF *next = l.project;
         auto proj = [&](const char *name, int n, bool mx = false) {
             matrix(a + name, next, n, Hidden, mx);
@@ -137,7 +207,11 @@ public:
         };
         if (delta) {
             proj("wq", Q);
-            proj("wk", Keys);
+            if (split) {
+                DeviceGuard guard(peer);
+                l.peerKeys = densePeer->make<BF>(Keys * Hidden);
+                reader.tensor(a + "wk.weight", l.peerKeys, "BF16", Keys, Hidden, peer);
+            } else proj("wk", Keys);
             proj("wv", Values);
             proj("wo_gate", Heads * V);
             proj("w_decay", Heads);
@@ -187,10 +261,18 @@ public:
             else l.ffn = connection(p, "ffn");
             auto base = p + (moe ? "shared_experts." : "ffn.ffn.");
             int d = moe ? ExpertDim : DenseDim;
-            l.up = gpu.make<BF>(Hidden * d);
-            l.down = gpu.make<BF>(Hidden * d);
-            matrix(base + "w1", l.up, d, Hidden, true);
-            matrix(base + "w2", l.down, Hidden, d, true);
+            auto loadPair = [&](Storage &owner, BF *&up, BF *&down, int part) {
+                int count = Hidden * d / (split ? 2 : 1);
+                up = owner.make<BF>(count);
+                down = owner.make<BF>(count);
+                matrix(base + "w1", up, d, Hidden, true, part);
+                matrix(base + "w2", down, Hidden, d, true, part);
+            };
+            loadPair(gpu, l.up, l.down, split ? 0 : -1);
+            if (split) {
+                DeviceGuard guard(peer);
+                loadPair(*densePeer, l.peerUp, l.peerDown, 1);
+            }
         }
         return l;
     }

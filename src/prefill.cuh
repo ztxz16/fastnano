@@ -3,6 +3,9 @@
 #include "attention.cuh"
 #include "grouped.cuh"
 #include "cache.cuh"
+#ifdef FASTNANO_SM75
+#include "sm75.cuh"
+#endif
 #include "tensor_parallel.cuh"
 #include <cublas_v2.h>
 #include <map>
@@ -46,6 +49,9 @@ __global__ void Router(Work w, Layer l) {
 }
 
 struct Blas {
+#ifdef FASTNANO_SM75
+    MatrixEngine engine;
+#endif
     struct Op {
         cudaGraphExec_t graph = nullptr;
         Op() = default;
@@ -60,13 +66,21 @@ struct Blas {
     cudaStream_t main=nullptr;
     bool planning=false, planBatch=false;
     int bucket(int n) const {
+#ifdef FASTNANO_SM75
+        return std::min(MatrixEngine::planColumns(n), capacity);
+#else
         if(n<=4) return n;
         if(n>32 && n<64) return 63; // Preserve the sub-64 BF16 path.
         int unit=n<=32 ? 8 : n<=128 ? 32 : n<=512 ? 64 : n<=1024 ? 128 : n<=MaxPrefill ? 256 : 1024;
         return std::min((n+unit-1)/unit*unit,capacity);
+#endif
     }
     template<class F>
     bool replay(const void *weight, const void *src, const void *out, int n, F submit) {
+#ifdef FASTNANO_SM75
+        // Only the inner GEMM uses the engine's fixed scratch addresses.
+        return false;
+#else
         if(!planning && !sealed()) return false;
         n=bucket(n);
         Key key{uintptr_t(weight),uintptr_t(src),uintptr_t(out),n};
@@ -91,6 +105,7 @@ struct Blas {
             check(cudaGraphLaunch(it->second.graph,main));
         }
         return true;
+#endif
     }
     cublasHandle_t handle = nullptr;
     cudaStream_t side = nullptr;
@@ -182,11 +197,15 @@ struct Blas {
         main=s;
         capacity=rows;
         chunk=limit;
+#ifdef FASTNANO_SM75
+        engine.init(gpu, s);
+#else
         constexpr size_t bytes = 32ull << 20;
         void *work = gpu.make<unsigned char>(bytes);
         require(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS &&
                 cublasSetStream(handle, s) == CUBLAS_STATUS_SUCCESS &&
                 cublasSetWorkspace(handle, work, bytes) == CUBLAS_STATUS_SUCCESS, "cannot initialize cuBLAS");
+#endif
     }
 
     template<class T>
@@ -196,6 +215,10 @@ struct Blas {
     }
     template<class T>
     void multiply(int n, int rows, int k, BF *weight, BF *src, T *out, int inStride, int outStride) {
+#ifdef FASTNANO_SM75
+        if (planning) engine.prepare(n, rows, k);
+        else engine.multiply(n, rows, k, weight, src, out, inStride ? inStride : k, outStride ? outStride : rows);
+#else
         float one = 1, zero = 0;
         const auto type = sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_16BF;
         int lhs = inStride ? inStride : k, dst = outStride ? outStride : rows;
@@ -203,19 +226,148 @@ struct Blas {
                                 weight, CUDA_R_16BF, k, src, CUDA_R_16BF, lhs,
                                 &zero, out, type, dst, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         require(err == CUBLAS_STATUS_SUCCESS, "cuBLAS GEMM failed");
+#endif
     }
 };
 
+constexpr int PeerSelectionMin = 32 * 1024;
+constexpr int SplitIndexRows = 64 * 1024;
+
+#ifdef FASTNANO_SM75
+// The peer's expert intermediate is idle throughout attention. Score one
+// tile ahead of the owner and return only the selected IDs. No new storage
+// or persistent duplicate of the KV index is required.
+struct IndexPipeline {
+    static constexpr int Pitch = Sparse - QKV;
+    int scoreRows = ProjectionRows;
+    Work local;
+    BF *keys;
+    TensorParallel *tp;
+
+    bool init(TensorParallel *pair, Work w, Layer l, int n, int limit, cudaStream_t s) {
+        if (!pair || !pair->splitDense || n < 512 || limit <= 8192) return false;
+        // The returned ID tile uses uint4 transactions, even on an odd tail.
+        size_t query = (size_t(n) * Pitch + 7) & ~size_t(7);
+        size_t ids = size_t(n) * Top * 2;
+        size_t need = 8 + query + ids + size_t(limit) * Index;
+        size_t space = size_t(pair->scratchRows) * Selected * ExpertDim;
+        if (need > space) return false;
+        // The two contiguous half input planes of the peer GEMM hold
+        // up to twelve 1M score rows. Tile the scores independently of
+        // the attention tile when a complete score matrix no longer fits.
+        bool borrow = need + size_t(limit) * 2 * ProjectionRows > space;
+        if (borrow) {
+            if (limit <= SplitIndexRows) return false;
+            scoreRows = std::min(ProjectionRows, MatrixEngine::Elements / limit / 2 * 2);
+            if (scoreRows < 1) return false;
+        }
+        tp = pair;
+        local = w;
+        local.capacity = limit;
+        local.projected = tp->work.expertUp;
+        local.indices = reinterpret_cast<int *>(local.projected + query);
+        keys = local.projected + query + ids;
+        local.position = reinterpret_cast<int *>(keys + size_t(limit) * Index);
+        local.scores =
+            borrow ? reinterpret_cast<unsigned *>(tp->peerGemm.a) : reinterpret_cast<unsigned *>(local.position + 4);
+        // No dense operation uses the peer GEMM output during sparse selection.
+        static_assert(sizeof(Selection) * ProjectionRows <= MatrixEngine::Out * sizeof(float));
+        local.parts = tp->peerGemm.c;
+        tp->begin(s);
+        DeviceGuard guard(tp->peer);
+        auto p = tp->stream;
+        PullTile<<<1, 1, 0, p>>>(local.position, w.position, 1, 1);
+        // SelectPositions skips the dense initial prefix. A captured tile
+        // can span that boundary; initialize the IDs copied back in bulk.
+        check(cudaMemsetAsync(local.indices, 0, std::min(n, Top) * Top * sizeof(int), p));
+        // Score the same transposed index on either rank. Unlike decode
+        // graphs, this prefill call knows the exact live prefix.
+        PullTile<<<(limit + 7) / 8, 128, 0, p>>>(reinterpret_cast<uint4 *>(keys),
+            reinterpret_cast<const uint4 *>(l.index), limit * (Index / 8), limit * (Index / 8));
+        PullTile<<<dim3((Pitch + 255) / 256, n), 128, 0, p>>>(reinterpret_cast<unsigned *>(local.projected),
+                                                              reinterpret_cast<const unsigned *>(w.projected + QKV),
+                                                              Pitch / 2, GDP / 2);
+        return true;
+    }
+
+    // The owner's fixed work (KV staging, 16 heads and merge) costs
+    // about as much as scoring 4M key/query pairs. As the prefix grows,
+    // split more evenly. Keep both tiles even for two-query scoring.
+    int peerRows(int count) const {
+        if (local.capacity <= SplitIndexRows) return count;
+        int extra = ((1 << 20) + local.capacity / 2) / local.capacity;
+        return std::min(count, ProjectionRows / 2 + 2 * extra);
+    }
+
+    void submit(Work w, int start, int n) {
+        DeviceGuard guard(tp->peer);
+        auto p = tp->stream;
+        int count = peerRows(std::min(n - start, ProjectionRows));
+        for (int i = 0; i < count; i += scoreRows) {
+            int rows = std::min(scoreRows, count - i);
+            TiledIndex<2, Pitch, true><<<dim3((rows + 1) / 2, 128), 128, 0, p>>>(local, keys, start + i, rows);
+            if (local.capacity > PeerSelectionMin)
+                selectTiles(local, local.capacity, p, start + i, rows);
+            else
+                SelectPositions<<<dim3(1, 1, rows), 256, 0, p>>>(local, start + i);
+        }
+        int length = count * Top / 4;
+        PullTile<<<(length + 127) / 128, 128, 0, p>>>(reinterpret_cast<uint4 *>(w.indices + start * Top),
+                                                      reinterpret_cast<const uint4 *>(local.indices + start * Top),
+                                                      length, length);
+        check(cudaEventRecord(tp->done, p));
+    }
+};
+
+#endif
+
 inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bool prefill = false,
-                            AttentionBatch lanes = {}) {
+                            AttentionBatch lanes = {}, TensorParallel *tp = nullptr) {
+    if (prefill || lanes.width || n > StageRows) l.recent = {};
     SparseCache<<<dim3(10, 1, n), Experts, 0, s>>>(w, l, lanes);
-    const bool stage = l.cold && maxPosition > l.hot;
-    // Sparse layers start their experts after attention. Use that idle
-    // plane to select more queries per launch without growing KV scratch.
+#ifdef FASTNANO_SM75
+    IndexPipeline pipe;
+    bool peerIndex = prefill && pipe.init(tp, w, l, n, maxPosition, s);
+    if (peerIndex) pipe.submit(w, 0, n);
+#else
+    constexpr bool peerIndex = false;
+#endif
+    int *table = nullptr;
+    int slots = 0;
+    bool stage = l.cold && maxPosition > l.hot;
+    // The FFN's up projection is idle during the sparse mixer. Scores
+    // grow from its front, and a long cold prefix can use the other end.
+    // Never copy more rows than the individual top-k gathers would read.
+    constexpr int rowWords = 2 * Head * sizeof(BF) / sizeof(unsigned);
+    int scratch = n * Selected * ExpertDim * int(sizeof(BF)) / int(sizeof(unsigned));
+    // Only an unpacked prompt may use the entire FFN workspace. For
+    // packed or interleaved traffic retain each span's own scratch bounds.
+    if (stage && prefill) {
+        int cold = maxPosition - l.hot;
+        if (cold <= n * Top && (cold <= StageRows * Top || cold <= scratch / rowWords)) {
+            if (cold > StageRows * Top) {
+                scratch -= cold * rowWords;
+                w.stage = w.expertUp + size_t(scratch) * (sizeof(unsigned) / sizeof(BF));
+            }
+            StageContiguous<<<std::min(4096, cold), 2 * Head / 8, 0, s>>>(w.stage, l.cold, w.position, n, l.hot);
+            l.cold = w.stage;
+            stage = false;
+        } else if (tp && tp->splitDense && maxPosition - n >= Top &&
+                   scratch / rowWords >= ProjectionRows * Top && cold + 2 <= n * DenseDim / 2) {
+            // Keep a rolling window of selected cold rows when the entire
+            // prefix no longer fits. Both scratch planes die before FFN.
+            slots = scratch / rowWords;
+            table = reinterpret_cast<int *>(w.sharedUp);
+            check(cudaMemsetAsync(table, 0, (cold + 2) * sizeof(int), s));
+            w.stage = w.expertUp;
+            scratch = 0;
+            stage = false;
+        }
+    }
     int group = ProjectionRows;
-    if (prefill && maxPosition > Top && n > ProjectionRows) {
-        constexpr int words = Selected * ExpertDim * sizeof(BF) / sizeof(unsigned);
-        int tiles = n * words / w.capacity / ProjectionRows;
+    const bool parallel = maxPosition > (prefill ? SplitIndexRows : ParallelSelectionMin);
+    if (!peerIndex && !parallel && prefill && maxPosition > Top && n > ProjectionRows) {
+        int tiles = scratch / w.capacity / ProjectionRows;
         if (tiles >= 2) {
             w.scores = reinterpret_cast<unsigned *>(w.expertUp);
             group = std::min(8, tiles) * ProjectionRows;
@@ -223,19 +375,57 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
     }
     for (int start = 0; start < n; start += ProjectionRows) {
         int count = std::min(n - start, ProjectionRows);
+#ifdef FASTNANO_SM75
+        if (peerIndex) {
+            int remote = pipe.peerRows(count);
+            if (remote < count) {
+                int rows = count - remote;
+                TiledIndex<2, GDP, true><<<dim3((rows + 1) / 2, 256), 128, 0, s>>>(w, l.index, start + remote, rows);
+                selectTiles(w, maxPosition, s, start + remote, rows);
+            }
+            tp->join(s);
+            if (start + count < n) pipe.submit(w, start + count, n);
+        } else
+#endif
         if (maxPosition > Top && start % group == 0) {
             int span = std::min(n - start, group);
+#ifdef FASTNANO_SM75
+            int width = lanes.width ? lanes.width : span;
+            int blocks = prefill ? 128 : std::min(2048, (maxPosition + 15) / 16);
+            if (width == 1)
+                TiledIndex<1, GDP, true><<<dim3(1, blocks, span), 128, 0, s>>>(w, l.index, start, 1, lanes);
+            else
+                TiledIndex<2, GDP, true><<<dim3((width + 1) / 2, blocks, span / width), 128, 0, s>>>(
+                    w, l.index, start, width, lanes);
+#else
             int blocks = std::min(2048, (maxPosition + 3) / 4);
             if (prefill) PrefillIndex<<<dim3((blocks + 7) / 8, (span + 3) / 4), 128, 0, s>>>(w, l.index, start, span);
             else IndexScores<<<dim3(blocks, 1, count), 128, 0, s>>>(w, l.index, start, lanes);
-            SelectPositions<<<dim3(1, 1, span), 256, 0, s>>>(w, start, lanes);
+#endif
+            if (parallel) selectTiles(w, maxPosition, s, start, span, lanes);
+            else SelectPositions<<<dim3(1, 1, span), 256, 0, s>>>(w, start, lanes);
         }
+        Layer rowsLayer = l;
+        if (table) {
+            StageSelected<<<std::min(2048, count * Top / 8), 256, 0, s>>>(w, l, start, count, slots, table);
+            ResolveSelected<<<count * Top / 256, 256, 0, s>>>(w.indices + start * Top, count, l.hot, slots, table);
+            rowsLayer.cold = w.stage;
+        }
+        // Only combine adjacent verification rows within a single lane.
+        // Packed batches and multi-tile prefill retain their own layouts.
+        const bool share = stage && !prefill && !lanes.width && n > 1 && n <= StageRows;
+        const unsigned *shared = share ? w.scores : nullptr;
+        if (share) MarkCold<<<dim3((Top + 255) / 256, n), 256, 0, s>>>(w, l.hot);
         int step = stage ? StageRows : count;
         for (int i = 0; i < count; i += step) {
             int rows = std::min(step, count - i);
-            if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i);
-            if (prefill) PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, l, start + i);
-            else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i, lanes);
+            if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, shared);
+#ifdef FASTNANO_SM75
+            if (prefill) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, rows), Head, 0, s>>>(w, rowsLayer, start + i);
+#else
+            if (prefill) PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, rowsLayer, start + i);
+#endif
+            else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i, lanes, shared);
         }
         AttentionMerge<<<dim3(AttnHeads, 1, count), Head, 0, s>>>(w, start, lanes);
     }
@@ -248,6 +438,13 @@ inline void tensorExperts(Work w, Layer l, int jobs, cudaStream_t s) {
 
 struct PrefillBatch {
     static constexpr int SmallRows = 128;
+#ifdef FASTNANO_SM75
+    // cuBLAS can change its reduction order even for large GEMMs.
+    // Preserve the geometry of each prompt on Turing.
+    static constexpr bool SeparateProjections = true;
+#else
+    static constexpr bool SeparateProjections = false;
+#endif
     struct Span {
         const Layer *layers;
         int *tokens, *position;
@@ -275,6 +472,11 @@ inline void projectSpans(const PrefillBatch &batch, BF *src, int stride, T *out,
                          BF *input, T *output, cudaStream_t s, F project) {
     for (int j = 0; j < batch.size; ++j) {
         const auto &span = batch.spans[j];
+        // SM75 graphs bind only the inner GEMM scratch, not these pointers.
+        if constexpr (PrefillBatch::SeparateProjections) {
+            project(span.count, src + span.first * stride, out + span.first * pitch);
+            continue;
+        }
         check(cudaMemcpyAsync(input, src + span.first * stride, span.count * stride * sizeof(BF),
                               cudaMemcpyDeviceToDevice, s));
         project(span.count, input, output);
@@ -296,45 +498,56 @@ inline void denseRows(Blas &blas, Work w, int n, int rows, int k, BF *weight, BF
     else project(n, src, out);
 }
 
-inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s,
-                         const PrefillBatch *batch = nullptr, int layer = 0) {
-    if (l.gateDown) {
-        // A wider FP32 gate GEMM can change the reduction order and flip
-        // top-10 routing. Replay each lane's original shape at fixed addresses.
-        // Both scratch planes are dead until the mixer projection below.
-        auto gate = [&](int m, BF *in, float *out) { blas.gemm(m, Experts, Hidden, l.gateDown, in, out, 2 * Hidden); };
-        auto down = [&](int m, BF *in, BF *out) {
-            blas.gemm(m, Latent, Hidden, l.gateDown + Experts * Hidden, in, out, 2 * Hidden);
-        };
-        auto *temp = reinterpret_cast<BF *>(w.parts);
-        if (blas.planning && blas.planBatch && n <= blas.chunk) {
-            gate(n, w.projected, w.parts);
-            down(n, w.projected, temp);
-        }
-        if (batch) {
-            // The gate and latent projections share one input. Reuse both
-            // the staged rows and the output workspace in stream order.
-            for (int j = 0; j < batch->size; ++j) {
-                const auto &span = batch->spans[j];
-                Work row = span.view(w);
-                check(cudaMemcpyAsync(w.projected, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
-                                      cudaMemcpyDeviceToDevice, s));
-                gate(span.count, w.projected, w.parts);
-                check(cudaMemcpyAsync(row.router, w.parts, span.count * Experts * sizeof(float),
-                                      cudaMemcpyDeviceToDevice, s));
-                down(span.count, w.projected, temp);
-                check(cudaMemcpyAsync(row.latent, temp, span.count * Latent * sizeof(BF),
-                                      cudaMemcpyDeviceToDevice, s));
-            }
-        } else {
-            gate(n, w.shortcut, w.router);
-            down(n, w.shortcut, w.latent);
-        }
+inline void prefillShortcut(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const PrefillBatch *batch) {
+    // A wider FP32 gate GEMM can change the reduction order and flip
+    // top-10 routing. Replay each lane's original shape at fixed addresses.
+    // Both scratch planes are dead until the mixer projection below.
+    auto gate = [&](int m, BF *in, float *out) { blas.gemm(m, Experts, Hidden, l.gateDown, in, out, 2 * Hidden); };
+    auto down = [&](int m, BF *in, BF *out) {
+        blas.gemm(m, Latent, Hidden, l.gateDown + Experts * Hidden, in, out, 2 * Hidden);
+    };
+    auto *temp = reinterpret_cast<BF *>(w.parts);
+    if (blas.planning && blas.planBatch && n <= blas.chunk) {
+        gate(n, w.projected, w.parts);
+        down(n, w.projected, temp);
     }
+    if (batch && PrefillBatch::SeparateProjections) {
+        projectSpans(*batch, w.shortcut, 2 * Hidden, w.router, Experts, w.projected, w.parts, s, gate);
+        projectSpans(*batch, w.shortcut, 2 * Hidden, w.latent, Latent, w.projected, temp, s, down);
+    } else if (batch) {
+        // The gate and latent projections share one input. Reuse both
+        // the staged rows and the output workspace in stream order.
+        for (int j = 0; j < batch->size; ++j) {
+            const auto &span = batch->spans[j];
+            Work row = span.view(w);
+            check(cudaMemcpyAsync(w.projected, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
+                                  cudaMemcpyDeviceToDevice, s));
+            gate(span.count, w.projected, w.parts);
+            check(cudaMemcpyAsync(row.router, w.parts, span.count * Experts * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, s));
+            down(span.count, w.projected, temp);
+            check(cudaMemcpyAsync(row.latent, temp, span.count * Latent * sizeof(BF),
+                                  cudaMemcpyDeviceToDevice, s));
+        }
+    } else {
+        gate(n, w.shortcut, w.router);
+        down(n, w.shortcut, w.latent);
+    }
+}
+
+inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s,
+                         const PrefillBatch *batch = nullptr, int layer = 0, TensorParallel *tp = nullptr) {
+    if (l.gateDown) prefillShortcut(blas, w, l, n, s, batch);
     if (l.state) {
-        // The wide GDP input projection also batches short continuations.
-        // Its narrower output still needs each lane's own reduction plan.
-        blas.gemm(n, GDP, Hidden, l.project, w.input, w.projected);
+        auto input = [&](int m, BF *src, BF *out) {
+#ifdef FASTNANO_SM75
+            if (l.peerKeys) return tp->prefillProject(src, out, l, m, s, blas.planning);
+#endif
+            blas.gemm(m, GDP, Hidden, l.project, src, out);
+        };
+        if (batch && PrefillBatch::SeparateProjections)
+            projectSpans(*batch, w.input, Hidden, w.projected, GDP, nullptr, static_cast<BF *>(nullptr), s, input);
+        else input(n, w.input, w.projected);
         if (!blas.planning) {
             if (l.gateDown) Router<<<n, Experts, 0, s>>>(w, l);
             if (l.gateDown && blas.side) {
@@ -374,13 +587,13 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
         };
         auto *temp = w.projected + blas.capacity * Queries;
         if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) output(n, w.projected, temp);
-        if (batch && batch->small)
+        if (batch && (batch->small || PrefillBatch::SeparateProjections))
             projectSpans(*batch, w.mix, Queries, w.update, Hidden, w.projected, temp, s, output);
         else output(n, w.mix, w.update);
     } else {
         auto qkv = [&](int m, BF *in, BF *out) { blas.gemm(m, QKV, Hidden, l.project, in, out, Hidden, GDP); };
         if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) qkv(n, w.sharedUp, w.expertUp);
-        if (batch && batch->small)
+        if (batch && (batch->small || PrefillBatch::SeparateProjections))
             projectSpans(*batch, w.input, Hidden, w.projected, GDP, w.sharedUp, w.expertUp, s, qkv);
         else qkv(n, w.input, w.projected);
         // Short prompts only need the index keys. Longer spans query
@@ -403,23 +616,30 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                 const auto &span = batch->spans[j];
                 Work row = span.view(w);
                 int last = span.end();
-                if (last > Top) {
-                    check(cudaMemcpyAsync(w.sharedUp, row.indexQ, span.count * Hidden * sizeof(BF),
+                if constexpr (PrefillBatch::SeparateProjections) {
+                    if (last > Top) queries(span.count, row.indexQ, row.projected);
+                    keys(span.count, row.shortcut, row.projected);
+                } else {
+                    if (last > Top) {
+                        check(cudaMemcpyAsync(w.sharedUp, row.indexQ, span.count * Hidden * sizeof(BF),
+                                              cudaMemcpyDeviceToDevice, s));
+                        queries(span.count, w.sharedUp, w.expertUp);
+                    }
+                    check(cudaMemcpyAsync(w.sharedUp, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
                                           cudaMemcpyDeviceToDevice, s));
-                    queries(span.count, w.sharedUp, w.expertUp);
+                    keys(span.count, w.sharedUp, w.expertUp);
+                    int begin = last > Top ? QKV : key;
+                    check(cudaMemcpy2DAsync(row.projected + begin, GDP * sizeof(BF), w.expertUp + begin, GDP * sizeof(BF),
+                                            (Sparse - begin) * sizeof(BF), span.count, cudaMemcpyDeviceToDevice, s));
                 }
-                check(cudaMemcpyAsync(w.sharedUp, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
-                                      cudaMemcpyDeviceToDevice, s));
-                keys(span.count, w.sharedUp, w.expertUp);
-                int begin = last > Top ? QKV : key;
-                check(cudaMemcpy2DAsync(row.projected + begin, GDP * sizeof(BF), w.expertUp + begin, GDP * sizeof(BF),
-                                        (Sparse - begin) * sizeof(BF), span.count, cudaMemcpyDeviceToDevice, s));
-                sparseAttention(row, span.layers[layer], span.count, last, s, true);
+                Layer local = span.layers[layer];
+                local.routerBias = l.routerBias;
+                sparseAttention(row, local, span.count, last, s, true, {}, tp);
             }
         } else {
             queries(n, w.indexQ, w.projected);
             keys(n, w.shortcut, w.projected);
-            if (!blas.planning) sparseAttention(w, l, n, end, s, true);
+            if (!blas.planning) sparseAttention(w, l, n, end, s, true, {}, tp);
         }
         denseRows(blas, w, n, Hidden, Queries, l.output, w.mix, w.update, l.out8, s, batch);
     }
@@ -430,7 +650,8 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
     bool moe = l.gateDown != nullptr;
     int d = moe ? ExpertDim : DenseDim;
     bool early = moe && l.state && blas.side;
-    if (!blas.planning && moe && !early) {
+    bool pipelined = moe && cache.canPipeline(l, n);
+    if (!blas.planning && moe && !early && !pipelined) {
         bool hybrid = active < Experts;
         SortRoutes<<<1, Experts, 0, s>>>(w, n * Selected, hybrid ? cache.view.keyToSlot : nullptr);
         int stride = hybrid ? active : n * Selected;
@@ -445,6 +666,22 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
             else tensorExperts(w, l, jobs, s);
         }
     }
+#ifdef FASTNANO_SM75
+    if (l.peerUp) {
+        if (blas.planning) tp->prepareFFN(n, d);
+        else {
+            auto project = [&](Work row, int count) {
+                if (moe) tp->sharedFFN<ExpertDim>(row, l, count, s);
+                else tp->sharedFFN<DenseDim>(row, l, count, s);
+            };
+            if (batch) {
+                for (int j = 0; j < batch->size; ++j)
+                    project(batch->spans[j].view(w), batch->spans[j].count);
+            } else project(w, n);
+        }
+        return;
+    }
+#endif
     denseRows(blas, w, n, d, Hidden, l.up, w.input, w.sharedUp, l.up8, s, batch);
     if (!blas.planning) {
         if (early) check(cudaStreamWaitEvent(s, blas.done));
@@ -454,7 +691,7 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
     if (moe) {
         auto raise = [&](int m, BF *in, BF *out) { blas.gemm(m, Hidden, Latent, l.raise, in, out); };
         if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) raise(n, w.sharedUp, w.projected);
-        if (batch && batch->small)
+        if (batch && (batch->small || PrefillBatch::SeparateProjections))
             projectSpans(*batch, w.latent, Latent, w.extra, Hidden, w.sharedUp, w.projected, s, raise);
         else raise(n, w.latent, w.extra);
     }

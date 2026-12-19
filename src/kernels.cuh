@@ -13,27 +13,66 @@ struct Connection {
     BF *read = nullptr, *norm = nullptr, *write = nullptr, *retain = nullptr;
 };
 
-template<int Parts>
-struct ExpertRecord {
-    unsigned char w1[MatrixSize / (2 * Parts)], w2[MatrixSize / (2 * Parts)];
-    unsigned char s1[MatrixSize / (32 * Parts)], s2[MatrixSize / (32 * Parts)];
+struct Expert {
+    unsigned char w1[MatrixSize / 2], w2[MatrixSize / 2];
+    unsigned char s1[MatrixSize / 32], s2[MatrixSize / 32];
 };
-using Expert = ExpertRecord<1>;
-using Shard = ExpertRecord<2>;
 static_assert(sizeof(Expert) == ExpertBytes);
-static_assert(2 * sizeof(Shard) == ExpertBytes);
+
+// Each rank owns complete output rows. Pack weights and scales in the
+// same order on the host and device so a miss only copies contiguous bytes.
+struct Shard {
+    unsigned char *data = nullptr;
+    int up = ExpertDim / 2, down = Latent / 2;
+    __host__ __device__ int bytes() const { return (up * Latent + down * ExpertDim) / 32 * 17; }
+    __host__ __device__ unsigned char *at(int i) const { return data + size_t(i) * bytes(); }
+
+    struct View {
+        const unsigned char *w1, *w2, *s1, *s2;
+    };
+    __device__ View operator[](int i) const {
+        auto *w1 = at(i);
+        auto *w2 = w1 + up * Latent / 2;
+        auto *s1 = w2 + down * ExpertDim / 2;
+        return {w1, w2, s1, s1 + up * Latent / 32};
+    }
+};
+
+// Interleave complete experts in the original slot namespace. Only the
+// storage address changes. A negative return value encodes a peer record.
+struct Placement {
+    int local = 0, total = 0;
+    __host__ __device__ int locate(int slot) const {
+        int before = slot * local / total;
+        return (slot + 1) * local >= (before + 1) * total ? before : ~(slot - before);
+    }
+};
+
+// Temporary decode cache borrowed from the unused FFN rows. The host
+// remains authoritative. Only the last 'rows' positions may use a slot,
+// hence two different selected positions can never claim the same row.
+struct RecentKV {
+    BF *data = nullptr;
+    int *tags = nullptr;
+    int rows = 0;
+    __device__ BF *row(int pos) const { return data + size_t(pos % rows) * 2 * Head; }
+};
 
 struct Layer {
+    RecentKV recent{};
     bool draft = false;
     unsigned char *out8 = nullptr, *up8 = nullptr, *down8 = nullptr;
     Connection mixer, shortcut, ffn;
+    BF *peerKeys = nullptr, *peerUp = nullptr, *peerDown = nullptr;
     BF *project, *output, *filter, *aLog, *bias, *oNorm;
     BF *indexQNorm, *indexQBias, *indexKNorm, *indexKBias;
     BF *gateDown, *raise, *latentNorm, *up, *down;
     float *routerBias;
     Expert *records;
-    Shard *localShard, *peerShard;
-    const Expert *backing;
+    Shard localShard, peerShard;
+    Placement placement{};
+    Expert *backing;
+    int residentSlots = 0;
     int expertStride;
     float *state;
     BF *history, *kv;
@@ -54,6 +93,7 @@ struct Work {
     int *numJobs, *order, *sorted;
     int *tokens, *position, *routes, *indices;
     BF *residual, *input, *shortcut, *indexQ, *projected, *mix, *update, *extra;
+    short *corrections = nullptr;
     BF *latent, *expertUp, *expertDown, *sharedUp;
     float *router, *weights, *parts, *logits;
     unsigned *scores;
@@ -118,7 +158,22 @@ __device__ inline float scale8(float maximum) {
 }
 
 __device__ inline BF fp8(float x, float scale) {
-    return scale == 0.f ? BF(0.f) : BF(float(__nv_fp8_e4m3(x / scale)) * scale);
+    if (scale == 0.f) return BF(0.f);
+#if __CUDA_ARCH__ == 750
+    // CUDA emulates the E4M3 conversion through double on Turing. Round
+    // directly to its FP32 reconstruction, including ties and saturation.
+    float v = x / scale;
+    unsigned bits = __float_as_uint(fabsf(v));
+    if (bits > 0x7f800000u) return BF(CUDART_NAN_F);
+    bits = min(bits, __float_as_uint(448.f));
+    // A 2^14 bias gives subnormals the E4M3 spacing of 2^-9.
+    float small = __fsub_rn(__fadd_rn(fabsf(v), 0x1p14f), 0x1p14f);
+    unsigned rounded = (bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u;
+    float mag = bits < __float_as_uint(0x1p-6f) ? small : __uint_as_float(rounded);
+    return BF(copysignf(mag, v) * scale);
+#else
+    return BF(float(__nv_fp8_e4m3(x / scale)) * scale);
+#endif
 }
 
 // Store weight-only GEMV input as BF16, with the same E4M3 rounding as the checkpoint.
