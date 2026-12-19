@@ -11,6 +11,73 @@ using namespace nano95;
 static void expect(bool ok,const char *msg) {
     if(!ok) { fprintf(stderr, "FAIL %s\n",msg); std::_Exit(2); }
 }
+
+static void checkPrefill(Nano *m,const int *ids,bool prefix,bool mtp) {
+    int lanes[]={0,1,2,3}, out[16], counts[4];
+    // Uneven spans exercise scratch reuse, prefix tails and shifted draft KV.
+    Prompt prompts[]={{ids,257,{},2},{ids+7,513,{},0},{ids+11,919,{},3},{ids+19,1050,{},1}};
+    int expected[4][9];
+    expect(prefill(m,prompts,4)==4,"pack four fresh prompts");
+    for(auto &p:prompts) {
+        expect(!p.reused,"unexpected prefix hit");
+        expected[p.lane][0]=p.token;
+    }
+    for(int t=1;t<9;++t) {
+        batch(m,4,lanes,out);
+        for(int i:lanes) expected[i][t]=out[i];
+    }
+    for(int i:lanes) release(m,i);
+    for(auto &p:prompts) {
+        int token=step(m,p.lane,p.ids,p.count,true);
+        expect(stats(m).reused==(prefix?(p.count-1)/64*64:0),"packed checkpoint");
+        expect(token==expected[p.lane][0],"first token");
+        for(int t=1;t<9;++t) expect(step(m,p.lane)==expected[p.lane][t],"prefill continuation");
+        release(m,p.lane);
+    }
+    // Move to a fresh prefix, using the same prompt in all four lanes.
+    for(auto &p:prompts) p={ids+33,1024};
+    expect(prefill(m,prompts,4)==4,"auto assign four prompts");
+    for(int i:lanes) {
+        expect(prompts[i].token==prompts[0].token,"same first token");
+        for(int j=0;j<i;++j) expect(prompts[i].lane!=prompts[j].lane,"distinct lanes");
+    }
+    if(mtp) for(int round=0;round<32;++round) {
+        expect(speculate(m,4,lanes,1,0,out,counts)==1,"one-token draft");
+        for(int i:lanes) {
+            expect(counts[i]==counts[0],"batched draft residual stride");
+            for(int k=0;k<counts[0];++k) expect(out[2*i+k]==out[k],"draft lane isolation");
+        }
+    }
+    for(int i:lanes) release(m,i);
+    Prompt pair[]={{ids+63,1536},{ids+74,1536,{.8f,1,.9f}},{ids+80,1536}};
+    expect(prefill(m,pair,3)==2 && pair[2].lane==-1,"leave excess prompts pending");
+    for(int i=0;i<2;++i) release(m,pair[i].lane);
+    if(prefix) {
+        Prompt hit[]={{ids+74,1536},{ids+80,1536}};
+        expect(prefill(m,hit,2)==1 && hit[0].reused==1472 && hit[0].token==pair[1].token,"reuse packed prefix");
+        release(m,hit[0].lane);
+    } else {
+        // Begin at the sparse top-k boundary, then consume the index keys
+        // written by Prefill on every Decode step.
+        for(int len:{16,64,128,2048}) {
+            Prompt two[]={{ids,len,{},1},{ids+34,len,{},0}};
+            int ref[2][33];
+            for(auto &p:two) {
+                ref[p.lane][0]=step(m,p.lane,p.ids,len,true);
+                for(int t=1;t<33;++t) ref[p.lane][t]=step(m,p.lane);
+                release(m,p.lane);
+            }
+            expect(prefill(m,two,2)==2,"packed boundary");
+            for(auto &p:two) expect(p.token==ref[p.lane][0],"packed first token");
+            for(int t=1;t<33;++t) {
+                batch(m,2,lanes,out);
+                for(int j=0;j<2;++j) expect(out[j]==ref[j][t],"packed boundary continuation");
+            }
+            for(auto &p:two) release(m,p.lane);
+        }
+    }
+    puts("PASS packed prefill and lane isolation");
+}
 int main(int argc,char **argv) try {
     setvbuf(stdout,nullptr,_IONBF,0);
     if(argc<3) return 2;
@@ -20,6 +87,7 @@ int main(int argc,char **argv) try {
     c.prefix=true; c.records=3; c.prefixBytes=90ull<<20; c.seed=17;
     c.mtp=3;
     auto is=[&](const char *x){return strcmp(argv[2],x)==0;};
+    if(is("packed")) c.prefix=false;
     if(is("many")) c.batch=7;
     if(is("pipe")) { c.pipeline=1; c.mtp=0; }
     if(is("tp") || is("nccl") || is("tp-elastic")) {c.tensor=1;c.backend=is("tp")?0:2;}
@@ -41,6 +109,9 @@ int main(int argc,char **argv) try {
     printf("base=%lu max=%lu elastic=%lu backend=%lu host=%lu gpu=%lu\n",x.baseSlots,x.slots,x.elastic,x.backend,x.hostBytes,x.gpuBytes);
     warm(m);
     seal();
+    if(is("packed") || is("mtp") || is("plain") || is("nccl") || is("cold"))
+        checkPrefill(m,prompt.data(),c.prefix,c.mtp);
+    if(is("packed")) { unseal(); return 0; }
     int lanes[]={0,1,2,3},out[16]{},sizes[4]{};
     Sampling cfg[]={{},{.7f,1,.9f},{.8f,20,.95f},{1.f,0,.9f}};
     int first=step(m,0,prompt.data(),71,true,nullptr,nullptr,0,logits.data());

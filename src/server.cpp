@@ -107,7 +107,7 @@ struct Call {
     View name,args;
 };
 enum class Mode {Content,Think,Name,Args};
-enum class Phase {Idle,Read,Generate,Write};
+enum class Phase {Idle,Read,Ready,Generate,Write};
 struct Client {
     int fd=-1;
     Phase phase=Phase::Idle;
@@ -506,17 +506,45 @@ struct Service {
         Arena mem{scratch.get(),0,8*MiB};
         Doc doc(&mem,1024,&mem);
         if(!parse(doc,c.input.data()+c.body,c.size) || !configure(c,doc)) return c.bad();
-        // Connection slots are fixed for poll(). Bind an engine lane only
-        // after tokenization, so an idle device snapshot can be reused.
-        c.lane=idleLane(model,c.images?nullptr:c.ids.data(),int(c.ids.size()));
+        // The vision tower reuses one device feature buffer. Consume it
+        // before parsing another image, but collect text through this poll.
+        if(!c.images) {c.phase=Phase::Ready;return;}
+        c.lane=idleLane(model,nullptr,0);
         if(c.lane<0) return c.bad();
-        owner[c.lane]=&c;
         if(c.stream) {c.output.add(sse);c.delta(opt.name,"role","assistant");}
+        owner[c.lane]=&c;
         c.phase=Phase::Generate;
         int id=step(model,c.lane,c.ids.data(),int(c.ids.size()),true,c.sample.temperature?&c.sample:nullptr,
                     features(vision),c.images);
         c.reused=stats(model).reused;
         acceptToken(c,id);
+    }
+    void startReady() {
+        Client *pending[4];
+        Prompt prompts[4];
+        int n=0;
+        auto submit=[&] {
+            for(int i=0;i<n;) {
+                int started=prefill(model,prompts+i,n-i);
+                for(int j=0;j<started;++j,++i) {
+                    auto &c=*pending[i];
+                    c.lane=prompts[i].lane;
+                    c.reused=prompts[i].reused;
+                    if(c.stream) {c.output.add(sse);c.delta(opt.name,"role","assistant");}
+                    owner[c.lane]=&c;
+                    c.phase=Phase::Generate;
+                    acceptToken(c,prompts[i].token);
+                    if(c.output.n) flush(c);
+                }
+            }
+            n=0;
+        };
+        for(auto &c:clients) if(c.phase==Phase::Ready) {
+            pending[n]=&c;
+            prompts[n++]={c.ids.data(),int(c.ids.size()),c.sample};
+            if(n==4) submit();
+        }
+        if(n) submit();
     }
     void readClient(Client &c) {
         auto &buf=c.input;
@@ -595,6 +623,7 @@ struct Service {
                     if(c.fd>=0 && c.output.n) flush(c);
                 }
             }
+            startReady();
             Batch b;
             int used=0;
             for(int i=0;i<int(clients.size()) && b.count<width;++i) {

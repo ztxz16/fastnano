@@ -357,14 +357,11 @@ class Nano {
         return l;
     }
 
-    // Shift token embeddings by one against the target activations. Populate
-    // draft KV for all prompt rows except the final one, which starts round 1.
+    // Only rows with a known next embedding enter draft KV.
     void draftPrefill(int n, const BF *hidden, int tail = 0) {
         Layer l = draftLayer(current);
         Work d = w;
         auto s = stream.handle;
-        // The combined prompt has advanced the target past the last
-        // hidden row. Only rows with a known next embedding enter draft KV.
         if (!blas.planning) DraftInput<<<dim3(2, 1, n), 768, 0, s>>>(w, draft, embedding, hidden, nullptr, tail);
         blas.gemm(n, Hidden, 2 * Hidden, draft.linear, w.shortcut, w.residual);
         if (!blas.planning) DraftNorm<0><<<dim3(1, 1, n), 768, 0, s>>>(w, l, l.mixer.norm);
@@ -407,7 +404,7 @@ class Nano {
     }
 
     void body(int n, int end, BF *trace, bool withHead = true, bool verify = false,
-              const Lanes *lanes = nullptr) {
+              const Lanes *lanes = nullptr, const PrefillBatch *packed = nullptr) {
         dim3 rows(1, 1, n);
         cudaStream_t s = stream.handle;
         Connection prev = previous;
@@ -422,7 +419,13 @@ class Nano {
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto &l = layers[i];
             bool moe = l.gateDown != nullptr;
-            if (i == 0 && lanes && rank != 2) {
+            if (i == 0 && packed) {
+                for (int j = 0; j < packed->size; ++j) {
+                    const auto &span = packed->spans[j];
+                    WideRead<true, false, false><<<dim3(1, 1, span.count), 768, 0, s>>>(
+                        span.view(w), prev, l.mixer, l.shortcut, embedding, nullptr, nullptr, false);
+                }
+            } else if (i == 0 && lanes && rank != 2) {
                 for (int j = 0; j < batch; ++j) {
                     Work row = laneWork((*lanes)[j], j * width);
                     WideRead<true, false, false><<<dim3(1, 1, width), 768, 0, s>>>(row, prev, l.mixer, l.shortcut,
@@ -470,7 +473,7 @@ class Nano {
                 if (l.state) OutputAndExperts<Heads * V><<<dim3(outRows / Warps, 1, n), Threads, 0, s>>>(w, l);
                 else OutputAndExperts<Queries><<<dim3(outRows / Warps, 1, n), Threads, 0, s>>>(w, l);
             } else if (n > 1) {
-                prefillMixer(blas, w, l, n, end, s);
+                prefillMixer(blas, w, l, n, end, s, packed, int(i));
             } else if (l.state) {
                 Project<true><<<(GDP + routes) / Warps, Threads, 0, s>>>(w, l);
                 DeltaProduct<false><<<Heads + int(moe), Experts, 0, s>>>(w, l, 1);
@@ -486,7 +489,7 @@ class Nano {
             if (l.up) {
                 WideRead<false, true, false><<<rows, 768, 0, s>>>(w, l.mixer, l.ffn, {}, nullptr, nullptr, nullptr, false);
                 if (n > 1 && !lanes)
-                    prefillFFN(blas, w, l, n, s, caches[i], active == Experts ? Experts : slots, tp.get());
+                    prefillFFN(blas, w, l, n, s, caches[i], active == Experts ? Experts : slots, tp.get(), packed);
                 else if (moe) ffn<ExpertDim>(l, s, n);
                 else ffn<DenseDim>(l, s, n);
             }
@@ -502,12 +505,20 @@ class Nano {
             check(cudaGetLastError());
             return;
         }
-        if (lanes) {
-            for (int j = 0; j < batch; ++j) {
-                Work row = laneWork((*lanes)[j], j * width);
-                WideRead<false, false, false><<<dim3(1, 1, width), 768, 0, s>>>(row, prev, final, {}, nullptr, nullptr, nullptr, extra);
+        auto finish = [&](Work row, int count) {
+            WideRead<false, false, false><<<dim3(1, 1, count), 768, 0, s>>>(
+                row, prev, final, {}, nullptr, nullptr, nullptr, extra);
+        };
+        if (packed) {
+            for (int j = 0; j < packed->size; ++j) {
+                const auto &span = packed->spans[j];
+                finish(span.view(w), span.count);
             }
-        } else WideRead<false, false, false><<<rows, 768, 0, s>>>(w, prev, final, {}, nullptr, nullptr, nullptr, extra);
+            return;
+        }
+        if (lanes) {
+            for (int j = 0; j < batch; ++j) finish(laneWork((*lanes)[j], j * width), width);
+        } else finish(w, n);
         if (trace) check(cudaMemcpyAsync(trace + (layers.size()-1) * Streams * Hidden, lastResidual,
             Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
         if (lanes) {
@@ -802,12 +813,11 @@ public:
 
     void attach(Nano *stage) { second = stage; }
 
-    int idleLane(const int *ids, int count) {
-        std::lock_guard guard(lock);
+    int findIdle(const int *ids, int count, Lanes pending = {}) const {
         int best = -1, longest = 0;
         for (int i = 0; i < int(sequences.size()); ++i) {
             const auto &seq = sequences[i];
-            if (seq.length) continue;
+            if (seq.length || std::find(pending.begin(), pending.end(), i) != pending.end()) continue;
             int hit = match(seq.prefix, ids, count);
             if (best < 0 || hit > longest ||
                 (!longest && seq.prefix.empty() && !sequences[best].prefix.empty())) {
@@ -1109,7 +1119,6 @@ public:
 
     int run(const int *ids, int count, bool fresh, float *logits, unsigned short *residuals,
             int lane, const BF *images, int imageRows, const Sampling *params) {
-        std::lock_guard<std::mutex> guard(lock);
         select(lane);
         auto &seq = sequence();
         auto &prefix = seq.prefix;
@@ -1177,10 +1186,17 @@ public:
         if (ids) check(cudaMemcpyAsync(w.tokens + end - count + skip, ids + skip,
                                        (count - skip) * sizeof(int), cudaMemcpyHostToDevice, s));
         if (depth && !fresh) advanceDraft(Lanes(&lane,1));
+        return finishPrompt(ids, count, end, skip, saveAt, skip, params, logits, residuals);
+    }
+
+    int finishPrompt(const int *ids, int count, int end, int done, int saveAt, int skip,
+                     const Sampling *params, float *logits = nullptr, unsigned short *residuals = nullptr) {
+        auto &seq = sequence();
+        auto s = stream.handle;
         // Use identical target projections with or without MTP. Only
         // project the vocabulary for the final hidden row of the chunk.
         int tail = !rank && !saveAt && count <= chunk ? count : 1;
-        int remaining = count - skip - tail;
+        int remaining = count - done - tail;
         while (remaining > 0) {
             int n = std::min(chunk, remaining);
             // Snapshot on the same 64-row boundary, and preserve single-row
@@ -1229,7 +1245,8 @@ public:
         }
         check(cudaStreamSynchronize(s));
         require(token >= 0 && token < Vocab, "no finite logits");
-        if (fresh && saveAt) {
+        if (saveAt) {
+            auto &prefix = seq.prefix;
             prefix.assign(ids, ids + saveAt + (depth != 0));
             seq.reused = skip;
             remember();
@@ -1242,6 +1259,116 @@ public:
         seq.length = end;
         return token;
     }
+    int startPrompts(Prompt *requests, int count) {
+        PrefillBatch pack{};
+        int lanes[4], rows = 0;
+        bool snapshot = false;
+        for (int j = 0; j < count; ++j) {
+            const auto &p = requests[j];
+            require(p.ids && p.count > 0 && p.count <= capacity, "invalid prompt");
+            int id = p.lane == -1 ? findIdle(p.ids, p.count, Lanes(lanes, j)) : p.lane;
+            if (id == -1 && j) break;
+            require(id >= 0 && size_t(id) < sequences.size() && !sequences[id].length &&
+                    std::find(lanes, lanes + j, id) == lanes + j, "expected distinct idle lanes");
+            lanes[j] = id;
+            const auto &seq = sequences[id];
+            int save = seq.snapshot ? (p.count - 1) / ProjectionRows * ProjectionRows : 0;
+            int n = save ? save : p.count;
+            if (rank || n < 2 || n > Top || rows + n > chunk ||
+                (j && (snapshot != bool(save) || pack.small != (n <= 128)))) break;
+            pack.small = n <= 128;
+            if (save && (match(seq.prefix, p.ids, p.count) ||
+                std::any_of(saved.begin(), saved.end(), [&](const auto &r) {return match(r.ids,p.ids,p.count); })))
+                break;
+            snapshot = save != 0;
+            pack.spans[j] = {seq.layers.data(), seq.tokens, seq.position, rows, n};
+            rows += n;
+            ++pack.size;
+        }
+        auto sample = [](const Prompt &p) { return p.sampling.temperature ? &p.sampling : nullptr; };
+        if (pack.size < 2) {
+            auto &p = requests[0];
+            p.token = run(p.ids, p.count, true, nullptr, nullptr, lanes[0], nullptr, 0, sample(p));
+            p.lane = lanes[0];
+            p.reused = sequence().reused;
+            return 1;
+        }
+        auto s = stream.handle;
+        int size = pack.size;
+        Sampling params[4];
+        bool sampling = false;
+        for (int j = 0; j < size; ++j) {
+            const auto &p = requests[j];
+            for (int i = 0; i < p.count; ++i) require(unsigned(p.ids[i]) < Vocab, "invalid text token");
+            params[j] = p.sampling;
+            sampling |= sample(p) != nullptr;
+        }
+        if (sampling) (void)SamplingRows(params, size);
+        for (int j = 0; j < size; ++j) {
+            const auto &p = requests[j];
+            select(lanes[j]);
+            sequence().prefix.clear();
+            sequence().reused = 0;
+            reserveContext(p.count);
+            reset();
+            check(cudaMemcpyAsync(w.tokens, p.ids, p.count * sizeof(int), cudaMemcpyHostToDevice, s));
+        }
+        body(rows, 0, nullptr, false, false, nullptr, &pack);
+        // Draft projections overwrite w.input. Preserve all target rows
+        // in the idle mixer buffer and replay each lane's original KV plan.
+        static_assert(Queries >= Hidden);
+        if (depth) {
+            check(cudaMemcpyAsync(w.mix, w.input, rows * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
+            int tail = snapshot ? 0 : 1;
+            for (int j = 0; j < size; ++j) {
+                const auto &span = pack.spans[j];
+                select(lanes[j]);
+                draftPrefill(span.count - tail, w.mix + span.first * Hidden, tail);
+            }
+        }
+        if (snapshot) {
+            for (int j = 0; j < size; ++j) {
+                auto &p = requests[j];
+                select(lanes[j]);
+                checkpoint(true);
+                int done = pack.spans[j].count;
+                p.token = finishPrompt(p.ids, p.count, p.count, done, done, 0, sample(p));
+            }
+        } else {
+            // Every span has at least two rows. Gathering in ascending
+            // order cannot overwrite a source that has yet to be read.
+            for (int j = 0; j < size; ++j) {
+                const auto &span = pack.spans[j];
+                auto *last = (depth ? w.mix : w.input) + (span.first + span.count - 1) * Hidden;
+                if (depth) check(cudaMemcpyAsync(draft.hidden + lanes[j] * Hidden, last,
+                                                 Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
+                check(cudaMemcpyAsync(w.input + j * Hidden, last, Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
+            }
+            vocabulary(size, s);
+            int tokens[4];
+            if (sampling) sampleBatch(Lanes(lanes, size), params, tokens);
+            else {
+                Greedy<<<size, 1024, 0, s>>>(w, batchChoices);
+                for (int j = 0; j < size; ++j) {
+                    const auto &span = pack.spans[j];
+                    SaveToken<<<1, 1, 0, s>>>(span.position, span.tokens, batchChoices + j);
+                }
+                check(cudaMemcpyAsync(tokens, batchChoices, size * sizeof(int), cudaMemcpyDeviceToHost, s));
+            }
+            check(cudaStreamSynchronize(s));
+            for (int j = 0; j < size; ++j) {
+                require(unsigned(tokens[j]) < Vocab, "no finite logits");
+                requests[j].token = tokens[j];
+                sequences[lanes[j]].length = requests[j].count;
+            }
+        }
+        for (int j = 0; j < size; ++j) {
+            requests[j].lane = lanes[j];
+            requests[j].reused = 0;
+        }
+        return size;
+    }
+
     void prepare() {
         require(!sealed(), "warm before sealing");
         if (second) {
@@ -1269,6 +1396,7 @@ public:
         // Walk the same projections as execution, skipping non-GEMM work.
         // Adding a projection now also prebuilds its replay automatically.
         blas.planning=true;
+        blas.planBatch = !rank && sequences.size() > 1;
         for(int n=1;n<=chunk;) {
             auto &layers=sequence().layers;
             for(size_t i=0;i<layers.size();++i) {
@@ -1378,7 +1506,10 @@ void close(Nano *m) {
     delete m;
 }
 void warm(Nano *m) { DeviceGuard guard(m->device); m->prepare(); }
-int idleLane(Nano *m,const int *ids,int count) { return m->idleLane(ids,count); }
+int idleLane(Nano *m,const int *ids,int count) {
+    std::lock_guard guard(m->lock);
+    return m->findIdle(ids,count);
+}
 void release(Nano *m,int lane) { DeviceGuard guard(m->device); m->release(lane); }
 DraftStats draftStats(Nano *m) { return m->draftStats(); }
 Stats stats(Nano *m) {
@@ -1390,7 +1521,14 @@ Stats stats(Nano *m) {
 int step(Nano *m,int lane,const int *ids,int count,bool fresh,const Sampling *params,
          const void *images,int imageRows,float *logits,unsigned short *trace) {
     DeviceGuard guard(m->device);
+    std::lock_guard locked(m->lock);
     return m->run(ids,count,fresh,logits,trace,lane,static_cast<const BF *>(images),imageRows,params);
+}
+int prefill(Nano *m,Prompt *prompts,int count) {
+    DeviceGuard guard(m->device);
+    std::lock_guard locked(m->lock);
+    require(prompts && count>=1 && count<=4,"invalid prompt batch");
+    return m->startPrompts(prompts,count);
 }
 void batch(Nano *m,int n,const int *lanes,int *out,const Sampling *params) {
     DeviceGuard guard(m->device);

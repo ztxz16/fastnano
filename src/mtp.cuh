@@ -93,15 +93,17 @@ __global__ void DraftLinear(Work w, const BF *matrix) {
 template<int Stage>
 __global__ void DraftNorm(Work batch, Layer l, const BF *norm) {
     Work w = batch.row(blockIdx.z);
+    // DraftLinear writes one packed residual stream, unlike the target's three.
+    BF *residual = batch.residual + blockIdx.z * Hidden;
     float x[4], ss = 0;
     for (int j = 0; j < 4; ++j) {
         int i = threadIdx.x + j * 768;
-        float v = float(Stage == 0 ? batch.residual[blockIdx.z * Hidden + i] : w.residual[i]);
+        float v = float(residual[i]);
         if (Stage == 1) v += float(w.update[i]);
         if (Stage == 2) v += rounded(float(w.update[i]) + float(w.extra[i]));
         x[j] = rounded(v);
         ss += x[j] * x[j];
-        if (Stage == 1) w.residual[i] = BF(x[j]);
+        if (Stage == 1) residual[i] = BF(x[j]);
     }
     float inv = rsqrtf(blockSum(ss) / Hidden + Eps);
     float sum = 0.f;

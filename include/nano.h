@@ -21,6 +21,13 @@ struct Sampling {
     int topK = 0;
     float topP = 1;
 };
+struct Prompt {
+    const int *ids;
+    int count;
+    Sampling sampling{};
+    int lane = -1; // choose an idle lane, or supply a specific idle lane
+    int token = -1, reused = 0;
+};
 struct Stats {
     uint64_t hits, misses, gpuBytes, hostBytes, slots, reused, baseSlots, elastic, backend;
 };
@@ -40,6 +47,9 @@ DraftStats draftStats(Nano *);
 int step(Nano *, int lane, const int *ids = nullptr, int count = 1, bool fresh = false,
          const Sampling *sampling = nullptr, const void *images = nullptr, int imageRows = 0,
          float *logits = nullptr, unsigned short *trace = nullptr);
+// Start a compatible prefix of 1-4 text requests. Returns the number started.
+// Each completed entry receives its lane, first token and prefix hit length.
+int prefill(Nano *, Prompt *prompts, int count);
 // Lanes must be unique, ascending, active. Output is request-major (stride width+1).
 void batch(Nano *, int count, const int *lanes, int *out, const Sampling *sampling = nullptr);
 int speculate(Nano *, int count, const int *lanes, int limit, float minP, int *out, int *counts,

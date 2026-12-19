@@ -25,10 +25,17 @@ struct Case {
     void run(Nano *m, int depth, int rep) {
         int pos[4]{};
         auto start=Clock::now();
-        for (int i=0;i<count;++i) {
-            answer[i][0]=step(m,i,ids[i],input[i],true);
-            times[i][0]=seconds(start);
-            ++pos[i];
+        Prompt prompts[4];
+        for (int i=0;i<count;++i) prompts[i]={ids[i],input[i],{},i};
+        for (int first=0;first<count;) {
+            int n=prefill(m,prompts+first,count-first);
+            double stamp=seconds(start);
+            for (int i=first;i<first+n;++i) {
+                answer[i][0]=prompts[i].token;
+                times[i][0]=stamp;
+                ++pos[i];
+            }
+            first+=n;
         }
         while(true) {
             int n=0,remaining=193,lanes[4],out[16]{},sizes[4]={1,1,1,1},stride=1;

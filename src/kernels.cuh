@@ -501,14 +501,28 @@ struct GdpRow {
     }
 };
 
-__global__ void RecurrentGDP(Work w, Layer l, int count) {
+// Each z slice scans a separate sequence. GdpInputs are head-major
+// within a sequence, while outputs stay token-major across the batch.
+struct GdpBatch {
+    struct Span { float *state; int first, count; } spans[4];
+};
+
+__global__ void RecurrentGDP(Work w, Layer l, int count, GdpBatch batch = {}) {
+    auto *inputs = reinterpret_cast<const GdpInputs *>(w.expertUp);
+    if (gridDim.z > 1) {
+        auto span = batch.spans[blockIdx.z];
+        l.state = span.state;
+        inputs += span.first * Heads;
+        w.parts += span.first * Heads * V;
+        count = span.count;
+    }
     int h = blockIdx.x, r = blockIdx.y * RowsPerBlock + threadIdx.x / GdpLanes;
     int lane = threadIdx.x % GdpLanes;
     float4 *base = reinterpret_cast<float4 *>(l.state + (h * V + r) * K) + lane;
     float4 state[GdpGroups];
     #pragma unroll
     for (int i = 0; i < GdpGroups; ++i) state[i] = base[i * GdpLanes];
-    const auto *seq = reinterpret_cast<const GdpInputs *>(w.expertUp) + h * count;
+    const auto *seq = inputs + h * count;
     GdpRow next[2];
     next[0].load(seq[0], lane, r);
     next[1].load(seq[min(1, count - 1)], lane, r);

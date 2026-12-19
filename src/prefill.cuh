@@ -57,7 +57,7 @@ struct Blas {
     std::map<Key,Op> ops;
     int capacity=0;
     cudaStream_t main=nullptr;
-    bool planning=false;
+    bool planning=false, planBatch=false;
     int bucket(int n) const {
         if(n<=4) return n;
         if(n>32 && n<64) return 63; // Preserve the sub-64 BF16 path.
@@ -225,13 +225,80 @@ inline void tensorExperts(Work w, Layer l, int jobs, cudaStream_t s) {
     TensorExpert<false><<<dim3(Latent / TensorColumns, jobs), 128, 0, s>>>(w, l);
 }
 
-inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s) {
+struct PrefillBatch {
+    struct Span {
+        const Layer *layers;
+        int *tokens, *position;
+        int first, count;
+        Work view(Work w) const {
+            Work row = w.row(first);
+            row.tokens = tokens;
+            row.position = position;
+            // Attention tiles run serially and each starts at scratch row 0.
+            row.scores = w.scores;
+            row.parts = w.parts;
+            return row;
+        }
+    } spans[4];
+    int size = 0;
+    bool small = false;
+};
+
+// Reuse the prewarmed single-request plans when joining GEMMs
+// would change the reduction order. Stage through fixed scratch addresses
+// so graph keys do not depend on the preceding prompts' lengths.
+template<class T, class F>
+inline void projectSpans(const PrefillBatch &batch, BF *src, int stride, T *out, int pitch,
+                         BF *input, T *output, cudaStream_t s, F project) {
+    for (int j = 0; j < batch.size; ++j) {
+        const auto &span = batch.spans[j];
+        check(cudaMemcpyAsync(input, src + span.first * stride, span.count * stride * sizeof(BF),
+                              cudaMemcpyDeviceToDevice, s));
+        project(span.count, input, output);
+        check(cudaMemcpyAsync(out + span.first * pitch, output, span.count * pitch * sizeof(T),
+                              cudaMemcpyDeviceToDevice, s));
+    }
+}
+
+inline void denseRows(Blas &blas, Work w, int n, int rows, int k, BF *weight, BF *src, BF *out,
+                      unsigned char *packed, cudaStream_t s, const PrefillBatch *batch) {
+    auto project = [&](int m, BF *in, BF *dst) { blas.dense(m, rows, k, weight, in, dst, packed, s); };
+    // Once the mixer has consumed its projection, the same plane fits
+    // the largest dense input and output, including GEMM bucket padding.
+    static_assert(GDP >= Hidden + DenseDim && DenseDim >= Queries && DenseDim >= ExpertDim);
+    auto *temp = w.projected + blas.capacity * k;
+    if (blas.planning && blas.planBatch && n <= Top) project(n, w.projected, temp);
+    if (batch) projectSpans(*batch, src, k, out, rows, w.projected, temp, s, project);
+    else project(n, src, out);
+}
+
+inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s,
+                         const PrefillBatch *batch = nullptr, int layer = 0) {
     if (l.gateDown) {
-        blas.gemm(n, Experts, Hidden, l.gateDown, w.shortcut, w.router, 2 * Hidden);
-        blas.gemm(n, Latent, Hidden, l.gateDown + Experts * Hidden, w.shortcut, w.latent, 2 * Hidden);
+        // A wider FP32 gate GEMM can change the reduction order and flip
+        // top-10 routing. Replay each lane's original shape at fixed addresses.
+        // Both scratch planes are dead until the mixer projection below.
+        auto gate = [&](int m, BF *in, float *out) { blas.gemm(m, Experts, Hidden, l.gateDown, in, out, 2 * Hidden); };
+        auto down = [&](int m, BF *in, BF *out) {
+            blas.gemm(m, Latent, Hidden, l.gateDown + Experts * Hidden, in, out, 2 * Hidden);
+        };
+        auto *temp = reinterpret_cast<BF *>(w.parts);
+        if (blas.planning && blas.planBatch && n <= Top) {
+            gate(n, w.projected, w.parts);
+            down(n, w.projected, temp);
+        }
+        if (batch) projectSpans(*batch, w.shortcut, 2 * Hidden, w.router, Experts, w.projected, w.parts, s, gate);
+        else gate(n, w.shortcut, w.router);
+        if (batch)
+            projectSpans(*batch, w.shortcut, 2 * Hidden, w.latent, Latent, w.projected, temp, s, down);
+        else down(n, w.shortcut, w.latent);
     }
     if (l.state) {
-        blas.gemm(n, GDP, Hidden, l.project, w.input, w.projected);
+        auto project = [&](int m, BF *in, BF *out) { blas.gemm(m, GDP, Hidden, l.project, in, out); };
+        if (blas.planning && blas.planBatch && n <= 128) project(n, w.sharedUp, w.expertUp);
+        if (batch && batch->small)
+            projectSpans(*batch, w.input, Hidden, w.projected, GDP, w.sharedUp, w.expertUp, s, project);
+        else project(n, w.input, w.projected);
         if (!blas.planning) {
             if (l.gateDown) Router<<<n, Experts, 0, s>>>(w, l);
             if (l.gateDown && blas.side) {
@@ -244,25 +311,72 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                 check(cudaEventRecord(blas.done, blas.side));
                 w.expertUp = blas.gdpScratch;
             }
-            PrepareGDP<<<dim3(Heads, n), 32 * (Steps + 1), 0, s>>>(w, l);
-            AdvanceHistory<<<(Conv + 255) / 256, 256, 0, s>>>(w, l, n);
-            RecurrentGDP<<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * GdpLanes, 0, s>>>(w, l, n);
+            GdpBatch gdp{};
+            int lanes = batch ? batch->size : 1;
+            for (int j = 0; j < lanes; ++j) {
+                Work part = w;
+                Layer local = l;
+                int count = n;
+                if (batch) {
+                    const auto &span = batch->spans[j];
+                    local = span.layers[layer];
+                    count = span.count;
+                    part.projected += span.first * GDP;
+                    part.expertUp += span.first * Heads * (sizeof(GdpInputs) / sizeof(BF));
+                    gdp.spans[j] = {local.state, span.first, count};
+                }
+                PrepareGDP<<<dim3(Heads, count), 32 * (Steps + 1), 0, s>>>(part, local);
+                AdvanceHistory<<<(Conv + 255) / 256, 256, 0, s>>>(part, local, count);
+            }
+            RecurrentGDP<<<dim3(Heads, V / RowsPerBlock, lanes), RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
             NormalizeHeads<true><<<dim3(Heads / 4, n), 128, 0, s>>>(w, l.oNorm);
         }
-        blas.gemm(n, Hidden, Heads * V, l.output, w.mix, w.update, Queries);
+        auto output = [&](int m, BF *in, BF *out) {
+            blas.gemm(m, Hidden, Heads * V, l.output, in, out, Queries);
+        };
+        auto *temp = w.projected + blas.capacity * Queries;
+        if (blas.planning && blas.planBatch && n <= 128) output(n, w.projected, temp);
+        if (batch && batch->small)
+            projectSpans(*batch, w.mix, Queries, w.update, Hidden, w.projected, temp, s, output);
+        else output(n, w.mix, w.update);
     } else {
-        blas.gemm(n, QKV, Hidden, l.project, w.input, w.projected, Hidden, GDP);
-        blas.gemm(n, 4 * Index, Hidden, l.project + QKV * Hidden, w.indexQ,
-                  w.projected + QKV, Hidden, GDP);
-        blas.gemm(n, Index + 4, Hidden, l.project + (QKV + 4 * Index) * Hidden,
-                  w.shortcut + Hidden, w.projected + QKV + 4 * Index, 2 * Hidden, GDP);
-        if (!blas.planning) sparseAttention(w, l, n, end, s, true);
-        blas.dense(n, Hidden, Queries, l.output, w.mix, w.update, l.out8, s);
+        auto qkv = [&](int m, BF *in, BF *out) { blas.gemm(m, QKV, Hidden, l.project, in, out, Hidden, GDP); };
+        if (blas.planning && blas.planBatch && n <= 128) qkv(n, w.sharedUp, w.expertUp);
+        if (batch && batch->small)
+            projectSpans(*batch, w.input, Hidden, w.projected, GDP, w.sharedUp, w.expertUp, s, qkv);
+        else qkv(n, w.input, w.projected);
+        // Short prompts do not query the sparse index, but the keys must
+        // still match single-lane Prefill when Decode later crosses Top.
+        constexpr int key = QKV + 4 * Index;
+        auto keys = [&](int m, BF *in, BF *out) {
+            blas.gemm(m, Index + 4, Hidden, l.project + key * Hidden, in + Hidden,
+                      out + key, 2 * Hidden, GDP);
+        };
+        static_assert(DenseDim >= 2 * Hidden && Selected * ExpertDim >= GDP);
+        if (blas.planning && blas.planBatch && n <= Top) keys(n, w.sharedUp, w.expertUp);
+        if (batch) {
+            for (int j = 0; j < batch->size; ++j) {
+                const auto &span = batch->spans[j];
+                Work row = span.view(w);
+                check(cudaMemcpyAsync(w.sharedUp, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
+                                      cudaMemcpyDeviceToDevice, s));
+                keys(span.count, w.sharedUp, w.expertUp);
+                check(cudaMemcpy2DAsync(row.projected + key, GDP * sizeof(BF), w.expertUp + key, GDP * sizeof(BF),
+                                        (Index + 4) * sizeof(BF), span.count, cudaMemcpyDeviceToDevice, s));
+                sparseAttention(row, span.layers[layer], span.count, span.count, s, true);
+            }
+        } else {
+            blas.gemm(n, 4 * Index, Hidden, l.project + QKV * Hidden, w.indexQ,
+                      w.projected + QKV, Hidden, GDP);
+            keys(n, w.shortcut, w.projected);
+            if (!blas.planning) sparseAttention(w, l, n, end, s, true);
+        }
+        denseRows(blas, w, n, Hidden, Queries, l.output, w.mix, w.update, l.out8, s, batch);
     }
 }
 
 inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const Cache &cache, int active,
-                       TensorParallel *tp) {
+                       TensorParallel *tp, const PrefillBatch *batch = nullptr) {
     bool moe = l.gateDown != nullptr;
     int d = moe ? ExpertDim : DenseDim;
     bool early = moe && l.state && blas.side;
@@ -281,12 +395,18 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
             else tensorExperts(w, l, jobs, s);
         }
     }
-    blas.dense(n, d, Hidden, l.up, w.input, w.sharedUp, l.up8, s);
+    denseRows(blas, w, n, d, Hidden, l.up, w.input, w.sharedUp, l.up8, s, batch);
     if (!blas.planning) {
         if (early) check(cudaStreamWaitEvent(s, blas.done));
         PrepareDown<true><<<dim3(d / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
     }
-    blas.dense(n, Hidden, d, l.down, w.sharedUp, w.update, l.down8, s);
-    if (moe) blas.gemm(n, Hidden, Latent, l.raise, w.latent, w.extra);
+    denseRows(blas, w, n, Hidden, d, l.down, w.sharedUp, w.update, l.down8, s, batch);
+    if (moe) {
+        auto raise = [&](int m, BF *in, BF *out) { blas.gemm(m, Hidden, Latent, l.raise, in, out); };
+        if (blas.planning && blas.planBatch && n <= 128) raise(n, w.sharedUp, w.projected);
+        if (batch && batch->small)
+            projectSpans(*batch, w.latent, Latent, w.extra, Hidden, w.sharedUp, w.projected, s, raise);
+        else raise(n, w.latent, w.extra);
+    }
 }
 } // namespace nano95
