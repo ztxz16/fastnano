@@ -1,10 +1,10 @@
-#include "nano.h"
+#include "fastnano.h"
 #include <cuda.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstdio>
 
-namespace nano95 { void watchDevice(); }
+namespace fastnano { void watchDevice(); }
 int main() {
     auto pid=fork();
     if(pid<0) return 2;
@@ -13,10 +13,10 @@ int main() {
         CUcontext ctx;
         if(cuInit(0)!=CUDA_SUCCESS || cuDeviceGet(&dev,0)!=CUDA_SUCCESS) _exit(77);
         if(cuDevicePrimaryCtxRetain(&ctx,dev)!=CUDA_SUCCESS || cuCtxSetCurrent(ctx)!=CUDA_SUCCESS) _exit(1);
-        nano95::watchDevice();
+        fastnano::watchDevice();
         CUdeviceptr ptr;
         if(cuMemAlloc(&ptr,128)!=CUDA_SUCCESS || cuMemFree(ptr)!=CUDA_SUCCESS) _exit(1);
-        nano95::seal();
+        fastnano::seal();
         cuMemAlloc(&ptr,128);
         _exit(1);
     }

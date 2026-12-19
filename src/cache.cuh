@@ -2,7 +2,7 @@
 #include "tensor_parallel.cuh"
 #include "lru.cuh"
 
-namespace nano95 {
+namespace fastnano {
 
 __global__ void SetSpan(int *span, int n) {
     span[0] = 0;
@@ -112,4 +112,4 @@ struct Cache {
     }
 };
 
-} // namespace nano95
+} // namespace fastnano

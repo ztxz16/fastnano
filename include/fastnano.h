@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace nano95 {
+namespace fastnano {
 struct Config {
     const char *directory = nullptr;
     int device = 0, maxTokens = 8192, batch = 1;
@@ -34,31 +34,31 @@ struct Stats {
 struct DraftStats {
     uint64_t drafted, accepted, batches[4][4]; // [batch-1][draft width], 0 is ordinary decode
 };
-class Nano;
-Nano *open(const Config &);
-void close(Nano *);
-void warm(Nano *);
-void release(Nano *, int lane);
+class Engine;
+Engine *open(const Config &);
+void close(Engine *);
+void warm(Engine *);
+void release(Engine *, int lane);
 // Prefer a free lane with a matching device snapshot. Does not reserve the lane.
-int idleLane(Nano *, const int *ids, int count);
-Stats stats(Nano *);
-DraftStats draftStats(Nano *);
+int idleLane(Engine *, const int *ids, int count);
+Stats stats(Engine *);
+DraftStats draftStats(Engine *);
 // Negative token -(i+1) reads row i of the device image embeddings.
-int step(Nano *, int lane, const int *ids = nullptr, int count = 1, bool fresh = false,
+int step(Engine *, int lane, const int *ids = nullptr, int count = 1, bool fresh = false,
          const Sampling *sampling = nullptr, const void *images = nullptr, int imageRows = 0,
          float *logits = nullptr, unsigned short *trace = nullptr);
 // Start a compatible prefix of 1-4 text requests. Returns the number started.
 // Each completed entry receives its lane, first token and prefix hit length.
-int prefill(Nano *, Prompt *prompts, int count);
+int prefill(Engine *, Prompt *prompts, int count);
 // Allow Decode between groups of layers of one incoming prompt. On false,
 // keep the prompt unchanged and resume it before starting any other Prefill.
 // release(m, prompt.lane) cancels a suspended prompt.
-bool prefillSlice(Nano *, Prompt &prompt);
+bool prefillSlice(Engine *, Prompt &prompt);
 // Lanes must be unique, ascending, active. Output is request-major (stride width+1).
-void batch(Nano *, int count, const int *lanes, int *out, const Sampling *sampling = nullptr);
-int speculate(Nano *, int count, const int *lanes, int limit, float minP, int *out, int *counts,
+void batch(Engine *, int count, const int *lanes, int *out, const Sampling *sampling = nullptr);
+int speculate(Engine *, int count, const int *lanes, int limit, float minP, int *out, int *counts,
               const Sampling *sampling = nullptr);
 void seal();
 void unseal();
 bool sealed();
-} // namespace nano95
+} // namespace fastnano

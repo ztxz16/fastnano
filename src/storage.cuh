@@ -2,13 +2,13 @@
 
 #include "mapped.h"
 #include "shape.h"
-#include "nano.h"
+#include "fastnano.h"
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-namespace nano95 {
+namespace fastnano {
 
 inline void check(cudaError_t err) {
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
@@ -18,7 +18,7 @@ inline void require(bool value, const char *message) {
     if (!value) throw std::runtime_error(message);
 }
 inline void require(bool value, const std::string &message) {
-    if (!value) throw std::runtime_error("Mistral5 Nano: " + message);
+    if (!value) throw std::runtime_error("fastnano: " + message);
 }
 
 class DeviceGuard {
@@ -70,4 +70,4 @@ struct Storage {
     ~Storage() { clear(); }
 };
 
-} // namespace nano95
+} // namespace fastnano

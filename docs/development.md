@@ -5,42 +5,42 @@
 1. [main.cpp](../src/main.cpp) 解析参数，按需建立 Tekken 和视觉塔，创建模型和服务。所有张量、KV、草稿、输出缓冲区和常用执行图在进入主循环前就绪。
 2. [loader.cpp](../src/loader.cpp) 解析参数和四份 safetensors 头。模型尺寸集中在 [shape.h](../src/shape.h)。[weights.cuh](../src/weights.cuh) 给每个张量指定目标地址、类型、形状和分片。读取任务按目标设备和文件偏移分组，工作线程能接手其他队列。保持原始 MXFP4 专家记录，部分矩阵在设备原地转换，Prefill 与 Decode 可复用已按 MXFP8 舍入的稠密权重打包副本。
 3. [server.cpp](../src/server.cpp) 负责非阻塞请求、模板、工具、流式事件、完成和取消。[text.cpp](../src/text.cpp) 处理正则分段和 BPE，正则栈、归并节点、堆和词表在启动时准备好。[image.cpp](../src/image.cpp) 复用固定池解码图片，[vision.cu](../src/vision.cu) 输出设备上的视觉特征。
-4. [nano.cu](../src/nano.cu) 的 `run` 选择最长匹配快照，按本轮占用调整 KV 边界，执行 Prefill 或单步 Decode。`decodeBatch` 合并独立请求。`speculate` 使用 [mtp.cuh](../src/mtp.cuh) 和 [sampling.cu](../src/sampling.cu) 提议、验证、回滚和补写状态。验证按 1、2、3、4、6、8、9、12、16 行复用权重，TP 词表交换保留 4 行分块。每路只保存可能回退到的状态，全部接受时直接保留最新状态。拒绝时一次核函数启动同时还原该路 32 层递归状态与卷积历史。
+4. [fastnano.cu](../src/fastnano.cu) 的 `run` 选择最长匹配快照，按本轮占用调整 KV 边界，执行 Prefill 或单步 Decode。`decodeBatch` 合并独立请求。`speculate` 使用 [mtp.cuh](../src/mtp.cuh) 和 [sampling.cu](../src/sampling.cu) 提议、验证、回滚和补写状态。验证按 1、2、3、4、6、8、9、12、16 行复用权重，TP 词表交换保留 4 行分块。每路只保存可能回退到的状态，全部接受时直接保留最新状态。拒绝时一次核函数启动同时还原该路 32 层递归状态与卷积历史。
 5. [prefill.cuh](../src/prefill.cuh) 负责稠密投影和流水重叠，[grouped.cuh](../src/grouped.cuh) 负责分组专家，[attention.cuh](../src/attention.cuh) 负责稀疏检索，[batch.cuh](../src/batch.cuh) 提供批量投影。预热和执行共用相同投影清单。只有 GEMM 工作区按行数向上对齐，注意力、路由和 KV 仍按真实长度执行。
 6. [cache.cuh](../src/cache.cuh) 和 [lru.cuh](../src/lru.cuh) 处理专家命中和淘汰。[tensor_parallel.cuh](../src/tensor_parallel.cuh) 管理两卡分片、激活交换和词表合并。NCCL 在预热时建立定长传输图，非捕获路径复用预分配收发缓冲。
 7. [guard.cpp](../src/guard.cpp) 拦截分配。检查失败时退出码为 86，标准错误中会给出模块及其可执行段内偏移。调试时先确认触发的是调用者、CUDA 库还是附加的性能分析器。
 
 ## 最小 C++ 调用
 
-在项目 CMakeLists.txt 中增加 `nano_program(example example.cpp)`，这样会链接与 CLI 相同的分配拦截对象和链接选项。调用方也受全进程拦截限制。所有线程、缓冲区、模型、文件及必要的第三方运行时需在封锁前初始化，最后一个推理完成后才可解除。
+在项目 CMakeLists.txt 中增加 `fastnano_program(example example.cpp)`，这样会链接与 CLI 相同的分配拦截对象和链接选项。调用方也受全进程拦截限制。所有线程、缓冲区、模型、文件及必要的第三方运行时需在封锁前初始化，最后一个推理完成后才可解除。
 
 ```cpp
-#include "nano.h"
+#include "fastnano.h"
 #include <cstdio>
 #include <memory>
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
-    nano95::Config c;
+    fastnano::Config c;
     c.directory = argv[1];
     c.maxTokens = 4096;
-    using Model = std::unique_ptr<nano95::Nano, decltype(&nano95::close)>;
-    Model m(nano95::open(c), nano95::close);
-    nano95::warm(m.get());
+    using Model = std::unique_ptr<fastnano::Engine, decltype(&fastnano::close)>;
+    Model m(fastnano::open(c), fastnano::close);
+    fastnano::warm(m.get());
 
     int input[] = {1};
     int output[16];
-    nano95::seal();
-    output[0] = nano95::step(m.get(), 0, input, 1, true);
-    for (int i = 1; i < 16; ++i) output[i] = nano95::step(m.get(), 0);
-    nano95::release(m.get(), 0);
-    nano95::unseal();
+    fastnano::seal();
+    output[0] = fastnano::step(m.get(), 0, input, 1, true);
+    for (int i = 1; i < 16; ++i) output[i] = fastnano::step(m.get(), 0);
+    fastnano::release(m.get(), 0);
+    fastnano::unseal();
     for (int token : output) std::printf("%d ", token);
     std::puts("");
 }
 ```
 
-- 原始 token 输入跳过模板。文本可额外链接 `nano_text`，构造 `Tekken`，给输出向量提前 `reserve(maxTokens)`，调用 `chat`。图像用负数 `-(i+1)` 指向第 i 行 BF16 视觉特征。图像只在新请求中使用。
+- 原始 token 输入跳过模板。文本可额外链接 `fastnano_text`，构造 `Tekken`，给输出向量提前 `reserve(maxTokens)`，调用 `chat`。图像用负数 `-(i+1)` 指向第 i 行 BF16 视觉特征。图像只在新请求中使用。
 - `step` 在 `fresh=true` 时开启一个请求并返回首个 token。后续省略输入即消费上一步结果。可选 logits 输出需要 262144 个 FP32 值，逐层跟踪需要 40 × 3 × 3072 个 BF16 位模式，跟踪不适用于分层模式。
 - `idleLane(m, ids, count)` 在空闲槽中优先选择可直接复用设备快照的槽，全部占用则返回 -1。调用不会占用该槽。使用 `step` 时需要串行完成选择与首步提交。图片请求传空指针，避免复用文本。
 - `prefill(m, prompts, count)` 在引擎锁内为 1 至 4 个新文本请求选择槽位并执行首步。调用前至少留一个空闲槽。每个 `Prompt` 提供 `ids`、`count` 和可选的 `sampling`，`lane` 默认为 -1，也可以显式提供互异的空闲槽。函数按数组顺序处理开头能合并的一组，返回处理数量。读取这些条目的 `lane`、首个 `token` 和复用长度 `reused`，剩余条目在空槽足够时继续提交。示例见 [bench.cpp](../tests/bench.cpp)。

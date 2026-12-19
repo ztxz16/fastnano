@@ -1,4 +1,4 @@
-#include "nano.h"
+#include "fastnano.h"
 #include <cstdio>
 #include <vector>
 #include <cstring>
@@ -6,13 +6,13 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cuda_runtime_api.h>
-using namespace nano95;
+using namespace fastnano;
 
 static void expect(bool ok,const char *msg) {
     if(!ok) { fprintf(stderr, "FAIL %s\n",msg); std::_Exit(2); }
 }
 
-static void checkSlices(Nano *m,int *ids,bool prefix,bool mtp) {
+static void checkSlices(Engine *m,int *ids,bool prefix,bool mtp) {
     // A mostly high-rank prompt exercises the draft candidate list. Use
     // different token prefixes for the reference and the in-flight lanes.
     for(int i=0;i<4096;++i) ids[i]=34000+(i*67)%217000;
@@ -55,7 +55,7 @@ static void checkSlices(Nano *m,int *ids,bool prefix,bool mtp) {
     puts("PASS prefill interleaved with decode and cancellation");
 }
 
-static void checkCachedBatch(Nano *m,const int *ids) {
+static void checkCachedBatch(Engine *m,const int *ids) {
     int lanes[]={0,1,2,3}, next[4], expected[4][2];
     Prompt rows[4];
     for (int i:lanes) {
@@ -110,7 +110,7 @@ static void checkCachedBatch(Nano *m,const int *ids) {
     puts("PASS cached prefill across sparse boundary");
 }
 
-static void checkPrefill(Nano *m,const int *ids,bool prefix,bool mtp) {
+static void checkPrefill(Engine *m,const int *ids,bool prefix,bool mtp) {
     int lanes[]={0,1,2,3}, out[16], counts[4];
     // Uneven spans exercise scratch reuse, prefix tails and shifted draft KV.
     Prompt prompts[]={{ids,257,{},2},{ids+7,513,{},0},{ids+11,919,{},3},{ids+19,1050,{},1}};
@@ -201,8 +201,8 @@ int main(int argc,char **argv) try {
     std::vector<float> logits(262144);
     std::vector<unsigned short> trace(40*3*3072);
     for(int i=0;i<c.maxTokens;++i) prompt[i]=1000+i%1000;
-    std::unique_ptr<Nano,decltype(&nano95::close)> engine(open(c),nano95::close);
-    Nano *m=engine.get();
+    std::unique_ptr<Engine,decltype(&fastnano::close)> engine(open(c),fastnano::close);
+    Engine *m=engine.get();
     auto x=stats(m);
     printf("base=%lu max=%lu elastic=%lu backend=%lu host=%lu gpu=%lu\n",x.baseSlots,x.slots,x.elastic,x.backend,x.hostBytes,x.gpuBytes);
     warm(m);

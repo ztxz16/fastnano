@@ -6,7 +6,7 @@
 #include <tuple>
 #include "loader.h"
 
-namespace nano95 {
+namespace fastnano {
 
 // Allocate each tensor at its final address before scheduling reads.
 class Checkpoint {
@@ -196,4 +196,4 @@ public:
     }
 };
 
-} // namespace nano95
+} // namespace fastnano

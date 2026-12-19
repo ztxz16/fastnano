@@ -11,7 +11,7 @@
 #include "lt.cuh"
 #endif
 
-namespace nano95 {
+namespace fastnano {
 
 // Batched Decode and MTP verification update history in place.
 // Verification stores a rollback point for each draft token.
@@ -100,7 +100,7 @@ struct Blas {
     // BF16 remains available for short tails and cuBLASLt plan misses.
     // Both Prefill and Decode read the packed weights when available.
 #if CUDART_VERSION >= 12080
-    nano_lt::State lt;
+    fastnano_lt::State lt;
     unsigned char *input8 = nullptr;
     void *workspace = nullptr;
     static constexpr size_t workspaceBytes = 32ull << 20;
@@ -129,7 +129,7 @@ struct Blas {
         size_t free, total;
         check(cudaMemGetInfo(&free, &total));
         if (free < bytes + workspaceBytes + (1ull << 30) ||
-            !nano_lt::Supported(cublasLtCreate(&lt.handle))) return;
+            !fastnano_lt::Supported(cublasLtCreate(&lt.handle))) return;
         workspace = gpu.make<unsigned char>(workspaceBytes);
         input8 = gpu.make<unsigned char>(bytes);
         auto *next = input8 + packedBytes(chunk, DenseDim);
@@ -154,10 +154,10 @@ struct Blas {
             auto *a = packed + rows * k, *b = input8 + n * k;
             cudaStreamCaptureStatus capture;
             check(cudaStreamIsCapturing(s, &capture));
-            auto *plan = nano_lt::GetPlan(lt, n, rows, k, a, b, capture != cudaStreamCaptureStatusNone);
+            auto *plan = fastnano_lt::GetPlan(lt, n, rows, k, a, b, capture != cudaStreamCaptureStatusNone);
             if (plan && plan->workspaceBytes <= workspaceBytes) {
                 PackDense<<<(n * k / 8 + 255) / 256, 256, 0, s>>>(src, input8, n, k);
-                if (nano_lt::Run(lt, *plan, packed, input8, out, a, b, workspace, s)) return;
+                if (fastnano_lt::Run(lt, *plan, packed, input8, out, a, b, workspace, s)) return;
             }
         }
 #endif
@@ -459,4 +459,4 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
         else raise(n, w.latent, w.extra);
     }
 }
-} // namespace nano95
+} // namespace fastnano

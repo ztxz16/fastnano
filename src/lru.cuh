@@ -4,7 +4,7 @@
 #include <climits>
 #include <cstdint>
 
-namespace nano95 {
+namespace fastnano {
 namespace cuda {
 
 // Payload-independent, GPU-resident LRU metadata. All updates of one view must
@@ -298,4 +298,4 @@ inline bool EnsureExpertCache(ExpertCacheView cache, const int32_t *indices,
     return true;
 }
 } // namespace cuda
-} // namespace nano95
+} // namespace fastnano

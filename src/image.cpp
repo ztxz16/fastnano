@@ -45,7 +45,7 @@ thread_local Pool imagePool;
 #define STBI_FREE(p) ((void)0)
 #include <stb/stb_image.h>
 
-namespace nano95 {
+namespace fastnano {
 bool decodeImage(View url,Raster &image) {
     if(!imagePool.bytes) {
         if(sealed()) return false;

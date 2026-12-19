@@ -5,7 +5,7 @@
 #include <vector>
 #include <cstdint>
 
-namespace nano95 {
+namespace fastnano {
 using View=std::string_view;
 int decode64(View encoded,unsigned char *dst,size_t capacity);
 

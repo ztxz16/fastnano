@@ -1,4 +1,4 @@
-# Nano95
+# fastnano
 
 只运行 **NemoChonk Nano 95B A7B Preview** 原始四分片权重。入口是一个 Linux 程序和一个 C++20 接口，分词、图片、工具调用、HTTP 服务与调度都在进程内。构建和推理不需要 FastLLM、Python、PyTorch 或在线下载。
 
@@ -9,13 +9,13 @@
 
 ```bash
 sudo apt-get install build-essential cmake ninja-build libpcre2-dev rapidjson-dev libstb-dev
-cmake -S . -B build -G Ninja -DNANO_ARCH=120f
-cmake --build build --target nano95 -j 8
+cmake -S . -B build -G Ninja -DFASTNANO_ARCH=120f
+cmake --build build --target fastnano -j 8
 
 MODEL=/data/NemoChonk-Nano-95B-A7B-Preview
-./build/nano95 "$MODEL" "23 + 19 等于几？只返回数字。" --max-tokens 256
-./build/nano95 "$MODEL" "审查这个补丁。" --mtp 3 --draft-min-p auto
-./build/nano95 "$MODEL" "这张图中有什么？" --image example.png
+./build/fastnano "$MODEL" "23 + 19 等于几？只返回数字。" --max-tokens 256
+./build/fastnano "$MODEL" "审查这个补丁。" --mtp 3 --draft-min-p auto
+./build/fastnano "$MODEL" "这张图中有什么？" --image example.png
 ```
 
 目录下需要 `params.json`、`tekken.json` 和 `consolidated-00001-of-00004.safetensors` 到 `consolidated-00004-of-00004.safetensors`。模型文件不随项目分发。开发时可以用 `--ids` 打印带模板的输入 token，不加载模型。默认模板强度是 `--effort low`，另有 `high`、`max`。思考部分计入生成长度。
@@ -23,20 +23,20 @@ MODEL=/data/NemoChonk-Nano-95B-A7B-Preview
 ### 常驻服务
 
 ```bash
-./build/nano95 "$MODEL" --port 8000 --batch 4 --context 8192 --vision 3025
+./build/fastnano "$MODEL" --port 8000 --batch 4 --context 8192 --vision 3025
 ```
 
-默认监听本机 IPv4，模型名为 `nano`，可用 `--host` 和 `--model-name` 修改。日志打印 `ready (sealed)` 后开始接收请求。进程本身不提供鉴权、TLS 和外部工具执行。
+默认监听本机 IPv4，模型名为 `fastnano`，可用 `--host` 和 `--model-name` 修改。日志打印 `ready (sealed)` 后开始接收请求。进程本身不提供鉴权、TLS 和外部工具执行。
 
 ```bash
 curl -s http://127.0.0.1:8000/health
 curl -s http://127.0.0.1:8000/v1/models
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"nano","messages":[{"role":"user","content":"用 C++ 写一个二分查找。"}],"max_tokens":512,"stream":true}'
+  -d '{"model":"fastnano","messages":[{"role":"user","content":"用 C++ 写一个二分查找。"}],"max_tokens":512,"stream":true}'
 curl -s http://127.0.0.1:8000/v1/responses \
   -H 'Content-Type: application/json' \
-  -d '{"model":"nano","input":"计算 23 + 19","max_output_tokens":256}'
+  -d '{"model":"fastnano","input":"计算 23 + 19","max_output_tokens":256}'
 ```
 
 - 支持 Chat Completions 和 Responses 的非流式与 SSE、一请求一候选、停止词、推理文本、工具选择和结果回传。工具选择支持 `auto`、`none`、`required` 与指定函数。只在参数构成完整 JSON 对象时提交工具调用。由客户端执行工具并发回对应 ID。没有约束式 JSON Schema 解码或完整 schema 验证。
@@ -51,17 +51,17 @@ curl -s http://127.0.0.1:8000/v1/responses \
 
 ```bash
 # 显存受限，冷 KV 和暂未驻留专家使用映射主存
-./build/nano95 "$MODEL" "检查竞态条件。" --context 524288 --resident 16384 --budget-mib 32768
+./build/fastnano "$MODEL" "检查竞态条件。" --context 524288 --resident 16384 --budget-mib 32768
 
 # 双卡张量并行，主卡 0，另一张卡 1。--tp 接收另一个设备号
-./build/nano95 "$MODEL" --device 0 --tp 1 --tp-backend nccl --port 8000 \
+./build/fastnano "$MODEL" --device 0 --tp 1 --tp-backend nccl --port 8000 \
   --context 13312 --batch 4 --budget-mib 35512 --mtp 3 --draft-min-p auto
 
 # 两卡依次执行模型的前后两段
-./build/nano95 "$MODEL" --device 0 --pipeline 1 --port 8000 --batch 4
+./build/fastnano "$MODEL" --device 0 --pipeline 1 --port 8000 --batch 4
 
 # 两张卡各加载一份完整模型，按连接分发
-./build/nano95 "$MODEL" --replicas 0,1 --port 8000 --batch 4
+./build/fastnano "$MODEL" --replicas 0,1 --port 8000 --batch 4
 ```
 
 设备号是 CUDA 可见设备的相对编号。显存用量随槽数、上下文和 MTP 深度变化。单卡 4 槽、每槽 6144 token、关闭前缀缓存和视觉时，普通模式和三步 MTP 的引擎分配实测约 60.0 和 62.2 GiB，另需留出 CUDA 上下文、图和库的空间。显存较少时应按机器设置预算。表中数值为每个副本的配置。
@@ -98,10 +98,10 @@ curl -s http://127.0.0.1:8000/v1/responses \
 
 ```bash
 # 平时只构建需要的目标
-ninja -C build -j8 nano95
+ninja -C build -j8 fastnano
 # 可选的快速编译，使用支持 --Ofast-compile 的 nvcc，正式测速使用 Release 默认值
-cmake -S . -B build-dev -G Ninja -DNANO_QUICK=ON -DBUILD_TESTING=OFF
-ninja -C build-dev -j8 nano95
+cmake -S . -B build-dev -G Ninja -DFASTNANO_QUICK=ON -DBUILD_TESTING=OFF
+ninja -C build-dev -j8 fastnano
 # 无权重测试
 ninja -C build -j8
 ctest --test-dir build --output-on-failure
@@ -112,7 +112,7 @@ for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic; d
 done
 ```
 
-`test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。弹性测试使用 72 GB 卡的预算来验证跨过 512 槽边界，显存更小的卡需要另选预算。切换架构时使用 `-DNANO_ARCH=...` 指定一个编译器支持的目标。本次只在 SM120f 上完成实机回归。
+`test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。弹性测试使用 72 GB 卡的预算来验证跨过 512 槽边界，显存更小的卡需要另选预算。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。本次只在 SM120f 上完成实机回归。
 
 - [C++ 接口和源码导读](docs/development.md)
 - [授权与来源](NOTICE)

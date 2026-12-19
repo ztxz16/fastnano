@@ -1,4 +1,4 @@
-#include "nano.h"
+#include "fastnano.h"
 #include <rapidjson/document.h>
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <cmath>
-using namespace nano95;
+using namespace fastnano;
 using Clock = std::chrono::steady_clock;
 static double seconds(Clock::time_point t) {
     return std::chrono::duration<double>(Clock::now()-t).count();
@@ -22,7 +22,7 @@ struct Case {
     int ids[4][4096];
     int answer[4][193]{};
     double times[4][193]{};
-    void run(Nano *m, int depth, int rep) {
+    void run(Engine *m, int depth, int rep) {
         auto before=draftStats(m);
         int pos[4]{};
         auto start=Clock::now();
@@ -84,7 +84,7 @@ struct Case {
 };
 int main(int argc,char **argv) try {
     setvbuf(stdout,nullptr,_IONBF,0);
-    if(argc<3) { puts("nano_bench MODEL prompts.json [readers] [mtp] [rounds]");return 2; }
+    if(argc<3) { puts("fastnano_bench MODEL prompts.json [readers] [mtp] [rounds]");return 2; }
     Config cfg{};
     cfg.directory=argv[1]; cfg.batch=4; cfg.maxTokens=6144;
     if(argc>3) cfg.readers=atoi(argv[3]);
@@ -116,7 +116,7 @@ int main(int argc,char **argv) try {
         }
     }
     auto start=Clock::now();
-    std::unique_ptr<Nano,decltype(&nano95::close)> engine(open(cfg),nano95::close);
+    std::unique_ptr<Engine,decltype(&fastnano::close)> engine(open(cfg),fastnano::close);
     auto m=engine.get();
     printf("load %.4f s readers %d gpuBytes %lu hostBytes %lu\n",seconds(start),cfg.readers,
            stats(m).gpuBytes,stats(m).hostBytes);

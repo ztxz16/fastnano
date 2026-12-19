@@ -9,7 +9,7 @@
 #include <sys/wait.h>
 #include <sys/prctl.h>
 
-using namespace nano95;
+using namespace fastnano;
 namespace {
 using Clock=std::chrono::steady_clock;
 double elapsed(Clock::time_point start) {return std::chrono::duration<double>(Clock::now()-start).count();}
@@ -128,7 +128,7 @@ int app(const Options &o) {
     t=Clock::now();
     std::unique_ptr<Vision,decltype(&freeVision)> vision(c.visionRows?loadVision(c):nullptr,freeVision);
     if(vision) {fprintf(stderr,"vision %.3fs\n",elapsed(t));t=Clock::now();}
-    std::unique_ptr<Nano,decltype(&nano95::close)> model(open(c),nano95::close);
+    std::unique_ptr<Engine,decltype(&fastnano::close)> model(open(c),fastnano::close);
     auto m=model.get();
     auto stats0=stats(m);
     fprintf(stderr,"model %.3fs device %d experts %lu..%lu GPU %.2f GiB CPU %.2f GiB\n",
@@ -192,8 +192,8 @@ int app(const Options &o) {
 int main(int argc,char **argv) try {
     setvbuf(stdout,nullptr,_IONBF,0);
     if(argc<2 || View(argv[1])=="--help") {
-        puts("nano95 MODEL \"question\" [--image file] [--mtp 3 --draft-min-p auto]\n"
-             "nano95 MODEL --port 8000 [--host 127.0.0.1 --batch 4 --vision 3025]\n"
+        puts("fastnano MODEL \"question\" [--image file] [--mtp 3 --draft-min-p auto]\n"
+             "fastnano MODEL --port 8000 [--host 127.0.0.1 --batch 4 --vision 3025]\n"
              "See README.md for memory, sampling and multi-GPU options.");
         return argc<2?2:0;
     }

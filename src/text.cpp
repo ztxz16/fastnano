@@ -9,7 +9,7 @@
 #include <string>
 #include <rapidjson/document.h>
 
-namespace nano95 {
+namespace fastnano {
 int decode64(View s,unsigned char *dst,size_t cap) {
     static constexpr auto table=[]{
         std::array<int,256> a{};

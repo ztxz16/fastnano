@@ -1,7 +1,7 @@
 #pragma once
-#include "nano.h"
+#include "fastnano.h"
 #include "text.h"
-namespace nano95 {
+namespace fastnano {
 struct Vision;
 // Features are staged in token order on the primary device. Each request
 // starts at row zero and consumes them synchronously during prefill.

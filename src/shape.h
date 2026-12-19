@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <string_view>
 
-namespace nano95 {
+namespace fastnano {
 inline constexpr std::string_view Pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 constexpr int Vocab = 262144;
 constexpr int Hidden = 3072, Streams = 3;

@@ -1,4 +1,4 @@
-#include "nano.h"
+#include "fastnano.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
@@ -9,7 +9,7 @@
 
 static void *volatile sink;
 int main() {
-    using namespace nano95;
+    using namespace fastnano;
     // Each forbidden call should exit before the allocator or CUDA runs.
     // Isolate failures in children so this also runs without a CUDA device.
     using Probe=void (*)();

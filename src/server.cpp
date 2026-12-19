@@ -11,7 +11,7 @@
 #include <ctime>
 #include <stdexcept>
 
-namespace nano95 {
+namespace fastnano {
 namespace {
 constexpr size_t MiB=1u<<20;
 constexpr View sse="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -240,7 +240,7 @@ struct Client {
 } // namespace
 struct Service {
     const Options &opt;
-    Nano *model;
+    Engine *model;
     Tekken &tok;
     Vision *vision;
     std::vector<Client> clients;
@@ -250,7 +250,7 @@ struct Service {
     Buffer temp,escaped;
     uint64_t next=uint64_t(time(nullptr))*1000000+(getpid()%10000)*100;
     int listener=-1,width=1,round=0;
-    explicit Service(const Options &o,Nano *m,Tekken &t,Vision *v):opt(o),model(m),tok(t),vision(v) {
+    explicit Service(const Options &o,Engine *m,Tekken &t,Vision *v):opt(o),model(m),tok(t),vision(v) {
         clients.resize(o.config.batch);
         fds.resize(clients.size()+1);
         scratch.reset(new char[8*MiB]);
@@ -579,7 +579,7 @@ struct Service {
             c.body=at+4;
             if(s.starts_with("GET /v1/models ")) {
                 c.output.add(http);c.output.add("{\"object\":\"list\",\"data\":[{\"object\":\"model\",\"id\":");
-                c.output.quoted(opt.name);c.output.add(",\"owned_by\":\"nano95\"}]}");
+                c.output.quoted(opt.name);c.output.add(",\"owned_by\":\"fastnano\"}]}");
                 c.phase=Phase::Write;return;
             }
             if(s.starts_with("GET /health ")) {
@@ -665,11 +665,11 @@ struct Service {
     }
 };
 
-Service *prepareServer(const Options &o,Nano *m,Tekken &t,Vision *v) {
+Service *prepareServer(const Options &o,Engine *m,Tekken &t,Vision *v) {
     auto s=std::make_unique<Service>(o,m,t,v);
     s->listenOn();
     return s.release();
 }
 int serve(Service *s) {s->loop();return 0;}
 void destroyServer(Service *s) {delete s;}
-} // namespace nano95
+} // namespace fastnano

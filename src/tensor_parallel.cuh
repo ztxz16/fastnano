@@ -4,7 +4,7 @@
 #include "weights.cuh"
 #include <nccl.h>
 
-namespace nano95 {
+namespace fastnano {
 
 // Both ranks own half the output rows of every routed matrix. Exchange
 // complete BF16 activations between W1 and W2 so no partial dot product
@@ -46,7 +46,7 @@ __global__ void ExchangeRows(Work w, BF *dst, const BF *src, int first, int coun
 
 inline void checkNccl(ncclResult_t status) {
     if (status != ncclSuccess)
-        throw std::runtime_error(std::string("Nano TP NCCL: ") + ncclGetErrorString(status));
+        throw std::runtime_error(std::string("fastnano TP NCCL: ") + ncclGetErrorString(status));
 }
 
 struct TensorParallel {
@@ -376,4 +376,4 @@ struct TensorParallel {
     }
 };
 
-} // namespace nano95
+} // namespace fastnano

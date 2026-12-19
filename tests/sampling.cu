@@ -1,10 +1,10 @@
-// Test the Nano adapter, including request-major q storage and truncation,
+// Test the fastnano adapter, including request-major q storage and truncation,
 // without needing a checkpoint. The target and proposal deliberately disagree.
 #include "mtp_sampling.cuh"
 #include <cmath>
 #include <cstdio>
 
-using namespace nano95;
+using namespace fastnano;
 
 static void verifyLaw() {
     constexpr int batch = 4, width = 2, depth = 3, rows = width + 1;
@@ -97,7 +97,7 @@ int main() {
         check(cudaGetDeviceProperties(&prop, 0));
         if (prop.major < 8) return 77;
         verifyLaw();
-        std::puts("PASS Nano GPU rejection sampling");
+        std::puts("PASS fastnano GPU rejection sampling");
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());

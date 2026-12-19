@@ -6,7 +6,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-namespace nano95 {
+namespace fastnano {
 
 using BF = __nv_bfloat16;
 struct Connection {
@@ -612,4 +612,4 @@ __global__ void NormalizeHeads(Work w, const BF *norm) {
     finishHead(w.mix + token * Queries + h * V, norm + h * V, x[0], x[1], lane);
 }
 
-} // namespace nano95
+} // namespace fastnano

@@ -12,7 +12,7 @@
 #include <unistd.h>
 #endif
 
-namespace nano95 { namespace cuda {
+namespace fastnano { namespace cuda {
 
 // Contiguous host records with a verified contiguous CUDA mapping. Large
 // cudaHostAlloc calls can fail on some driver/host configurations; bounded registrations
@@ -104,4 +104,4 @@ public:
     }
 };
 
-}} // namespace nano95::cuda
+}} // namespace fastnano::cuda

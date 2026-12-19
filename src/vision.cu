@@ -7,7 +7,7 @@
 #include <cmath>
 #include <algorithm>
 
-namespace nano95 {
+namespace fastnano {
 namespace {
 using B=__nv_bfloat16;
 constexpr int D=2048,H=128,F=6144,Out=3072;

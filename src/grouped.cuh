@@ -1,7 +1,7 @@
 #pragma once
 #include "experts.cuh"
 
-namespace nano95 {
+namespace fastnano {
 
 // W1 and W2 share the same route tiles. Tails have no padding reads.
 constexpr int TensorGroup = 32;
@@ -184,4 +184,4 @@ __global__ void __launch_bounds__(128, 4) TensorExpert(Work w, Layer l) {
     groupedTile<Up>(w, l.expert(job.expert), job);
 }
 
-} // namespace nano95
+} // namespace fastnano

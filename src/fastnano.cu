@@ -1,8 +1,8 @@
-// CUDA Graph runner for Mistral's consolidated Nano preview.
+// CUDA Graph runner for Mistral's consolidated NemoChonk Nano preview.
 // Architecture: github.com/mistral/Mistral5-NemoChonk-Preview (16916ca).
 #include "mtp.cuh"
 #include "mtp_sampling.cuh"
-#include "nano.h"
+#include "fastnano.h"
 #include "adaptive_draft.h"
 
 #include <algorithm>
@@ -14,7 +14,7 @@
 #include <span>
 #include <type_traits>
 
-namespace nano95 {
+namespace fastnano {
 using Lanes = std::span<const int>;
 
 __device__ inline int warpMin(int x) {
@@ -188,7 +188,7 @@ struct WorkspaceSize {
     }
 };
 
-class Nano {
+class Engine {
     std::unique_ptr<TensorParallel> tp;
     int rank = 0;
     int depth = 0;
@@ -206,7 +206,7 @@ class Nano {
     int *batchChoices = nullptr;
     BF *wire = nullptr;
     Connection previous{};
-    Nano *second = nullptr;
+    Engine *second = nullptr;
     Storage gpu;
     Stream stream, prefixCopy;
     Blas blas;
@@ -733,7 +733,7 @@ class Nano {
 public:
     const int device;
     std::mutex lock;
-    Nano(const Config &kv,int dev,int stage)
+    Engine(const Config &kv,int dev,int stage)
         : capacity(kv.maxTokens), slots(kv.slots), hot(kv.residentTokens ? kv.residentTokens : capacity), device(dev) {
         const int batch=kv.batch, records=kv.records, mtp=kv.mtp, tensorPeer=kv.tensor;
         const size_t budget=kv.budget;
@@ -765,7 +765,7 @@ public:
         require(prop.major >= 8, "requires SM80 or newer");
         cudaFuncAttributes attr{};
         check(cudaFuncGetAttributes(&attr, TensorExpert<true>));
-        require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "build Nano for SM80 or newer");
+        require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "build Engine for SM80 or newer");
         check(cudaStreamCreateWithFlags(&stream.handle, cudaStreamNonBlocking));
         stats = gpu.make<unsigned long long>(2);
         check(cudaMemset(stats, 0, 2 * sizeof(unsigned long long)));
@@ -969,7 +969,7 @@ public:
         active = liveSpan ? 0 : slots;
     }
 
-    ~Nano() {
+    ~Engine() {
         if (second) {
             int other = second->device;
             cudaSetDevice(other);
@@ -978,7 +978,7 @@ public:
         }
     }
 
-    void attach(Nano *stage) { second = stage; }
+    void attach(Engine *stage) { second = stage; }
 
     int findIdle(const int *ids, int count, Lanes pending = {}) const {
         int best = -1, longest = 0;
@@ -1402,7 +1402,7 @@ public:
         // The token buffer is also the next decode input. Only the first
         // pipeline stage reads it, so a sampled ID needs just one upload.
         if (params || logits) {
-            Nano &target = second ? *second : *this;
+            Engine &target = second ? *second : *this;
             DeviceGuard guard(target.device);
             auto ts = target.stream.handle;
             if (logits) check(cudaMemcpyAsync(logits, target.w.logits, Vocab * sizeof(float), cudaMemcpyDeviceToHost, ts));
@@ -1659,7 +1659,7 @@ public:
         if (blas.input8) {
             for (int n = ProjectionRows; n <= chunk; n += ProjectionRows) {
                 blas.denseMatrices(sequences.front().layers, [&](unsigned char *p, const BF *, int rows, int k) {
-                    if (p) nano_lt::GetPlan(blas.lt, n, rows, k, p + rows * k, blas.input8 + n * k, false);
+                    if (p) fastnano_lt::GetPlan(blas.lt, n, rows, k, p + rows * k, blas.input8 + n * k, false);
                 });
             }
         }
@@ -1761,13 +1761,13 @@ public:
     }
 };
 
-Nano *open(const Config &cfg) {
+Engine *open(const Config &cfg) {
     require(cfg.directory && cfg.pipeline != cfg.device, "missing directory or duplicate device");
     DeviceGuard guard(cfg.device);
     auto create = [&](int id,int rank) {
-        return new Nano(cfg,id,rank);
+        return new Engine(cfg,id,rank);
     };
-    std::unique_ptr<Nano> engine(create(cfg.device,cfg.pipeline<0?0:1));
+    std::unique_ptr<Engine> engine(create(cfg.device,cfg.pipeline<0?0:1));
     if (cfg.pipeline>=0) {
         DeviceGuard peer(cfg.pipeline);
         engine->attach(create(cfg.pipeline,2));
@@ -1775,50 +1775,50 @@ Nano *open(const Config &cfg) {
     return engine.release();
 }
 
-void close(Nano *m) {
+void close(Engine *m) {
     if (!m) return;
     DeviceGuard guard(m->device);
     delete m;
 }
-void warm(Nano *m) { DeviceGuard guard(m->device); m->prepare(); }
-int idleLane(Nano *m,const int *ids,int count) {
+void warm(Engine *m) { DeviceGuard guard(m->device); m->prepare(); }
+int idleLane(Engine *m,const int *ids,int count) {
     std::lock_guard guard(m->lock);
     return m->findIdle(ids,count);
 }
-void release(Nano *m,int lane) { DeviceGuard guard(m->device); m->release(lane); }
-DraftStats draftStats(Nano *m) { return m->draftStats(); }
-Stats stats(Nano *m) {
+void release(Engine *m,int lane) { DeviceGuard guard(m->device); m->release(lane); }
+DraftStats draftStats(Engine *m) { return m->draftStats(); }
+Stats stats(Engine *m) {
     DeviceGuard guard(m->device);
     unsigned long long s[9];
     m->readStats(s);
     return {s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],s[8]};
 }
-int step(Nano *m,int lane,const int *ids,int count,bool fresh,const Sampling *params,
+int step(Engine *m,int lane,const int *ids,int count,bool fresh,const Sampling *params,
          const void *images,int imageRows,float *logits,unsigned short *trace) {
     DeviceGuard guard(m->device);
     std::lock_guard locked(m->lock);
     return m->run(ids,count,fresh,logits,trace,lane,static_cast<const BF *>(images),imageRows,params);
 }
-int prefill(Nano *m,Prompt *prompts,int count) {
+int prefill(Engine *m,Prompt *prompts,int count) {
     DeviceGuard guard(m->device);
     std::lock_guard locked(m->lock);
     require(prompts && count>=1 && count<=4,"invalid prompt batch");
     return m->startPrompts(prompts,count);
 }
-bool prefillSlice(Nano *m,Prompt &prompt) {
+bool prefillSlice(Engine *m,Prompt &prompt) {
     DeviceGuard guard(m->device);
     std::lock_guard locked(m->lock);
     return m->slice(prompt);
 }
-void batch(Nano *m,int n,const int *lanes,int *out,const Sampling *params) {
+void batch(Engine *m,int n,const int *lanes,int *out,const Sampling *params) {
     DeviceGuard guard(m->device);
     require(lanes && out && n>=2 && n<=4,"invalid batch");
     std::lock_guard locked(m->lock);
     m->decodeBatch(Lanes(lanes,n),out,params);
 }
-int speculate(Nano *m,int n,const int *lanes,int limit,float minP,int *out,int *counts,const Sampling *params) {
+int speculate(Engine *m,int n,const int *lanes,int limit,float minP,int *out,int *counts,const Sampling *params) {
     DeviceGuard guard(m->device);
     require(lanes && out && counts && n>=1 && n<=4,"invalid MTP batch");
     return m->speculate(Lanes(lanes,n),limit,minP,out,counts,params);
 }
-} // namespace nano95
+} // namespace fastnano

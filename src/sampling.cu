@@ -6,7 +6,7 @@
 #include <cmath>
 
 #include <math_constants.h>
-namespace nano95 {
+namespace fastnano {
 namespace {
 constexpr int threads = 512;
 using Reduce = cub::BlockReduce<float, threads>;
@@ -216,4 +216,4 @@ void Sampler::verify(float *logits,int *tokens,int *accepted,const Sampling *par
     std::copy_n(result,batch*(width+1),tokens);
     std::copy_n(result+16,batch,accepted);
 }
-} // namespace nano95
+} // namespace fastnano

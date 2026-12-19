@@ -3,7 +3,7 @@
 #include <string>
 #include <cstddef>
 
-namespace nano95 {
+namespace fastnano {
 // At plan time only tensor metadata and final locations are retained.
 class Reader {
     struct State;

@@ -1,5 +1,5 @@
 #pragma once
-#include "nano.h"
+#include "fastnano.h"
 #include "text.h"
 #include "vision.h"
 #include <array>
@@ -10,13 +10,13 @@
 #include <cstring>
 #include <algorithm>
 
-namespace nano95 {
+namespace fastnano {
 struct Options {
     Config config;
     Sampling sampling;
     int port=0, limit=2048;
     float draft=0;
-    const char *host="127.0.0.1",*name="nano",*prompt=nullptr,*effort="low";
+    const char *host="127.0.0.1",*name="fastnano",*prompt=nullptr,*effort="low";
     const char *image=nullptr;
     bool printIds=false;
     std::vector<int> devices;
@@ -68,7 +68,7 @@ struct Batch {
         remaining=count?std::min(left,remaining):left;
         lanes[count]=lane;params[count]=cfg;sizes[count]=1;++count;
     }
-    void run(Nano *model,const Options &options) {
+    void run(Engine *model,const Options &options) {
         auto sample=std::any_of(params,params+count,[](auto s){return s.temperature>0;}) ? params : nullptr;
         if(options.config.mtp && remaining>1) {
             stride=1+speculate(model,count,lanes,std::min(options.config.mtp,remaining-1),
@@ -78,7 +78,7 @@ struct Batch {
     }
 };
 struct Service;
-Service *prepareServer(const Options &,Nano *,Tekken &,Vision *);
+Service *prepareServer(const Options &,Engine *,Tekken &,Vision *);
 int serve(Service *);
 void destroyServer(Service *);
 }

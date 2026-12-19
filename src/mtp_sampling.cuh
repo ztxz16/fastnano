@@ -2,7 +2,7 @@
 #include "storage.cuh"
 #include <algorithm>
 
-namespace nano95 {
+namespace fastnano {
 struct SamplingRows {
     float t[4]{}, p[4]{};
     int k[4]{};
@@ -31,4 +31,4 @@ struct Sampler {
     void propose(float *,int *,float *,const Sampling *,int,int,int,cudaStream_t);
     void verify(float *,int *,int *,const Sampling *,int,int,int,cudaStream_t);
 };
-} // namespace nano95
+} // namespace fastnano

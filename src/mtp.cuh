@@ -3,7 +3,7 @@
 #include "prefill.cuh"
 #include "batch.cuh"
 
-namespace nano95 {
+namespace fastnano {
 
 // One copy kernel restores all independent recurrent layers of a rejected lane.
 constexpr int Recurrent = 32;
@@ -148,4 +148,4 @@ __global__ void DraftCachePosition(int *position, const int *target, int rows) {
     *position = *target - rows;
 }
 
-} // namespace nano95
+} // namespace fastnano

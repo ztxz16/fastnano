@@ -1,4 +1,4 @@
-// Standalone checks for the fused Nano kernels, without a model checkpoint.
+// Standalone checks for the fused fastnano kernels, without a model checkpoint.
 #include "attention.cuh"
 #include "batch.cuh"
 #include "grouped.cuh"
@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <vector>
 
-using namespace nano95;
+using namespace fastnano;
 
 static void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -456,7 +456,7 @@ int main() try {
     testGrouped(false);
     testGrouped(true);
     testRecurrence();
-    std::cout << "PASS Mistral 5 Nano\n";
+    std::cout << "PASS fastnano\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

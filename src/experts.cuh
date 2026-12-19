@@ -5,7 +5,7 @@
 #include <cuda_fp4.h>
 #endif
 
-namespace nano95 {
+namespace fastnano {
 
 __device__ inline BF clampRelu2(float x) {
     float y = 16.f * tanhf(fmaxf(0.f, rounded(x)) * (1.f / 16.f));
@@ -79,4 +79,4 @@ __global__ void PrepareDown(Work batch, const BF *norm) {
     }
 }
 
-} // namespace nano95
+} // namespace fastnano

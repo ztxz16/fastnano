@@ -1,9 +1,9 @@
-Nano95
+fastnano
 
 Derived in part from FastLLM, https://github.com/ztxz16/fastllm
 Revision 4627e89b0c808800069bf3b4073a705a6d6c5634, Apache License 2.0.
 
-The Nano CUDA kernels and execution path, GPU expert cache, mapped host
+The fastnano CUDA kernels and execution path, GPU expert cache, mapped host
 storage, adaptive draft policy and kernel tests were extracted and adapted
 to a standalone C++ project. Changes include checkpoint input, memory
 planning, graph preparation, sampling, tokenization, vision and serving.

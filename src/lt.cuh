@@ -11,7 +11,7 @@
 
 // Host-only plans: operands and workspace belong to the caller's graph pool.
 // Each worker/device owns its descriptors, including the mutable scale pointers.
-namespace nano_lt {
+namespace fastnano_lt {
 inline bool Supported(cublasStatus_t status) {
     if (status == CUBLAS_STATUS_SUCCESS) return true;
     if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH ||
@@ -95,7 +95,7 @@ inline Plan *GetPlan(State &s, int m, int n, int k, const void *weightScales,
     const std::array<int, 3> key{m, n, k};
     auto found = s.plans.find(key);
     if (found == s.plans.end()) {
-        if (capturing || nano95::sealed()) return nullptr;
+        if (capturing || fastnano::sealed()) return nullptr;
         auto plan = std::make_unique<Plan>();
         Initialize(s, *plan, m, n, k, weightScales, inputScales);
         found = s.plans.emplace(key, std::move(plan)).first;
@@ -111,4 +111,4 @@ inline bool Run(State &s, Plan &p, const void *weight, const void *input, void *
     return Supported(cublasLtMatmul(s.handle, p.op, &alpha, weight, p.a, input, p.b,
         &beta, output, p.c, output, p.c, &p.algo, workspace, p.workspaceBytes, stream));
 }
-} // namespace nano_lt
+} // namespace fastnano_lt

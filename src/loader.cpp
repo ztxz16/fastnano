@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <unistd.h>
 
-namespace nano95 {
+namespace fastnano {
 namespace {
 constexpr size_t chunk = 8u << 20;
 void readAll(int fd, size_t offset, char *p, size_t count) {

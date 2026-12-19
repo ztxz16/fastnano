@@ -5,7 +5,7 @@
 #include <cmath>
 
 
-namespace nano95 {
+namespace fastnano {
 
 // One owner per execution shape (model, draft algorithm and live batch size).
 // The caller supplies wall times in milliseconds. No device or sampler state
@@ -273,4 +273,4 @@ public:
     }
 };
 
-} // namespace nano95
+} // namespace fastnano

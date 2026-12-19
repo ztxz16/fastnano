@@ -2,7 +2,7 @@
 
 #include "experts.cuh"
 
-namespace nano95 {
+namespace fastnano {
 
 __global__ void SaveToken(int *position, int *tokens, const int *choice, bool advance = false) {
     if (advance) ++*position;
@@ -193,4 +193,4 @@ __global__ void RecentVocabulary(Work w, const BF *head, const Candidates *list)
     if (!(threadIdx.x & 31)) w.logits[j * Vocab + Common + i] = x;
 }
 
-} // namespace nano95
+} // namespace fastnano

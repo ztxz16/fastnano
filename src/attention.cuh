@@ -2,7 +2,7 @@
 
 #include "kernels.cuh"
 
-namespace nano95 {
+namespace fastnano {
 
 // Flatten equal-width Decode/verification rows into one grid. Each
 // sequence still addresses its own causal position, index and KV rows.
@@ -389,4 +389,4 @@ __global__ void AttentionMerge(Work batch, int first, const __grid_constant__ At
     w.mix[h * Head + t] = activation8(rounded(sum / total));
 }
 
-} // namespace nano95
+} // namespace fastnano

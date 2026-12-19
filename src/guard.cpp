@@ -1,6 +1,6 @@
 // Linux allocation firewall. Link this object directly into each inference
 // executable so C++ DSOs also resolve their glibc allocation calls here.
-#include "nano.h"
+#include "fastnano.h"
 #include <cerrno>
 #include <malloc.h>
 #include <atomic>
@@ -29,7 +29,7 @@ int ranges(dl_phdr_info *obj, size_t, void *) {
 }
 void log(const char *s) { auto n=write(STDERR_FILENO,s,strlen(s)); (void)n; }
 [[noreturn]] void fail(const char *op,const char *file,uintptr_t offset) {
-    log("nano95: forbidden allocation after warmup: "); log(op); log(" in ");
+    log("fastnano: forbidden allocation after warmup: "); log(op); log(" in ");
     log(*file?file:"application"); log(" + 0x");
     char digits[17]{};
     for(int i=15;i>=0;--i) { digits[i]="0123456789abcdef"[offset&15];offset>>=4; }
@@ -46,7 +46,7 @@ void guard(const char *operation,void *caller) {
     fail(operation,"unknown",pc);
 }
 }
-namespace nano95 {
+namespace fastnano {
 bool sealed() {return frozen.load();}
 void seal() {
     if(sealed()) return;

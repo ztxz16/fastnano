@@ -1,13 +1,13 @@
 // Run the same model tests a second time, with driver callbacks instead of
 // the host firewall. CUPTI itself calls malloc during graph replay.
-#include "nano.h"
+#include "fastnano.h"
 #include <cupti.h>
 #include <cstdio>
 #include <unistd.h>
 #include <atomic>
 #include <stdexcept>
 
-namespace nano95 {
+namespace fastnano {
 static std::atomic<bool> active{};
 bool sealed() {return active.load();}
 // Also catch public driver calls made privately by shared libraries.
