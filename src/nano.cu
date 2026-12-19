@@ -110,6 +110,30 @@ struct Sequence {
     std::vector<int> prefix;
 };
 
+struct PrefixStorage {
+    unsigned char *data = nullptr;
+    bool pinned = false;
+    void allocate(size_t bytes) {
+        // Bound locked host memory, and keep pageable caching available
+        // on systems with a low pinning limit.
+        if (bytes <= (512ull << 20)) {
+            if (cudaMallocHost(&data, bytes) == cudaSuccess) {
+                pinned = true;
+                return;
+            }
+            cudaGetLastError();
+        }
+        data = new unsigned char[bytes];
+    }
+    PrefixStorage() = default;
+    PrefixStorage(const PrefixStorage &) = delete;
+    PrefixStorage &operator=(const PrefixStorage &) = delete;
+    ~PrefixStorage() {
+        if (pinned) cudaFreeHost(data);
+        else delete[] data;
+    }
+};
+
 struct PrefixRecord {
     std::vector<int> ids;
     unsigned char *data = nullptr;
@@ -170,13 +194,13 @@ class Nano {
     Connection previous{};
     Nano *second = nullptr;
     Storage gpu;
-    Stream stream;
+    Stream stream, prefixCopy;
     Blas blas;
     std::vector<Sequence> sequences;
     std::vector<int> reserved;
     int current = 0;
     std::list<PrefixRecord> saved, unused;
-    std::unique_ptr<unsigned char[]> prefixArena;
+    PrefixStorage prefixArena;
     size_t savedBytes = 0, prefixBudget = 0;
     int prefixRecords = 0;
     BF *poolEnd = nullptr;
@@ -264,24 +288,25 @@ class Nano {
 
     // Each time step interleaves the lanes. Copy only this lane's rows.
     void transferPrefix(PrefixRecord &rec, bool save) {
+        auto s = save && prefixCopy.handle ? prefixCopy.handle : stream.handle;
         size_t n = rec.ids.size() - (depth != 0);
         auto *p = rec.data;
         auto copy = [&](void *live, size_t size) {
-            check(cudaMemcpyAsync(save ? p : live, save ? live : p, size, cudaMemcpyDefault, stream.handle));
+            check(cudaMemcpyAsync(save ? p : live, save ? live : p, size, cudaMemcpyDefault, s));
             p += size;
         };
         copy(sequence().snapshot, snapshotBytes);
         size_t rows = std::min(n, size_t(hot)), pitch = kvBytes * sequences.size();
         auto *live = reinterpret_cast<unsigned char *>(poolEnd) - (current + 1) * kvBytes - (rows - 1) * pitch;
         check(cudaMemcpy2DAsync(save ? p : live, save ? kvBytes : pitch, save ? live : p,
-                                save ? pitch : kvBytes, kvBytes, rows, cudaMemcpyDefault, stream.handle));
+                                save ? pitch : kvBytes, kvBytes, rows, cudaMemcpyDefault, s));
         p += rows * kvBytes;
         for (auto &l : sequence().layers) if (!l.state) {
             copy(l.index, n * Index * sizeof(BF));
             if (n > size_t(hot)) {
                 // Both endpoints are host memory. Synchronize before the
                 // CPU sees a mapped region written by the GPU.
-                check(cudaStreamSynchronize(stream.handle));
+                check(cudaStreamSynchronize(s));
                 size_t bytes=(n-hot)*2*Head*sizeof(BF);
                 auto *cpu=static_cast<unsigned char *>(gpu.hostAddress(l.cold));
                 std::memcpy(save?p:cpu,save?cpu:p,bytes);
@@ -293,7 +318,7 @@ class Nano {
             copy(l.kv - (n - 1) * 2 * Head, n * 2 * Head * sizeof(BF));
             copy(l.index, n * Index * sizeof(BF));
         }
-        check(cudaStreamSynchronize(stream.handle));
+        check(cudaStreamSynchronize(s));
     }
 
     int match(const std::vector<int> &prefix, const int *ids, int count) const {
@@ -319,27 +344,44 @@ class Nano {
             savedBytes -= last->bytes;
             unused.splice(unused.begin(), saved, last);
         }
-        // Preserve LRU order while compacting only when the free tail is
-        // fragmented. Every transfer is synchronous before recycling space.
+        // Search in address order without changing the LRU. Leave a little
+        // room for growing conversations if the gap permits it. Padding
+        // is fully reclaimable, so it never changes which records fit.
+        auto nextAfter = [&](size_t offset) {
+            PrefixRecord *next = nullptr;
+            for (auto &rec : saved)
+                if (rec.data >= prefixArena.data + offset && (!next || rec.data < next->data)) next = &rec;
+            return next;
+        };
         size_t tail = 0;
-        for (auto &rec : saved)
-            tail = std::max(tail, size_t(rec.data-prefixArena.get())+rec.bytes);
-        if (bytes > prefixBudget-tail) {
-            tail = 0;
-            for (size_t i=0; i<saved.size(); ++i) {
-                PrefixRecord *next=nullptr;
-                for (auto &rec : saved)
-                    if (rec.data >= prefixArena.get()+tail && (!next || rec.data < next->data)) next=&rec;
-                auto *dst = prefixArena.get()+tail;
-                if (dst != next->data) std::memmove(dst,next->data,next->bytes);
+        // Short continuations usually fit in the unused end of a slot.
+        size_t stride = prefixBudget / std::min(size_t(prefixRecords), prefixBudget / bytes);
+        bool compact = false;
+        for (;;) {
+            auto *next = nextAfter(tail);
+            size_t limit = next ? size_t(next->data - prefixArena.data) : prefixBudget;
+            if (bytes <= limit - tail) {
+                size_t padding = (stride - tail % stride) % stride;
+                if (padding <= limit - tail - bytes) tail += padding;
+                break;
+            }
+            if (!next) {
+                // Reclaim padding and holes only up to the first usable gap.
+                compact = true;
+                tail = 0;
+            } else if (compact && tail != limit) {
+                auto *dst = prefixArena.data + tail;
+                std::memmove(dst, next->data, next->bytes);
                 next->data = dst;
                 tail += next->bytes;
+            } else {
+                tail = limit + next->bytes;
             }
         }
         auto &rec = unused.front();
         rec.ids.assign(prefix.begin(),prefix.end());
         rec.bytes=bytes;
-        rec.data=prefixArena.get()+tail;
+        rec.data=prefixArena.data+tail;
         transferPrefix(rec,true);
         saved.splice(saved.begin(),unused,unused.begin());
         savedBytes += bytes;
@@ -445,7 +487,7 @@ class Nano {
 
     void body(int n, int end, BF *trace, bool withHead = true, bool verify = false,
               const Lanes *lanes = nullptr, const PrefillBatch *packed = nullptr,
-              size_t first = 0, size_t stop = SIZE_MAX) {
+              size_t first = 0, size_t stop = SIZE_MAX, bool initialBatch = false) {
         dim3 rows(1, 1, n);
         cudaStream_t s = stream.handle;
         Connection prev = previous;
@@ -453,7 +495,7 @@ class Nano {
         int stateIndex = 0;
         int batch = lanes ? int(lanes->size()) : 1;
         int width = n / batch;
-        if (lanes && depth && !verify) advanceDraft(*lanes);
+        if (lanes && depth && !verify && !initialBatch) advanceDraft(*lanes);
         const BF *lastResidual = trace ? w.residual + (n - 1) * Streams * Hidden : nullptr;
         bool extra = rank == 2;
         if (rank == 2) PipelineBoundary<false><<<dim3(Boundary / 256, n), 256, 0, s>>>(w, wire);
@@ -721,7 +763,9 @@ public:
         require(records <= 1024, "too many prefix records");
         if (savePrefix && records && prefixBudget > snapshotBytes) {
             prefixRecords = int(std::min(size_t(records),prefixBudget/snapshotBytes));
-            prefixArena.reset(new unsigned char[prefixBudget]);
+            prefixArena.allocate(prefixBudget);
+            if (prefixArena.pinned && !rank && !tp && hot == capacity && batch > 1)
+                check(cudaStreamCreateWithFlags(&prefixCopy.handle, cudaStreamNonBlocking));
             for(int i=0;i<prefixRecords;++i) unused.emplace_back().ids.reserve(capacity);
         } else prefixRecords = 0;
         if (hot < capacity) w.stage = gpu.make<BF>(size_t(StageRows) * Top * 2 * Head);
@@ -1371,9 +1415,10 @@ public:
         seq.length = end;
         return token;
     }
-    bool cached(const Sequence &seq, const Prompt &p) const {
-        return match(seq.prefix, p.ids, p.count) ||
-               std::any_of(saved.begin(), saved.end(), [&](const auto &r) { return match(r.ids, p.ids, p.count); });
+    bool longerHostPrefix(const Prompt &p, int skip) const {
+        return std::any_of(saved.begin(), saved.end(), [&](const auto &r) {
+            return int(r.ids.size()) > skip + (depth != 0) && match(r.ids, p.ids, p.count) > skip;
+        });
     }
 
     bool slice(Prompt &p) {
@@ -1386,7 +1431,8 @@ public:
         auto s = stream.handle;
         if (pausedLane == -1) {
             require(!seq.length, "expected idle lane");
-            if (!paused || n < 1024 || n > chunk || (save && cached(seq, p))) {
+            if (!paused || n < 1024 || n > chunk ||
+                (save && (match(seq.prefix, p.ids, p.count) || longerHostPrefix(p, 0)))) {
                 startPrompts(&p, 1);
                 return true;
             }
@@ -1426,6 +1472,7 @@ public:
         PrefillBatch pack{};
         int lanes[4], rows = 0;
         bool snapshot = false;
+        bool resident = !tp && !rank && slots == Experts && hot == capacity && !liveSpan;
         for (int j = 0; j < count; ++j) {
             const auto &p = requests[j];
             require(p.ids && p.count > 0 && p.count <= capacity, "invalid prompt");
@@ -1436,13 +1483,16 @@ public:
             lanes[j] = id;
             const auto &seq = sequences[id];
             int save = seq.snapshot ? (p.count - 1) / ProjectionRows * ProjectionRows : 0;
-            int n = save ? save : p.count;
-            if (rank || n < 2 || n > chunk || rows + n > blas.capacity ||
-                (j && (snapshot != bool(save) || pack.small != (n <= 128)))) break;
+            int skip = save ? match(seq.prefix, p.ids, p.count) : 0;
+            if ((skip && !resident) || (save && longerHostPrefix(p, skip))) break;
+            int n = save ? save - skip : p.count;
+            // Repeated prompts may already be at the snapshot boundary.
+            // Keep these together so no zero-sized span reaches a kernel.
+            if (rank || n == 1 || n > chunk || rows + n > blas.capacity ||
+                (j && (snapshot != bool(save) || pack.small != (n <= 128) || (rows == 0) != (n == 0)))) break;
             pack.small = n <= 128;
-            if (save && cached(seq, p)) break;
             snapshot = save != 0;
-            pack.spans[j] = {seq.layers.data(), seq.tokens, seq.position, rows, n};
+            pack.spans[j] = {seq.layers.data(), seq.tokens, seq.position, rows, n, skip};
             rows += n;
             ++pack.size;
         }
@@ -1469,31 +1519,76 @@ public:
             const auto &p = requests[j];
             select(lanes[j]);
             sequence().prefix.clear();
-            sequence().reused = 0;
+            sequence().reused = pack.spans[j].skip;
             reserveContext(p.count);
-            reset();
+            if (pack.spans[j].skip) checkpoint(false);
+            else reset();
             check(cudaMemcpyAsync(w.tokens, p.ids, p.count * sizeof(int), cudaMemcpyHostToDevice, s));
         }
-        body(rows, 0, nullptr, false, false, nullptr, &pack);
-        // Draft projections overwrite w.input. Preserve all target rows
-        // in the idle mixer buffer and replay each lane's original KV plan.
-        static_assert(Queries >= Hidden);
-        if (depth) {
-            check(cudaMemcpyAsync(w.mix, w.input, rows * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
-            int tail = snapshot ? 0 : 1;
+        auto project = [&](const PrefillBatch &group, int total, int tail) {
+            if (!total) return;
+            body(total, 0, nullptr, false, false, nullptr, &group);
+            // Draft projections overwrite w.input. Keep target rows in
+            // the idle mixer and replay each lane's original KV plan.
+            static_assert(Queries >= Hidden);
+            if (!depth) return;
+            check(cudaMemcpyAsync(w.mix, w.input, total * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
             for (int j = 0; j < size; ++j) {
-                const auto &span = pack.spans[j];
+                const auto &span = group.spans[j];
                 select(lanes[j]);
                 draftPrefill(span.count - tail, w.mix + span.first * Hidden, tail);
             }
-        }
+        };
+        project(pack, rows, snapshot ? 0 : 1);
         if (snapshot) {
+            // The rows after each checkpoint still share a set of weights.
+            // Preserve the fused single-row path for the very last token.
+            PrefillBatch suffix{};
+            suffix.small = true;
+            int total = 0;
+            bool join = resident;
+            for (int j = 0; j < size; ++j) {
+                const auto &span = pack.spans[j];
+                select(lanes[j]);
+                if (span.count) checkpoint(true);
+                int done = span.skip + span.count;
+                int n = requests[j].count - done - 1;
+                suffix.spans[j] = {span.layers, span.tokens, span.position, total, n, done};
+                total += n;
+                join &= n >= 2 && total <= blas.capacity;
+            }
+            suffix.size = size;
+            // Freeze the prefix before launching the suffix. Its KV and
+            // snapshot are read-only until the next request, so the host
+            // copies can overlap the suffix on a separate stream.
+            bool overlap = join && prefixCopy.handle;
+            if (overlap) check(cudaStreamSynchronize(s));
+            if (join) project(suffix, total, 0);
+            if (join && !sampling) {
+                // Unlike a Decode round, all shifted draft rows already
+                // exist. Consume the final inputs without advancing twice.
+                int end = 0;
+                for (int j = 0; j < size; ++j) end = std::max(end, requests[j].count);
+                Lanes group(lanes, size);
+                body(size, end, nullptr, true, false, &group, nullptr, 0, SIZE_MAX, true);
+            }
+            if (overlap) for (int j = 0; j < size; ++j) {
+                const auto &p = requests[j];
+                select(lanes[j]);
+                int save = suffix.spans[j].skip;
+                sequence().prefix.assign(p.ids, p.ids + save + (depth != 0));
+                remember();
+            }
             for (int j = 0; j < size; ++j) {
                 auto &p = requests[j];
                 select(lanes[j]);
-                checkpoint(true);
-                int done = pack.spans[j].count;
-                p.token = finishPrompt(p.ids, p.count, p.count, done, done, 0, sample(p));
+                int save = overlap ? 0 : suffix.spans[j].skip;
+                int skip = pack.spans[j].skip;
+                if (join && !sampling) p.token = readToken(p.ids, p.count, save, skip, nullptr, nullptr);
+                else if (join) {
+                    execute(1, p.count, true);
+                    p.token = readToken(p.ids, p.count, save, skip, sample(p), nullptr);
+                } else p.token = finishPrompt(p.ids, p.count, p.count, save, save, skip, sample(p));
             }
         } else {
             // Every span has at least two rows. Gathering in ascending
@@ -1525,7 +1620,7 @@ public:
         }
         for (int j = 0; j < size; ++j) {
             requests[j].lane = lanes[j];
-            requests[j].reused = 0;
+            requests[j].reused = pack.spans[j].skip;
         }
         return size;
     }

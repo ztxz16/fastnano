@@ -55,6 +55,49 @@ static void checkSlices(Nano *m,int *ids,bool prefix,bool mtp) {
     puts("PASS prefill interleaved with decode and cancellation");
 }
 
+static void checkCachedBatch(Nano *m,const int *ids) {
+    int lanes[]={0,1,2,3}, next[4], expected[4][2];
+    Prompt rows[4];
+    for (int i:lanes) {
+        rows[i]={ids+111+13*i,1990+i,{},3-i};
+        step(m,3-i,rows[i].ids,rows[i].count,true);
+        release(m,3-i);
+    }
+    // A short extension crosses the sparse retrieval boundary. The second
+    // replay starts exactly at the new snapshot (no pre-checkpoint rows).
+    for (int i:lanes) rows[i].count=2133+7*i;
+    for (int pass=0;pass<2;++pass) {
+        expect(prefill(m,rows,4)==4,"pack cached continuations");
+        batch(m,4,lanes,next);
+        for (int i:lanes) {
+            auto &p=rows[i];
+            expect(p.reused==(pass ? 2112 : 1984),"cached batch hit length");
+            if (!pass) {
+                expected[i][0]=p.token;
+                expected[i][1]=next[p.lane];
+            } else {
+                expect(p.token==expected[i][0] && next[p.lane]==expected[i][1],"no new checkpoint rows");
+            }
+            release(m,p.lane);
+        }
+    }
+    // Restore the last snapshot into a different slot, after the copy
+    // stream overlapped the forward pass and recycled the small host LRU.
+    expect(step(m,2,rows[3].ids,rows[3].count,true)==expected[3][0] &&
+           stats(m).reused==2112 && step(m,2)==expected[3][1],"migrate packed snapshot");
+    release(m,2);
+    for (int i:lanes) {
+        auto &p=rows[i];
+        // Rebuild the prefix from scratch with the same projection cut.
+        step(m,p.lane,p.ids,1990+i,true);
+        release(m,p.lane);
+        int token=step(m,p.lane,p.ids,p.count,true);
+        expect(token==expected[i][0] && step(m,p.lane)==expected[i][1],"cached vs serial");
+        release(m,p.lane);
+    }
+    puts("PASS cached prefill across sparse boundary");
+}
+
 static void checkPrefill(Nano *m,const int *ids,bool prefix,bool mtp) {
     int lanes[]={0,1,2,3}, out[16], counts[4];
     // Uneven spans exercise scratch reuse, prefix tails and shifted draft KV.
@@ -154,6 +197,7 @@ int main(int argc,char **argv) try {
     seal();
     if(is("packed") || is("mtp") || is("plain") || is("nccl") || is("cold"))
         checkPrefill(m,prompt.data(),c.prefix,c.mtp);
+    if(is("mtp") || is("plain")) checkCachedBatch(m,prompt.data());
     if(is("packed") || is("mtp") || is("plain")) {
         checkSlices(m,prompt.data(),c.prefix,c.mtp);
         for(int i=0;i<c.maxTokens;++i) prompt[i]=1000+i%1000;

@@ -250,7 +250,7 @@ struct PrefillBatch {
     struct Span {
         const Layer *layers;
         int *tokens, *position;
-        int first, count;
+        int first, count, skip;
         Work view(Work w) const {
             Work row = w.row(first);
             row.tokens = tokens;
@@ -330,11 +330,9 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
         }
     }
     if (l.state) {
-        auto project = [&](int m, BF *in, BF *out) { blas.gemm(m, GDP, Hidden, l.project, in, out); };
-        if (blas.planning && blas.planBatch && n <= 128) project(n, w.sharedUp, w.expertUp);
-        if (batch && batch->small)
-            projectSpans(*batch, w.input, Hidden, w.projected, GDP, w.sharedUp, w.expertUp, s, project);
-        else project(n, w.input, w.projected);
+        // The wide GDP input projection also batches short continuations.
+        // Its narrower output still needs each lane's own reduction plan.
+        blas.gemm(n, GDP, Hidden, l.project, w.input, w.projected);
         if (!blas.planning) {
             if (l.gateDown) Router<<<n, Experts, 0, s>>>(w, l);
             if (l.gateDown && blas.side) {
@@ -395,14 +393,15 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
         };
         static_assert(DenseDim >= 2 * Hidden && Selected * ExpertDim >= GDP);
         if (blas.planning && blas.planBatch && n <= blas.chunk) {
-            if (n > Top) queries(n, w.sharedUp, w.expertUp);
+            queries(n, w.sharedUp, w.expertUp);
             keys(n, w.sharedUp, w.expertUp);
         }
         if (batch) {
             for (int j = 0; j < batch->size; ++j) {
                 const auto &span = batch->spans[j];
                 Work row = span.view(w);
-                if (span.count > Top) {
+                int last = span.skip + span.count;
+                if (last > Top) {
                     check(cudaMemcpyAsync(w.sharedUp, row.indexQ, span.count * Hidden * sizeof(BF),
                                           cudaMemcpyDeviceToDevice, s));
                     queries(span.count, w.sharedUp, w.expertUp);
@@ -410,10 +409,10 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                 check(cudaMemcpyAsync(w.sharedUp, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
                                       cudaMemcpyDeviceToDevice, s));
                 keys(span.count, w.sharedUp, w.expertUp);
-                int begin = span.count > Top ? QKV : key;
+                int begin = last > Top ? QKV : key;
                 check(cudaMemcpy2DAsync(row.projected + begin, GDP * sizeof(BF), w.expertUp + begin, GDP * sizeof(BF),
                                         (Sparse - begin) * sizeof(BF), span.count, cudaMemcpyDeviceToDevice, s));
-                sparseAttention(row, span.layers[layer], span.count, span.count, s, true);
+                sparseAttention(row, span.layers[layer], span.count, last, s, true);
             }
         } else {
             queries(n, w.indexQ, w.projected);
