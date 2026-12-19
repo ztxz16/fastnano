@@ -52,7 +52,7 @@ struct Blas {
         Op(const Op &) = delete;
         ~Op() { if(graph) cudaGraphExecDestroy(graph); }
     };
-    // All GEMM destinations are scratch planes of chunk rows. Only GEMMs
+    // All GEMM destinations are scratch planes of capacity rows. Only GEMMs
     // may see extra rows. Routing, position updates and KV use the true n.
     using Key = std::tuple<uintptr_t,uintptr_t,uintptr_t,int>;
     std::map<Key,Op> ops;
@@ -247,10 +247,12 @@ inline void tensorExperts(Work w, Layer l, int jobs, cudaStream_t s) {
 }
 
 struct PrefillBatch {
+    static constexpr int SmallRows = 128;
     struct Span {
         const Layer *layers;
         int *tokens, *position;
         int first, count, skip;
+        int end() const { return skip + count; }
         Work view(Work w) const {
             Work row = w.row(first);
             row.tokens = tokens;
@@ -371,13 +373,13 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             blas.gemm(m, Hidden, Heads * V, l.output, in, out, Queries);
         };
         auto *temp = w.projected + blas.capacity * Queries;
-        if (blas.planning && blas.planBatch && n <= 128) output(n, w.projected, temp);
+        if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) output(n, w.projected, temp);
         if (batch && batch->small)
             projectSpans(*batch, w.mix, Queries, w.update, Hidden, w.projected, temp, s, output);
         else output(n, w.mix, w.update);
     } else {
         auto qkv = [&](int m, BF *in, BF *out) { blas.gemm(m, QKV, Hidden, l.project, in, out, Hidden, GDP); };
-        if (blas.planning && blas.planBatch && n <= 128) qkv(n, w.sharedUp, w.expertUp);
+        if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) qkv(n, w.sharedUp, w.expertUp);
         if (batch && batch->small)
             projectSpans(*batch, w.input, Hidden, w.projected, GDP, w.sharedUp, w.expertUp, s, qkv);
         else qkv(n, w.input, w.projected);
@@ -400,7 +402,7 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             for (int j = 0; j < batch->size; ++j) {
                 const auto &span = batch->spans[j];
                 Work row = span.view(w);
-                int last = span.skip + span.count;
+                int last = span.end();
                 if (last > Top) {
                     check(cudaMemcpyAsync(w.sharedUp, row.indexQ, span.count * Hidden * sizeof(BF),
                                           cudaMemcpyDeviceToDevice, s));
@@ -451,7 +453,7 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
     denseRows(blas, w, n, Hidden, d, l.down, w.sharedUp, w.update, l.down8, s, batch);
     if (moe) {
         auto raise = [&](int m, BF *in, BF *out) { blas.gemm(m, Hidden, Latent, l.raise, in, out); };
-        if (blas.planning && blas.planBatch && n <= 128) raise(n, w.sharedUp, w.projected);
+        if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) raise(n, w.sharedUp, w.projected);
         if (batch && batch->small)
             projectSpans(*batch, w.latent, Latent, w.extra, Hidden, w.sharedUp, w.projected, s, raise);
         else raise(n, w.latent, w.extra);

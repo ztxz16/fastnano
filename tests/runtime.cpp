@@ -63,10 +63,11 @@ static void checkCachedBatch(Nano *m,const int *ids) {
         step(m,3-i,rows[i].ids,rows[i].count,true);
         release(m,3-i);
     }
-    // A short extension crosses the sparse retrieval boundary. The second
-    // replay starts exactly at the new snapshot (no pre-checkpoint rows).
+    // A short extension crosses the sparse retrieval boundary. Replay at
+    // the new snapshot, first greedy and then with mixed top-1 sampling.
     for (int i:lanes) rows[i].count=2133+7*i;
-    for (int pass=0;pass<2;++pass) {
+    for (int pass=0;pass<3;++pass) {
+        if (pass==2) rows[1].sampling={.8f,1,.9f};
         expect(prefill(m,rows,4)==4,"pack cached continuations");
         batch(m,4,lanes,next);
         for (int i:lanes) {
@@ -93,6 +94,17 @@ static void checkCachedBatch(Nano *m,const int *ids) {
         release(m,p.lane);
         int token=step(m,p.lane,p.ids,p.count,true);
         expect(token==expected[i][0] && step(m,p.lane)==expected[i][1],"cached vs serial");
+        release(m,p.lane);
+    }
+    // Zero or one row before the last input forces the serial suffix path.
+    for (int i:lanes) rows[i].count=2113+i;
+    expect(prefill(m,rows,4)==4,"pack short cached continuations");
+    batch(m,4,lanes,next);
+    for (auto &p:rows) {
+        expect(p.reused==2112,"short suffix hit length");
+        release(m,p.lane);
+        expect(step(m,p.lane,p.ids,p.count,true)==p.token && step(m,p.lane)==next[p.lane],
+               "short cached suffix vs serial");
         release(m,p.lane);
     }
     puts("PASS cached prefill across sparse boundary");
