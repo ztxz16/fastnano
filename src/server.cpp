@@ -1,4 +1,5 @@
 #include "app.h"
+#include "shape.h"
 #include <rapidjson/document.h>
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -188,7 +189,8 @@ struct Client {
             }
             View event=tool>=0?"response.output_item.done":field=="content"?"response.output_text.delta":"response.reasoning_text.delta";
             b.add("event: ");b.add(event);b.add("\ndata: {\"type\":");b.quoted(event);
-            b.add(",\"output_index\":");b.num(std::max(tool,0));
+            b.add(",\"output_index\":");
+            b.num(tool>=0?tool+int(thought.n!=0):field=="content"?int(thought.n!=0)+count:0);
             if(tool>=0) {b.add(",\"item\":");function(b,tool,false);}
             else {b.add(",\"content_index\":0,\"delta\":");b.quoted(value);}
             b.add("}\n\n");
@@ -211,9 +213,14 @@ struct Client {
             b.add(",\"status\":");b.quoted(truncated?"incomplete":"completed");
             if(truncated) b.add(",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}");
             b.add(",\"output\":[");
-            for(int i=0;i<count;++i) {if(i) b.add(",");function(b,i,false);}
+            if(thought.n) {
+                b.add("{\"id\":\"rs_");b.num(serial);
+                b.add("\",\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":");
+                b.quoted(thought.view());b.add("}]}");
+            }
+            for(int i=0;i<count;++i) {if(i || thought.n) b.add(",");function(b,i,false);}
             if(content.n || !count) {
-                if(count) b.add(",");
+                if(count || thought.n) b.add(",");
                 b.add("{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg_");b.num(serial);
                 b.add("\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":");
                 b.quoted(content.view());b.add("}]}");
@@ -248,15 +255,16 @@ struct Service {
     std::vector<pollfd> fds;
     std::unique_ptr<char[]> scratch;
     Buffer temp,escaped;
-    uint64_t next=uint64_t(time(nullptr))*1000000+(getpid()%10000)*100;
+    // Keep replicas in disjoint ID ranges even after hundreds of requests.
+    uint64_t next=(uint64_t(getpid())<<40) | (uint64_t(time(nullptr))&0xfffff)<<20;
     int listener=-1,width=1,round=0;
     explicit Service(const Options &o,Engine *m,Tekken &t,Vision *v):opt(o),model(m),tok(t),vision(v) {
         clients.resize(o.config.batch);
         fds.resize(clients.size()+1);
-        scratch.reset(new char[8*MiB]);
+        scratch.reset(new char[16*MiB]);
         temp.init(2*MiB);escaped.init(2*MiB);
         for(int i=0;i<o.config.batch;++i) clients[i].init(i,o.config);
-        width=std::min(4,int(stats(model).baseSlots)/(o.config.mtp?20:10));
+        width=std::min(4,int(stats(model).baseSlots)/(Selected*(o.config.mtp?2:1)));
     }
     ~Service() {if(listener>=0) ::close(listener);for(auto &c:clients) if(c.fd>=0) ::close(c.fd);}
     void listenOn() {
@@ -294,7 +302,8 @@ struct Service {
         return true;
     }
     bool configure(Client &c,const Json &j) {
-        if(!j.IsObject() || (!get(j,"model").empty() && get(j,"model")!=opt.name) ||
+        if(!j.IsObject() || (!field(j,"model").IsNull() && !field(j,"model").IsString()) ||
+           (!get(j,"model").empty() && get(j,"model")!=opt.name) ||
            integer(j,"n",1)!=1 || integer(j,"min_tokens",0)!=0 ||
            real(j,"frequency_penalty",0)!=0 || real(j,"presence_penalty",0)!=0 ||
            real(j,"repetition_penalty",1)!=1) return false;
@@ -304,7 +313,7 @@ struct Service {
                   real(j,"top_p",opt.sampling.topP)};
         if(!flag(j,"do_sample",true)) c.sample={};
         if(c.sample.temperature<0 || c.sample.temperature>100 || c.sample.topK<0 ||
-           c.sample.topK>262144 || !(c.sample.topP>0 && c.sample.topP<=1)) return false;
+           c.sample.topK>Vocab || !(c.sample.topP>0 && c.sample.topP<=1)) return false;
         auto &stop=field(j,"stop");
         if(stop.IsString() && !str(stop).empty()) c.stop[c.numStops++]=str(stop);
         else if(stop.IsArray()) for(auto &v:stop.GetArray()) {
@@ -323,12 +332,14 @@ struct Service {
         if(!choice.IsNull() && !choice.IsObject() && str(choice)!="auto" &&
            str(choice)!="none" && str(choice)!="required") return false;
         auto &tools=field(j,"tools");
+        if(!tools.IsNull() && (!tools.IsArray() || tools.Size()>64)) return false;
         temp.clear();temp.add("[");
         if(tools.IsArray() && str(choice)!="none") for(auto &tool:tools.GetArray()) {
             auto &fn=field(tool,"function").IsObject()?field(tool,"function"):tool;
             auto name=get(fn,"name");
             if(name.empty() || get(tool,"type")!="function" || c.numAllowed>=64) return false;
             if(!selected.empty() && selected!=name) continue;
+            if(std::find(c.allowed,c.allowed+c.numAllowed,name)!=c.allowed+c.numAllowed) return false;
             if(c.numAllowed) temp.add(", ");
             c.allowed[c.numAllowed++]=name;
             temp.add("{\"type\": \"function\", \"function\": {\"name\": ");
@@ -353,11 +364,17 @@ struct Service {
         };
         auto call=[&](const Json &fn) {
             View name=get(fn,"name");
-            if(name.empty() || !c.push(9) || !tok.encode(name,c.ids) || !c.push(32)) return false;
+            if(first || name.empty() || !c.push(9) || !tok.encode(name,c.ids) || !c.push(32)) return false;
             auto &args=field(fn,"arguments");
-            if(args.IsString()) return tok.encode(str(args),c.ids);
-            if(!args.IsObject()) return false;
-            escaped.clear();json(escaped,args);
+            // The first user turn already consumed the tool definitions.
+            // Keep in-situ strings separate from the normalized JSON output.
+            Arena mem{scratch.get()+8*MiB,0,8*MiB};
+            Doc parsed(&mem,1024,&mem);
+            if(args.IsString()) {
+                temp.clear();temp.add(str(args));
+                if(!temp.ok || !parse(parsed,temp.data(),temp.n) || !parsed.IsObject()) return false;
+            } else if(!args.IsObject()) return false;
+            escaped.clear();json(escaped,args.IsString()?static_cast<const Json &>(parsed):args);
             return escaped.ok && tok.encode(escaped.view(),c.ids);
         };
         if(!c.push(1)) return false;
@@ -366,32 +383,70 @@ struct Service {
         const auto &msgs=field(j,c.responses?"input":"messages");
         if(c.responses && msgs.IsString()) { if(!user(msgs)) return false; }
         else if(msgs.IsArray()) {
-            View pending[64];int np=0;
+            // Tekken serializes parallel calls as a single assistant turn.
+            // Results have no ID in the token stream, so restore call order.
+            struct HistoryCall { View id; const Json *result=nullptr; };
+            HistoryCall history[64];
+            int used=0,begin=0;
+            bool assistant=false,previousUser=false,hasText=false;
+            auto flushTurn=[&] {
+                if(assistant && !c.push(2)) return false;
+                for(int i=begin;i<used;++i) {
+                    auto result=history[i].result;
+                    if(result && (!c.push(7) || !addContent(c,*result) || !c.push(8))) return false;
+                }
+                begin=used;assistant=hasText=false;
+                return true;
+            };
+            auto addCall=[&](const Json &item,View id) {
+                if(id.empty() || used==64) return false;
+                for(int i=0;i<used;++i) if(history[i].id==id) return false;
+                history[used++].id=id;
+                return call(item);
+            };
+            bool results=false;
             for(auto &msg:msgs.GetArray()) {
                 auto role=get(msg,"role"), type=get(msg,"type");
                 auto &content=field(msg,"content");
+                if(c.responses && type=="reasoning") continue;
+                bool isAssistant=role=="assistant" || (c.responses && type=="function_call");
+                bool isResult=role=="tool" || (c.responses && type=="function_call_output");
+                if(!isResult && (!isAssistant || results)) {
+                    if(!flushTurn()) return false;
+                    results=false;
+                }
                 if(role=="system" || role=="developer") {
                     if(!c.push(17) || !addContent(c,content) || !c.push(18)) return false;
-                } else if(role=="user") { if(!user(content)) return false; }
-                else if(role=="assistant" || type=="function_call") {
-                    if(!addContent(c,content)) return false;
-                    auto addCall=[&](const Json &item,View id){
-                        if(id.empty() || np==64 || !call(item)) return false;
-                        pending[np++]=id; return true;
-                    };
+                } else if(role=="user") {
+                    if(previousUser) {
+                        c.ids.pop_back(); // the previous [/INST]
+                        if(!tok.encode("\n\n",c.ids) || !addContent(c,content) || !c.push(4)) return false;
+                    } else if(!user(content)) return false;
+                } else if(isAssistant) {
+                    assistant=true;
+                    if(!content.IsNull() && !(content.IsString() && str(content).empty())) {
+                        if(hasText && !tok.encode("\n\n",c.ids)) return false;
+                        if(!addContent(c,content)) return false;
+                        hasText=true;
+                    }
                     if(type=="function_call" && !addCall(msg,get(msg,"call_id"))) return false;
                     auto &cs=field(msg,"tool_calls");
+                    if(!cs.IsNull() && !cs.IsArray()) return false;
                     if(cs.IsArray()) for(auto &v:cs.GetArray())
                         if(!addCall(field(v,"function"),get(v,"id"))) return false;
-                    if(!c.push(2)) return false;
-                } else if(role=="tool" || type=="function_call_output") {
+                } else if(isResult) {
                     View id=get(msg,role=="tool"?"tool_call_id":"call_id");
-                    auto at=std::find(pending,pending+np,id);
-                    if(at==pending+np || id.empty()) return false;
-                    *at={};
-                    if(!c.push(7) || !addContent(c,role=="tool"?content:field(msg,"output")) || !c.push(8)) return false;
+                    int i=begin;
+                    while(i<used && history[i].id!=id) ++i;
+                    if(i==used || history[i].result) return false;
+                    auto &value=role=="tool"?content:field(msg,"output");
+                    if(value.IsNull()) return false;
+                    history[i].result=&value;
+                    results=true;
                 } else return false;
+                previousUser=role=="user";
             }
+            if((assistant && !results) || !flushTurn()) return false;
         } else return false;
         if(first) return false;
         if(required) {
