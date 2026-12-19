@@ -48,40 +48,6 @@ __device__ inline float expertDot(const unsigned char *weight, const unsigned ch
     return warpSum(sum);
 }
 
-// Route from the original shortcut concurrently with the final mixer projection.
-// The top-10 rows directly address the packed experts; no token sort or padding.
-template<int Dim>
-__global__ void OutputAndExperts(Work batch, Layer l) {
-    const Work w = batch.row(blockIdx.z);
-    int row = rowId();
-    if (row < Hidden) {
-        float x = dot<Dim>(l.output + row * Dim, w.mix);
-        if (!(threadIdx.x & 31)) w.update[row] = BF(x);
-    } else {
-        row -= Hidden;
-        int e = w.routes[row / ExpertDim];
-        const auto &rec = l.expert(e);
-        float x = expertDot<Latent>(rec.w1, rec.s1, w.latent, row % ExpertDim);
-        if (!(threadIdx.x & 31)) w.expertUp[row] = clampRelu2(x);
-    }
-}
-
-template<int Dim>
-__global__ void SharedAndDown(Work batch, Layer l) {
-    const Work w = batch.row(blockIdx.z);
-    int row = rowId();
-    if (row < Dim) {
-        float x = dot<Hidden>(l.up + row * Hidden, w.input);
-        if (!(threadIdx.x & 31)) w.sharedUp[row] = clampRelu2(x);
-    } else {
-        row -= Dim;
-        int k = row / Latent;
-        const auto &rec = l.expert(w.routes[k]);
-        float x = expertDot<ExpertDim>(rec.w2, rec.s2, w.expertUp + k * ExpertDim, row % Latent);
-        if (!(threadIdx.x & 31)) w.expertDown[row] = BF(x);
-    }
-}
-
 template<bool Activate>
 __global__ void PrepareDown(Work batch, const BF *norm) {
     const Work w = batch.row(blockIdx.z);
@@ -110,20 +76,6 @@ __global__ void PrepareDown(Work batch, const BF *norm) {
     for (int j = 0; j < 3; ++j) {
         int i = threadIdx.x + 256 * j;
         w.latent[i] = BF(value[j] * inv * float(norm[i]));
-    }
-}
-
-template<int Dim>
-__global__ void FinishFFN(Work batch, Layer l) {
-    const Work w = batch.row(blockIdx.z);
-    int r = rowId();
-    if (r < Hidden) {
-        float x = dot<Dim>(l.down + r * Dim, w.sharedUp);
-        if (!(threadIdx.x & 31)) w.update[r] = BF(x);
-    } else {
-        r -= Hidden;
-        float x = dot<Latent>(l.raise + r * Latent, w.latent);
-        if (!(threadIdx.x & 31)) w.extra[r] = BF(x);
     }
 }
 

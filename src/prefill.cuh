@@ -15,21 +15,22 @@ namespace nano95 {
 
 // Batched Decode and MTP verification update history in place.
 // Verification stores a rollback point for each draft token.
-__global__ void Convolve(Work batch, Layer l, int count, BF *saved = nullptr) {
+__global__ void Convolve(Work batch, Layer l, int count, const __grid_constant__ DecodeState lanes, BF *saved) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= Conv) return;
-    BF *history = l.history + i * 3;
+    int seq = blockIdx.z;
+    BF *history = lanes.history[seq] + i * 3;
     float a = float(history[0]), b = float(history[1]), c = float(history[2]);
     const BF *f = l.filter + i * 4;
     for (int j = 0; j < count; ++j) {
-        BF &x = batch.projected[j * GDP + i];
+        BF &x = batch.projected[(seq * count + j) * GDP + i];
         float d = float(x);
         x = convolve4(f, a, b, c, d);
         a = b;
         b = c;
         c = d;
-        if (saved) {
-            BF *dest = saved + (j * Conv + i) * 3;
+        if (saved && j + 1 < count) {
+            BF *dest = saved + ((seq * lanes.pitch + j) * Conv + i) * 3;
             dest[0] = BF(a);
             dest[1] = BF(b);
             dest[2] = BF(c);
@@ -198,25 +199,38 @@ struct Blas {
     }
 };
 
-inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bool prefill = false) {
-    SparseCache<<<dim3(10, 1, n), Experts, 0, s>>>(w, l);
+inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bool prefill = false,
+                            AttentionBatch lanes = {}) {
+    SparseCache<<<dim3(10, 1, n), Experts, 0, s>>>(w, l, lanes);
     const bool stage = l.cold && maxPosition > l.hot;
+    // Sparse layers start their experts after attention. Use that idle
+    // plane to select more queries per launch without growing KV scratch.
+    int group = ProjectionRows;
+    if (prefill && maxPosition > Top && n > ProjectionRows) {
+        constexpr int words = Selected * ExpertDim * sizeof(BF) / sizeof(unsigned);
+        int tiles = n * words / w.capacity / ProjectionRows;
+        if (tiles >= 2) {
+            w.scores = reinterpret_cast<unsigned *>(w.expertUp);
+            group = std::min(8, tiles) * ProjectionRows;
+        }
+    }
     for (int start = 0; start < n; start += ProjectionRows) {
         int count = std::min(n - start, ProjectionRows);
-        if (maxPosition > Top) {
+        if (maxPosition > Top && start % group == 0) {
+            int span = std::min(n - start, group);
             int blocks = std::min(2048, (maxPosition + 3) / 4);
-            if (prefill) PrefillIndex<<<dim3((blocks + 7) / 8, (count + 3) / 4), 128, 0, s>>>(w, l.index, start, count);
-            else IndexScores<<<dim3(blocks, 1, count), 128, 0, s>>>(w, l.index, start);
-            SelectPositions<<<dim3(1, 1, count), 256, 0, s>>>(w, start);
+            if (prefill) PrefillIndex<<<dim3((blocks + 7) / 8, (span + 3) / 4), 128, 0, s>>>(w, l.index, start, span);
+            else IndexScores<<<dim3(blocks, 1, count), 128, 0, s>>>(w, l.index, start, lanes);
+            SelectPositions<<<dim3(1, 1, span), 256, 0, s>>>(w, start, lanes);
         }
         int step = stage ? StageRows : count;
         for (int i = 0; i < count; i += step) {
             int rows = std::min(step, count - i);
             if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i);
             if (prefill) PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, l, start + i);
-            else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i);
+            else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i, lanes);
         }
-        AttentionMerge<<<dim3(AttnHeads, 1, count), Head, 0, s>>>(w, start);
+        AttentionMerge<<<dim3(AttnHeads, 1, count), Head, 0, s>>>(w, start, lanes);
     }
 }
 

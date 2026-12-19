@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels.cuh"
+#include "experts.cuh"
 
 namespace nano95 {
 
@@ -11,25 +11,93 @@ __global__ void SaveToken(int *position, int *tokens, const int *choice, bool ad
 
 // Reuse each BF16 weight vector across requests or draft verification rows.
 // The lane layout, FMA sequence and warp tree match the single-row GEMV.
-template<int N, int Dim, class T>
-__device__ inline void dotRows(const BF *matrix, const BF *x, int stride, T *out, int pitch) {
+template<int N, int Dim, bool Activate = false, bool Packed = false, class T>
+__device__ inline void dotRows(const BF *matrix, const BF *x, int stride, T *out, int pitch,
+                               const unsigned char *packed = nullptr, int row = 0, int rows = 0) {
+    if constexpr (N == 1 && !Packed) {
+        float s = dot<Dim>(matrix, x);
+        if (!(threadIdx.x & 31)) *out = Activate ? T(clampRelu2(s)) : T(s);
+        return;
+    }
     float sum[N] = {};
     int lane = threadIdx.x & 31;
     #pragma unroll 2
     for (int i = lane * 8; i < Dim; i += 256) {
-        Vec8 weight = *reinterpret_cast<const Vec8 *>(matrix + i);
+        float weight[8];
+        if constexpr (Packed) {
+            // Reuse the MXFP8 plane built for Prefill. Expanding E4M3 by
+            // its original power of two is exact in FP32.
+            uint2 q = *reinterpret_cast<const uint2 *>(packed + row * Dim + i);
+            unsigned scale = packed[rows * Dim + scaleIndex(row, i, Dim)];
+            float factor = __uint_as_float(scale << 23);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                unsigned short pair = (k < 2 ? q.x : q.y) >> ((k % 2) * 16);
+                __half2 h = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
+                float2 v = __half22float2(h);
+                weight[2 * k] = v.x * factor;
+                weight[2 * k + 1] = v.y * factor;
+            }
+        } else {
+            Vec8 v = *reinterpret_cast<const Vec8 *>(matrix + i);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) weight[k] = float(v.a[k]);
+        }
         #pragma unroll
         for (int j = 0; j < N; ++j) {
             Vec8 input = *reinterpret_cast<const Vec8 *>(x + j * stride + i);
             #pragma unroll
             for (int k = 0; k < 8; ++k)
-                sum[j] = fmaf(float(weight.a[k]), float(input.a[k]), sum[j]);
+                sum[j] = fmaf(weight[k], float(input.a[k]), sum[j]);
         }
     }
     #pragma unroll
     for (int j = 0; j < N; ++j) {
         float s = warpSum(sum[j]);
-        if (!lane) out[j * pitch] = T(s);
+        if (!lane) out[j * pitch] = Activate ? T(clampRelu2(s)) : T(s);
+    }
+}
+
+template<int N, int Dim, bool Activate = false>
+__device__ inline void denseDot(const BF *matrix, const unsigned char *packed, int row, int rows,
+                                const BF *input, int stride, BF *out, int pitch) {
+    if (packed)
+        dotRows<N, Dim, Activate, true>(nullptr, input, stride, out + row, pitch, packed, row, rows);
+    else
+        dotRows<N, Dim, Activate>(matrix + row * Dim, input, stride, out + row, pitch);
+}
+
+// Route from the original shortcut concurrently with the final mixer projection.
+// The top-10 rows directly address the packed experts; no token sort or padding.
+template<int Dim, int N = 1>
+__global__ void OutputAndExperts(Work w, Layer l) {
+    int row = rowId();
+    if (row < Hidden) {
+        if constexpr (Dim == Queries)
+            denseDot<N, Dim>(l.output, l.out8, row, Hidden, w.mix, Queries, w.update, Hidden);
+        else
+            dotRows<N, Dim>(l.output + row * Dim, w.mix, Queries, w.update + row, Hidden);
+    } else {
+        row -= Hidden;
+        int token = row / (Selected * ExpertDim);
+        int e = w.routes[row / ExpertDim];
+        const auto &rec = l.expert(e);
+        float x = expertDot<Latent>(rec.w1, rec.s1, w.latent + token * Latent, row % ExpertDim);
+        if (!(threadIdx.x & 31)) w.expertUp[row] = clampRelu2(x);
+    }
+}
+
+template<int Dim, int N = 1>
+__global__ void SharedAndDown(Work w, Layer l) {
+    int row = rowId();
+    if (row < Dim) {
+        denseDot<N, Hidden, true>(l.up, l.up8, row, Dim, w.input, Hidden, w.sharedUp, DenseDim);
+    } else {
+        row -= Dim;
+        int k = row / Latent;
+        const auto &rec = l.expert(w.routes[k]);
+        float x = expertDot<ExpertDim>(rec.w2, rec.s2, w.expertUp + k * ExpertDim, row % Latent);
+        if (!(threadIdx.x & 31)) w.expertDown[row] = BF(x);
     }
 }
 
@@ -68,10 +136,61 @@ __global__ void BatchFinish(Work w, Layer l) {
         row -= Hidden;
         dotRows<N, Latent>(l.raise + row * Latent, w.latent, Latent, w.extra + row, Hidden);
     } else if (l.gateDown) {
-        dotRows<N, ExpertDim>(l.down + row * ExpertDim, w.sharedUp, DenseDim, w.update + row, Hidden);
+        denseDot<N, ExpertDim>(l.down, l.down8, row, Hidden, w.sharedUp, DenseDim, w.update, Hidden);
     } else {
-        dotRows<N, DenseDim>(l.down + row * DenseDim, w.sharedUp, DenseDim, w.update + row, Hidden);
+        denseDot<N, DenseDim>(l.down, l.down8, row, Hidden, w.sharedUp, DenseDim, w.update, Hidden);
     }
+}
+
+// Greedy auto mode verifies every suggestion against the full target
+// vocabulary. Limit only the proposed tokens to common low ranks and the
+// distinct higher ranks seen in this lane's recent context.
+constexpr int Common = 32768, Recent = 4096;
+struct Candidates {
+    int size;
+    int ids[Recent];
+};
+
+__global__ void CollectCandidates(const int *tokens, const int *position, Candidates *list) {
+    constexpr int Words = (Vocab - Common) / 32;
+    __shared__ unsigned seen[Words];
+    __shared__ int prefix[16];
+    int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    constexpr int PerThread = Words / 512;
+    static_assert(PerThread * 512 == Words);
+    for (int i = t; i < Words; i += 512) seen[i] = 0;
+    __syncthreads();
+    int end = *position + 1;
+    for (int i = max(0, end - Recent) + t; i < end; i += 512) {
+        unsigned id = unsigned(tokens[i]) - Common;
+        if (id < Vocab - Common) atomicOr(seen + id / 32, 1u << (id % 32));
+    }
+    __syncthreads();
+    // Enumerate IDs in order so ties keep the lowest original token ID.
+    int count = 0;
+    for (int j = 0; j < PerThread; ++j) count += __popc(seen[t * PerThread + j]);
+    int sum = count;
+    for (int d = 1; d < 32; d *= 2) {
+        int left = __shfl_up_sync(0xffffffff, sum, d);
+        if (lane >= d) sum += left;
+    }
+    if (lane == 31) prefix[warp] = sum;
+    __syncthreads();
+    for (int j = 0; j < warp; ++j) sum += prefix[j];
+    if (t == 511) list->size = sum;
+    int at = sum - count;
+    for (int j = 0; j < PerThread; ++j) {
+        int i = t * PerThread + j;
+        for (unsigned bits = seen[i]; bits; bits &= bits - 1)
+            list->ids[at++] = Common + i * 32 + __ffs(bits) - 1;
+    }
+}
+
+__global__ void RecentVocabulary(Work w, const BF *head, const Candidates *list) {
+    int i = rowId(), j = blockIdx.y;
+    if (i >= list[j].size) return;
+    float x = dot<Hidden>(head + list[j].ids[i] * Hidden, w.input + j * Hidden);
+    if (!(threadIdx.x & 31)) w.logits[j * Vocab + Common + i] = x;
 }
 
 } // namespace nano95

@@ -23,6 +23,7 @@ struct Case {
     int answer[4][193]{};
     double times[4][193]{};
     void run(Nano *m, int depth, int rep) {
+        auto before=draftStats(m);
         int pos[4]{};
         auto start=Clock::now();
         Prompt prompts[4];
@@ -58,6 +59,10 @@ struct Case {
             }
         }
         double wall=seconds(start), first=0,last=wall;
+        auto after=draftStats(m);
+        printf("draft %d %d %d %lu %lu",len,count,rep,after.drafted-before.drafted,after.accepted-before.accepted);
+        for(int k=0;k<4;++k) printf(" %lu",after.batches[count-1][k]-before.batches[count-1][k]);
+        puts("");
         int total=0,common=0;
         for(int i=0;i<count;++i) {
             first=std::max(first,times[i][0]);

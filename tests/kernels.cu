@@ -1,5 +1,6 @@
 // Standalone checks for the fused Nano kernels, without a model checkpoint.
 #include "attention.cuh"
+#include "batch.cuh"
 #include "grouped.cuh"
 
 #include <algorithm>
@@ -56,6 +57,14 @@ static void testSelection() {
     }
 }
 
+template<int N, int Dim>
+__global__ void checkPackedDot(BF *w, unsigned char *packed, BF *out, int rows) {
+    int r = rowId();
+    if (r >= rows) return;
+    denseDot<N, Dim>(w, nullptr, r, rows, w, Dim, out, rows);
+    denseDot<N, Dim>(w, packed, r, rows, w, Dim, out + N * rows, rows);
+}
+
 static void testDensePack() {
     // Include a partial 128-row tile, zero blocks and all finite E4M3 magnitudes.
     constexpr int rows = 193, cols = 768;
@@ -69,6 +78,19 @@ static void testDensePack() {
         x[i] = i / 32 % 13 ? BF(float(q) * s) : BF(0.f);
     }
     PackDense<<<(rows * cols / 8 + 255) / 256, 256>>>(x, packed, rows, cols);
+    auto compare = [&]<int N>() {
+        BF *out = b.make<BF>(2 * N * rows);
+        checkPackedDot<N, cols><<<(rows + 3) / 4, 128>>>(x, packed, out, rows);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < rows * N; ++i)
+            expect(float(out[i]) == float(out[rows * N + i]), "packed decode projection");
+    };
+    compare.operator()<1>();
+    compare.operator()<6>();
+    compare.operator()<8>();
+    compare.operator()<9>();
+    compare.operator()<12>();
+    compare.operator()<16>();
     check(cudaDeviceSynchronize());
     for (int i = 0; i < rows * cols; ++i) {
         int r = i / cols, k = i % cols / 32;
@@ -128,6 +150,38 @@ static void testPrefillAttention() {
     }
     std::cout << "Sparse attention relative L2 " << std::sqrt(error / power) << '\n';
     expect(power > 0 && error < 1.e-5 * power, "tensor sparse attention");
+}
+
+static void testIndexBatch() {
+    // Compare a wide score plane with the original 64-row scratch reuse,
+    // including a nonzero offset, uneven tail and the first indexed query.
+    constexpr int first = ProjectionRows, span = 2 * ProjectionRows + 3, capacity = Top + span;
+    Buffers b;
+    Work w{};
+    w.position = b.make<int>(1);
+    *w.position = Top - first - 2;
+    w.capacity = capacity;
+    w.projected = b.make<BF>((first + span) * GDP);
+    w.indices = b.make<int>((first + span) * Top);
+    w.scores = b.make<unsigned>(span * capacity);
+    BF *keys = b.make<BF>(capacity * Index);
+    std::mt19937 rng(101);
+    for (int i = 0; i < capacity * Index; ++i) keys[i] = BF(float(int(rng() % 7) - 3));
+    for (int t = first; t < first + span; ++t)
+        for (int i = QKV; i < Sparse; ++i) w.projected[t * GDP + i] = BF(float(int(rng() % 9) - 4));
+    auto run = [&](int group) {
+        check(cudaMemset(w.indices, 0xff, (first + span) * Top * sizeof(int)));
+        for (int at = first; at < first + span; at += group) {
+            int n = std::min(group, first + span - at);
+            PrefillIndex<<<dim3(8, (n + 3) / 4), 128>>>(w, keys, at, n);
+            SelectPositions<<<dim3(1, 1, n), 256>>>(w, at);
+        }
+        check(cudaDeviceSynchronize());
+    };
+    run(ProjectionRows);
+    std::vector<int> ref(w.indices, w.indices + (first + span) * Top);
+    run(span);
+    expect(std::equal(ref.begin(), ref.end(), w.indices), "wide sparse index selection");
 }
 
 static void testRouterAndCache() {
@@ -356,6 +410,32 @@ static void testRecurrence() {
     }
 }
 
+static void testCandidates() {
+    Buffers buffers;
+    auto *tokens = buffers.make<int>(Recent + 2);
+    auto *position = buffers.make<int>(1);
+    auto *list = buffers.make<Candidates>(1);
+    auto collect = [&](int last) {
+        *position = last;
+        CollectCandidates<<<1, 512>>>(tokens, position, list);
+        check(cudaDeviceSynchronize());
+    };
+    int inputs[] = {-1, Common - 1, Vocab, Common + 19, Common, Vocab - 1, Common};
+    std::copy_n(inputs, 7, tokens);
+    collect(2);
+    expect(list->size == 0, "exclude image, invalid and common IDs");
+    collect(6);
+    expect(list->size == 3 && list->ids[0] == Common && list->ids[1] == Common + 19 &&
+           list->ids[2] == Vocab - 1, "distinct draft candidates in token order");
+    tokens[0] = Common;
+    tokens[1] = Vocab - 1;
+    for (int i = 0; i < Recent; ++i) tokens[i + 2] = Common + (Recent - i) * 53;
+    collect(Recent + 1);
+    expect(list->size == Recent, "draft candidate capacity");
+    for (int i = 0; i < Recent; ++i)
+        expect(list->ids[i] == Common + (i + 1) * 53, "draft history window");
+}
+
 int main() try {
     int count = 0;
     auto status = cudaGetDeviceCount(&count);
@@ -367,7 +447,9 @@ int main() try {
     if (prop.major < 8) return 77;
     testSelection();
     testDensePack();
+    testCandidates();
     testPrefillAttention();
+    testIndexBatch();
     testRouterAndCache();
     testExpert();
     testJobCapacity();

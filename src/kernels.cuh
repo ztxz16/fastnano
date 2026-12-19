@@ -223,6 +223,11 @@ inline size_t packedBytes(int rows, int cols) {
     return size_t(rows) * cols + size_t((rows + 127) / 128) * 128 * (cols / 32);
 }
 
+__device__ inline int scaleIndex(int row, int col, int cols) {
+    return (row / 128 * (cols / 128) + col / 128) * 512 +
+           row % 32 * 16 + row % 128 / 32 * 4 + col % 128 / 32;
+}
+
 __global__ void PackDense(const BF *input, unsigned char *out, int rows, int cols) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * cols / 8) return;
@@ -244,8 +249,7 @@ __global__ void PackDense(const BF *input, unsigned char *out, int rows, int col
     __nv_fp8x4_e4m3 hi(make_float4(x[4], x[5], x[6], x[7]));
     reinterpret_cast<uint2 *>(out)[i] = make_uint2(lo.__x, hi.__x);
     if (!(i % 4)) {
-        int offset = (row / 128 * (cols / 128) + col / 128) * 512 +
-                     row % 32 * 16 + row % 128 / 32 * 4 + col % 128 / 32;
+        int offset = scaleIndex(row, col, cols);
         out[rows * cols + offset] = __float_as_uint(scale) >> 23;
     }
 }
@@ -408,14 +412,21 @@ __global__ void PrepareGDP(Work w, Layer l) {
     }
 }
 
-// Decode fuses a whole head and router. Verification also saves each
-// intermediate state for rollback after a rejected draft.
+// A z slice owns one lane. Rollback slots use the configured depth
+// regardless of the current verification width.
+struct DecodeState {
+    float *state[4];
+    BF *history[4];
+    int pitch;
+};
+
 constexpr int RowsPerBlock = 4;
 template<bool Verify>
-__global__ void DeltaProduct(Work batch, Layer l, int count, float *saved = nullptr) {
+__global__ void DeltaProduct(Work batch, Layer l, int count, const __grid_constant__ DecodeState lanes = {}, float *saved = nullptr) {
+    int seq = blockIdx.z, first = seq * count;
     int h = blockIdx.x;
     if (h == Heads) {
-        route(batch.row(blockIdx.y), l.routerBias);
+        route(batch.row(first), l.routerBias);
         return;
     }
     __shared__ float local[V];
@@ -423,7 +434,8 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, float *saved = null
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     int firstRow = (Verify ? blockIdx.y * RowsPerBlock : 0) + warp;
     float state[Rows][4];
-    float *base = l.state + h * V * K + firstRow * K + lane * 4;
+    float *stateBase = lanes.state[seq] ? lanes.state[seq] : l.state;
+    float *base = stateBase + h * V * K + firstRow * K + lane * 4;
     #pragma unroll
     for (int i = 0; i < Rows; ++i) {
         float4 a = *reinterpret_cast<float4 *>(base + i * 16 * K);
@@ -433,8 +445,8 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, float *saved = null
         state[i][3] = a.w;
     }
     for (int token = 0; token < count; ++token) {
-        const BF *p = batch.projected + token * GDP;
-        float *gated = Verify ? batch.parts + (token * Heads + h) * V : local;
+        const BF *p = batch.projected + (first + token) * GDP;
+        float *gated = Verify ? batch.parts + ((first + token) * Heads + h) * V : local;
         float decay = gdpDecay(p, l, h);
         #pragma unroll
         for (auto &v : state) {
@@ -465,12 +477,15 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, float *saved = null
             }
         }
         if constexpr (Verify) {
-            auto offset = (token * Heads + h) * V * K + firstRow * K + lane * 4;
-            *reinterpret_cast<float4 *>(saved + offset) =
-                make_float4(state[0][0], state[0][1], state[0][2], state[0][3]);
+            // The final state is committed in place on full acceptance.
+            if (token + 1 < count) {
+                auto offset = ((seq * lanes.pitch + token) * Heads + h) * V * K + firstRow * K + lane * 4;
+                *reinterpret_cast<float4 *>(saved + offset) =
+                    make_float4(state[0][0], state[0][1], state[0][2], state[0][3]);
+            }
         } else {
             __syncthreads();
-            if (!warp) finishHead(batch.mix + token * Queries + h * V, l.oNorm + h * V, gated[lane], gated[lane + 32], lane);
+            if (!warp) finishHead(batch.mix + (first + token) * Queries + h * V, l.oNorm + h * V, gated[lane], gated[lane + 32], lane);
             __syncthreads();
         }
     }
@@ -483,7 +498,8 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, float *saved = null
 
 // Each eight-lane group updates one value row. Fold the two high
 // butterfly stages locally, retaining the FP32 reduction order of Decode.
-// Prefetch two tokens so the four dependent dot products hide the loads.
+// Prefetch two tokens for small batches. With four sequences, saving
+// one row of registers per thread lets more warps run concurrently.
 constexpr int GdpLanes = 8, GdpGroups = 32 / GdpLanes;
 static_assert(Steps == 3 && K == 128 && RowsPerBlock * GdpLanes == 32);
 struct GdpRow {

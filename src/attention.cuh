@@ -4,9 +4,25 @@
 
 namespace nano95 {
 
+// Flatten equal-width Decode/verification rows into one grid. Each
+// sequence still addresses its own causal position, index and KV rows.
+// The single-span path also handles chunked Prefill and cold KV staging.
+struct AttentionBatch {
+    struct Span {
+        const int *position;
+        BF *index, *kv;
+    } spans[4];
+    int width;
+
+    __device__ int position(const Work &w, int token) const {
+        if (!width) return *w.position + token;
+        return *spans[token / width].position + token % width;
+    }
+};
+
 // Round in groups of 128 like the FP8 DSA cache, storing the resulting values
 // in BF16 for the native dot products. The final CTA handles shortcut routing.
-__global__ void SparseCache(Work batch, Layer l) {
+__global__ void SparseCache(Work batch, const __grid_constant__ Layer l, const __grid_constant__ AttentionBatch lanes = {}) {
     const Work w = batch.row(blockIdx.z);
     if (blockIdx.x == 9) {
         route(w, l.routerBias);
@@ -34,11 +50,12 @@ __global__ void SparseCache(Work batch, Layer l) {
     if (!(i & 31)) partial[i / 32] = m;
     __syncthreads();
     BF q = fp8(x, scale8(warpMax((i & 31) < 4 ? partial[i & 31] : 0.f)));
-    int pos = *w.position + int(blockIdx.z);
+    int pos = lanes.position(w, blockIdx.z);
     if (group == 8) {
-        l.index[pos * Index + i] = q;
+        BF *index = lanes.width ? lanes.spans[blockIdx.z / lanes.width].index : l.index;
+        index[pos * Index + i] = q;
     } else if (group < 4) {
-        BF *dest = l.kvRow(pos);
+        BF *dest = lanes.width ? lanes.spans[blockIdx.z / lanes.width].kv - size_t(pos) * l.kvStride : l.kvRow(pos);
         dest[group * Index + i] = l.draft ? BF(x) : q;
     } else {
         p[i] = q;
@@ -51,10 +68,11 @@ __device__ inline unsigned scoreKey(float score) {
     return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
 }
 
-__global__ void IndexScores(Work batch, const BF *cache, int first) {
+__global__ void IndexScores(Work batch, const BF *cache, int first, const __grid_constant__ AttentionBatch lanes = {}) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
-    int r = rowId(), pos = *w.position + token;
+    int r = rowId(), pos = lanes.position(w, token);
+    if (lanes.width) cache = lanes.spans[token / lanes.width].index;
     if (pos < Top || r > pos) return;
     int lane = threadIdx.x & 31;
     const BF *p = w.projected + QKV;
@@ -76,14 +94,16 @@ __global__ void IndexScores(Work batch, const BF *cache, int first) {
 
 // One radix selection per token, shared by all 16 heads. Resolve ties by
 // increasing position and emit the selected rows in deterministic causal order.
-__global__ void SelectPositions(Work batch, int first = 0) {
+__global__ void SelectPositions(Work batch, int first = 0, const __grid_constant__ AttentionBatch lanes = {}) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
-    int n = *w.position + token + 1;
+    int n = lanes.position(w, token) + 1;
     if (n <= Top) return;
     __shared__ int hist[256], ends[8], ties[8], remaining;
     __shared__ unsigned prefix;
-    const unsigned *scores = w.scores;
+    // Each invocation starts at scratch row zero, even when processing
+    // more queries than the independent 64-row attention tiles.
+    const unsigned *scores = batch.scores + blockIdx.z * batch.capacity;
     int id = threadIdx.x, lane = id & 31, warp = id >> 5;
     if (!id) {
         prefix = 0;
@@ -170,16 +190,22 @@ __device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, i
     return pos < l.hot ? l.kvRow(pos) : w.stage + (blockIdx.z * Top + j) * 2 * Head;
 }
 
-__global__ void AttentionTiles(Work batch, Layer l, int first) {
+__global__ void AttentionTiles(Work batch, const __grid_constant__ Layer l, int first, const __grid_constant__ AttentionBatch lanes = {}) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
-    int h = blockIdx.y, start = blockIdx.x * Tile, n = *w.position + token + 1;
+    int h = blockIdx.y, start = blockIdx.x * Tile, n = lanes.position(w, token) + 1;
     int len = min(n - start, Tile);
     if (len <= 0) return;
     __shared__ float scores[Tile];
     __shared__ const BF *rows[Tile];
     int t = threadIdx.x;
-    if (t < len) rows[t] = attentionRow(w, l, n, start + t);
+    if (t < len) {
+        int j = start + t;
+        if (lanes.width) {
+            int pos = n <= Top ? j : w.indices[j];
+            rows[t] = lanes.spans[token / lanes.width].kv - size_t(pos) * l.kvStride;
+        } else rows[t] = attentionRow(w, l, n, j);
+    }
     __syncthreads();
     for (int j = t >> 5; j < len; j += 8) {
         float v = dot<Head>(w.projected + h * Head, rows[j]);
@@ -340,17 +366,17 @@ __global__ void PrefillIndex(Work batch, const BF *cache, int first, int count) 
             v += __shfl_xor_sync(0xffffffff, v, 8);
             int t = r / 4 + (i / 2) * 2, id = key + sub * 2 + i % 2;
             if (r % 4 == 0 && t <= last && pos + t >= Top && id <= pos + t)
-                batch.row(token + t).scores[id] = scoreKey(v);
+                batch.scores[(token + t - first) * batch.capacity + id] = scoreKey(v);
         }
     }
 #endif
 }
 
-__global__ void AttentionMerge(Work batch, int first) {
+__global__ void AttentionMerge(Work batch, int first, const __grid_constant__ AttentionBatch lanes = {}) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
     int h = blockIdx.x, t = threadIdx.x;
-    int n = min((*w.position + token) / Tile + 1, Splits);
+    int n = min(lanes.position(w, token) / Tile + 1, Splits);
     const float *p = w.parts + h * Splits * (Head + 2);
     int lane = t & 31;
     float m = warpMax(lane < n ? p[lane * (Head + 2) + Head] : -CUDART_INF_F);

@@ -2,7 +2,6 @@
 // Architecture: github.com/mistral/Mistral5-NemoChonk-Preview (16916ca).
 #include "prefill.cuh"
 #include "mtp.cuh"
-#include "batch.cuh"
 #include "mtp_sampling.cuh"
 #include "nano.h"
 #include "adaptive_draft.h"
@@ -11,6 +10,7 @@
 #include <chrono>
 #include <list>
 #include <span>
+#include <type_traits>
 #include <map>
 #include <cstring>
 #include <mutex>
@@ -24,12 +24,14 @@ __device__ inline int warpMin(int x) {
     return x;
 }
 
-__global__ void Greedy(Work w, int *choices = nullptr, float *peaks = nullptr) {
+template<bool Shortlist = false>
+__global__ void Greedy(Work w, int *choices = nullptr, float *peaks = nullptr, const Candidates *list = nullptr) {
     w.logits += blockIdx.x * Vocab;
+    int size = Shortlist ? Common + list[blockIdx.x].size : Vocab;
     int t = threadIdx.x;
     float best = -CUDART_INF_F;
     int id = Vocab;
-    for (int i = t; i < Vocab; i += blockDim.x) {
+    for (int i = t; i < size; i += blockDim.x) {
         if (w.logits[i] > best) {
             best = w.logits[i];
             id = i;
@@ -48,14 +50,16 @@ __global__ void Greedy(Work w, int *choices = nullptr, float *peaks = nullptr) {
         value = warpMax(maxima[t]);
         winner = warpMin(maxima[t] == value ? ids[t] : Vocab);
         if (!t) {
+            if constexpr (Shortlist)
+                if (winner >= Common && winner < size) winner = list[blockIdx.x].ids[winner - Common];
             if (choices) choices[blockIdx.x] = winner;
             else w.tokens[*w.position] = winner;
         }
     }
     if (peaks) {
         __syncthreads();
-        float peak = w.logits[min(choices[blockIdx.x], Vocab - 1)], mass = 0.f;
-        for (int i = t; i < Vocab; i += blockDim.x) mass += expf(w.logits[i] - peak);
+        float peak = warpMax(maxima[t % 32]), mass = 0.f;
+        for (int i = t; i < size; i += blockDim.x) mass += expf(w.logits[i] - peak);
         mass = blockSum(mass);
         if (!t) peaks[blockIdx.x] = 1.f / mass;
     }
@@ -116,22 +120,25 @@ struct PrefixRecord {
 // and rollback. Ignore the first sample for each path (graph construction).
 struct BatchCost {
     struct Sample {
-        double ms = 0;
+        double ms = 0, output = 0;
         int count = 0;
         void observe(double elapsed, int tokens) {
             if (++count == 1) return;
-            double value = elapsed / tokens;
-            if (count <= 4) ms = ms ? std::min(ms, value) : value;
-            else ms += 0.2 * (std::min(value, 2 * ms) - ms);
+            // Track time and committed tokens with identical weights.
+            // Averaging the ratios overprices rounds with few acceptances.
+            if (ms) elapsed = std::min(elapsed, 2 * ms);
+            double weight = 1. / std::min(count - 1, 20);
+            ms += weight * (elapsed - ms);
+            output += weight * (tokens - output);
         }
     } plain, speculative;
 
     bool usePlain() const {
         if (plain.count < 3) return true;
-        if (speculative.count < 4) return false;
-        // Probe the other path periodically as content and acceptance change.
-        bool preferPlain = plain.ms < speculative.ms;
-        return (plain.count + speculative.count) % 32 ? preferPlain : !preferPlain;
+        if (speculative.count < 9) return false;
+        // Recheck a rejected draft path sooner as the content changes.
+        bool preferPlain = plain.ms * speculative.output < speculative.ms * plain.output;
+        return (plain.count + speculative.count) % (preferPlain ? 8 : 32) ? preferPlain : !preferPlain;
     }
 };
 
@@ -193,45 +200,54 @@ class Nano {
         return row;
     }
 
-    // Verify a group of eight rows in one read of each weight vector.
-    // The TP vocabulary exchange has room for four rows at a time.
-    // Avoid a one-row tail so every projection uses the same FMA order.
+    // All possible products of 1-4 lanes and 1-4 verification rows.
+    // Only the TP vocabulary exchange is limited to four rows at a time.
     template<class Fn>
-    void tiles(int n, Fn fn, bool wide = true) {
-        for (int j = 0; j < n;) {
-            int count = n - j == 5 ? 3 : std::min(n - j, 4);
-            if (wide && n - j >= 8 && n - j != 9) count = 8;
+    void tiles(int n, Fn fn, bool split = false) {
+        for (int j = 0; j < n; j += 4) {
             Work row = w.row(j);
             row.logits += j * Vocab;
-            fn(row, count);
-            j += count;
+            switch (split ? std::min(4, n - j) : n) {
+                case 1: fn(row, std::integral_constant<int, 1>{}); break;
+                case 2: fn(row, std::integral_constant<int, 2>{}); break;
+                case 3: fn(row, std::integral_constant<int, 3>{}); break;
+                case 4: fn(row, std::integral_constant<int, 4>{}); break;
+                case 6: fn(row, std::integral_constant<int, 6>{}); break;
+                case 8: fn(row, std::integral_constant<int, 8>{}); break;
+                case 9: fn(row, std::integral_constant<int, 9>{}); break;
+                case 12: fn(row, std::integral_constant<int, 12>{}); break;
+                case 16: fn(row, std::integral_constant<int, 16>{}); break;
+                default: require(false, "unsupported decode shape");
+            }
+            if (!split) break;
         }
     }
 
     void project(Layer l, int n, cudaStream_t s) {
         int blocks = ((l.state ? GDP : Sparse) + (l.gateDown ? Experts + Latent : 0)) / Warps;
-        tiles(n, [&](Work row, int count) {
-            if (count == 2) BatchProject<2><<<blocks, Threads, 0, s>>>(row, l);
-            else if (count == 3) BatchProject<3><<<blocks, Threads, 0, s>>>(row, l);
-            else if (count == 8) BatchProject<8><<<blocks, Threads, 0, s>>>(row, l);
-            else BatchProject<4><<<blocks, Threads, 0, s>>>(row, l);
+        tiles(n, [&](Work row, auto count) {
+            BatchProject<count><<<blocks, Threads, 0, s>>>(row, l);
         });
     }
 
-    void vocabulary(int n, cudaStream_t s, int first = 0) {
-        const int blocks = (tp ? Vocab / 2 : Vocab) / Warps;
-        tiles(n, [&](Work row, int count) {
+    template<int Dim>
+    void output(Layer l, int n, cudaStream_t s) {
+        tiles(n, [&](Work row, auto count) {
+            int rows = Hidden + (l.gateDown && !l.localShard ? count * Selected * ExpertDim : 0);
+            OutputAndExperts<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
+        });
+    }
+
+    void vocabulary(int n, cudaStream_t s, int first = 0, int size = Vocab) {
+        const int blocks = (tp ? size / 2 : size) / Warps;
+        tiles(n, [&](Work row, auto count) {
             row.input += first * Hidden;
             auto launch = [&](Work part, BF *weight, cudaStream_t stream, int stride) {
-                if (count == 1) BatchVocabulary<1><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                else if (count == 2) BatchVocabulary<2><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                else if (count == 3) BatchVocabulary<3><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                else if (count == 8) BatchVocabulary<8><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                else BatchVocabulary<4><<<blocks, Threads, 0, stream>>>(part, weight, stride);
+                BatchVocabulary<count><<<blocks, Threads, 0, stream>>>(part, weight, stride);
             };
             if (tp) tp->vocabulary(row, head, count, s, launch);
             else launch(row, head, s, Vocab);
-        }, !tp);
+        }, tp != nullptr);
     }
 
     // Each time step interleaves the lanes. Copy only this lane's rows.
@@ -336,17 +352,14 @@ class Nano {
     template<int Dim>
     void ffn(Layer l, cudaStream_t s, int n) {
         constexpr bool moe = Dim == ExpertDim;
-        constexpr int rows = Dim + (moe ? Selected * Latent : 0);
-        int localRows = l.localShard ? Dim : rows;
-        SharedAndDown<Dim><<<dim3(localRows / Warps, 1, n), Threads, 0, s>>>(w, l);
+        tiles(n, [&](Work row, auto count) {
+            int rows = Dim + (moe && !l.localShard ? count * Selected * Latent : 0);
+            SharedAndDown<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
+        });
         PrepareDown<false><<<dim3(Dim / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
         constexpr int size = (moe ? 2 : 1) * Hidden / Warps;
-        if (n == 1) FinishFFN<Dim><<<size, Threads, 0, s>>>(w, l);
-        else tiles(n, [&](Work row, int count) {
-            if (count == 2) BatchFinish<2><<<size, Threads, 0, s>>>(row, l);
-            else if (count == 3) BatchFinish<3><<<size, Threads, 0, s>>>(row, l);
-            else if (count == 8) BatchFinish<8><<<size, Threads, 0, s>>>(row, l);
-            else BatchFinish<4><<<size, Threads, 0, s>>>(row, l);
+        tiles(n, [&](Work row, auto count) {
+            BatchFinish<count><<<size, Threads, 0, s>>>(row, l);
         });
     }
 
@@ -447,31 +460,43 @@ class Nano {
             int outRows = Hidden + (moe && !tp ? Selected * ExpertDim : 0);
             if (lanes) {
                 project(l, n, s);
-                // Independent recurrences and causal attention for each request.
-                // The verification snapshots use a fixed lane stride even when
-                // the adaptive window shortens this round.
-                for (int j = 0; j < batch; ++j) {
-                    int id = (*lanes)[j];
-                    const auto &layer = sequences[id].layers[i];
-                    Work row = laneWork(id, j * width);
-                    if (!l.state) {
-                        sparseAttention(row, layer, width, end, s);
-                    } else if (verify) {
-                        size_t offset = (j * Recurrent + stateIndex) * (depth + 1);
-                        Convolve<<<(Conv + 255) / 256, 256, 0, s>>>(row, layer, width, draft.histories + offset * Conv * 3);
-                        if (moe) Router<<<width, Experts, 0, s>>>(row, layer);
-                        DeltaProduct<true><<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * 32, 0, s>>>(
-                            row, layer, width, draft.states + offset * Heads * V * K);
-                        NormalizeHeads<<<dim3(Heads / 4, width), 128, 0, s>>>(row, layer.oNorm);
+                if (l.state) {
+                    DecodeState lanesState{};
+                    lanesState.pitch = Recurrent * depth;
+                    for (int j = 0; j < batch; ++j) {
+                        const auto &layer = sequences[(*lanes)[j]].layers[i];
+                        lanesState.history[j] = layer.history;
+                        lanesState.state[j] = layer.state;
+                    }
+                    int offset = stateIndex++ * depth;
+                    Convolve<<<dim3((Conv + 255) / 256, 1, batch), 256, 0, s>>>(w, l, width, lanesState,
+                        verify ? draft.histories + offset * Conv * 3 : nullptr);
+                    if (verify) {
+                        if (moe) Router<<<n, Experts, 0, s>>>(w, l);
+                        DeltaProduct<true><<<dim3(Heads, V / RowsPerBlock, batch), RowsPerBlock * 32, 0, s>>>(
+                            w, l, width, lanesState, draft.states + offset * Heads * V * K);
+                        NormalizeHeads<<<dim3(Heads / 4, n), 128, 0, s>>>(w, l.oNorm);
                     } else {
-                        Convolve<<<(Conv + 255) / 256, 256, 0, s>>>(row, layer, 1);
-                        DeltaProduct<false><<<Heads + int(moe), Experts, 0, s>>>(row, layer, 1);
+                        DeltaProduct<false><<<dim3(Heads + int(moe), 1, batch), Experts, 0, s>>>(w, l, 1, lanesState);
+                    }
+                } else if (batch > 1 && !l.cold) {
+                    AttentionBatch group{};
+                    group.width = width;
+                    for (int j = 0; j < batch; ++j) {
+                        auto &seq = sequences[(*lanes)[j]];
+                        auto &layer = seq.layers[i];
+                        group.spans[j] = {seq.position, layer.index, layer.kv};
+                    }
+                    sparseAttention(w, l, n, end, s, false, group);
+                } else {
+                    for (int j = 0; j < batch; ++j) {
+                        int id = (*lanes)[j];
+                        sparseAttention(laneWork(id, j * width), sequences[id].layers[i], width, end, s);
                     }
                 }
-                stateIndex += l.state != nullptr;
                 if (moe && active < Experts) caches[i].ensure(l, w.routes, Selected * n, s);
-                if (l.state) OutputAndExperts<Heads * V><<<dim3(outRows / Warps, 1, n), Threads, 0, s>>>(w, l);
-                else OutputAndExperts<Queries><<<dim3(outRows / Warps, 1, n), Threads, 0, s>>>(w, l);
+                if (l.state) output<Heads * V>(l, n, s);
+                else output<Queries>(l, n, s);
             } else if (n > 1) {
                 prefillMixer(blas, w, l, n, end, s, packed, int(i));
             } else if (l.state) {
@@ -872,7 +897,7 @@ public:
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    void propose(Lanes lanes, int step, int maxEnd, bool confidence, const Sampling *params) {
+    void propose(Lanes lanes, int step, int maxEnd, bool confidence, const Sampling *params, bool shortlist = false) {
         auto s = stream.handle;
         int batch = int(lanes.size());
         auto l = draft.layer;
@@ -886,22 +911,32 @@ public:
         }
         projectDraft(batch);
         dim3 rows(1, 1, batch);
+        AttentionBatch group{};
+        group.width = 1;
         for (int j = 0; j < batch; ++j) {
             int id = lanes[j];
-            Work row = laneWork(id, j);
-            row.position = draft.position + j;
-            int base = sequences[id].length;
-            DraftPosition<<<1, 1, 0, s>>>(row.position, base - 1 + step);
-            sparseAttention(row, draftLayer(id), 1, maxEnd, s);
+            auto layer = draftLayer(id);
+            DraftCachePosition<<<1, 1, 0, s>>>(draft.position + j, sequences[id].position, 1 - step);
+            group.spans[j] = {draft.position + j, layer.index, layer.kv};
         }
-        OutputAndExperts<Queries><<<dim3((Hidden + Selected * ExpertDim) / Warps, 1, batch), Threads, 0, s>>>(w, l);
+        sparseAttention(w, l, batch, maxEnd, s, false, group);
+        output<Queries>(l, batch, s);
         DraftNorm<1><<<rows, 768, 0, s>>>(w, l, l.ffn.norm);
         ffn<ExpertDim>(l, s, batch);
         DraftNorm<2><<<rows, 768, 0, s>>>(w, l, draft.norm);
-        vocabulary(batch, s);
+        auto list = shortlist ? draft.candidates : nullptr;
+        if (list) {
+            if (!step) for (int j = 0; j < batch; ++j) {
+                Work row = laneWork(lanes[j]);
+                CollectCandidates<<<1, 512, 0, s>>>(row.tokens, row.position, list + j);
+            }
+            RecentVocabulary<<<dim3(Recent / Warps, batch), Threads, 0, s>>>(w, head, list);
+        }
+        vocabulary(batch, s, 0, list ? Common : Vocab);
         auto tokens = draft.proposal + (step + 1) * batch;
         auto peaks = confidence ? draft.peaks : nullptr;
         if (params) sampler.propose(w.logits, tokens, peaks, params, step, depth, batch, s);
+        else if (list) Greedy<true><<<batch, 1024, 0, s>>>(w, tokens, peaks, list);
         else Greedy<<<batch, 1024, 0, s>>>(w, tokens, peaks);
     }
 
@@ -946,7 +981,7 @@ public:
         float peaks[3][4] = {};
         int width = 0;
         for (int step = 0; step < limit; ++step) {
-            propose(lanes, step, longest + step, minP != 0, params);
+            propose(lanes, step, longest + step, minP != 0, params, window && !params && !tp);
             if (minP != 0) {
                 check(cudaMemcpyAsync(peaks[step], draft.peaks, batch * sizeof(float), cudaMemcpyDeviceToHost, s));
                 check(cudaStreamSynchronize(s));
@@ -992,10 +1027,10 @@ public:
             }
             int committed = base[j] + accepted + 1;
             if (accepted < width) {
-                size_t offset = size_t(j) * Recurrent * (depth + 1) + accepted;
+                size_t offset = size_t(j) * Recurrent * depth + accepted;
                 constexpr int blocks = (StateVectors + HistoryVectors + 255) / 256;
                 RestoreDraft<<<dim3(blocks, Recurrent), 256, 0, s>>>(sequence().rollback,
-                    draft.states + offset * Heads * V * K, draft.histories + offset * 3 * Conv, depth + 1);
+                    draft.states + offset * Heads * V * K, draft.histories + offset * 3 * Conv, depth);
             }
             int *choice = draft.choices + j * rows + accepted;
             const BF *hidden = draft.verified + j * rows * Hidden;
@@ -1183,8 +1218,9 @@ public:
                 peer.reused = skip;
             }
         }
-        if (ids) check(cudaMemcpyAsync(w.tokens + end - count + skip, ids + skip,
-                                       (count - skip) * sizeof(int), cudaMemcpyHostToDevice, s));
+        // Host snapshots can migrate between lanes. Restore the token history
+        // as well as KV so the draft candidate list sees the right prompt.
+        if (ids) check(cudaMemcpyAsync(w.tokens + end - count, ids, count * sizeof(int), cudaMemcpyHostToDevice, s));
         if (depth && !fresh) advanceDraft(Lanes(&lane,1));
         return finishPrompt(ids, count, end, skip, saveAt, skip, params, logits, residuals);
     }
@@ -1434,8 +1470,8 @@ public:
         try {
             if (depth) {
                 int id=0;
-                propose(Lanes(&id,1),0,capacity,true,nullptr);
-                RestoreDraft<<<1, 256, 0, s>>>(sequence().rollback, draft.states, draft.histories, depth + 1);
+                propose(Lanes(&id,1),0,capacity,true,nullptr,!tp);
+                RestoreDraft<<<1, 256, 0, s>>>(sequence().rollback, draft.states, draft.histories, depth);
                 if (peak>1) {
                     int subset[]={0,1,2,3};
                     propose(Lanes(subset,peak),0,capacity,true,nullptr);

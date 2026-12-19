@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prefill.cuh"
+#include "batch.cuh"
 
 namespace nano95 {
 
@@ -19,6 +20,7 @@ struct Draft {
     BF *hidden, *verified;
     int *position, *proposal, *choices;
     float *peaks;
+    Candidates *candidates;
     float *states;
     BF *histories;
 
@@ -37,8 +39,9 @@ struct Draft {
         proposal = gpu.make<int>((depth + 1) * lanes);
         choices = gpu.make<int>((depth + 1) * lanes);
         peaks = gpu.make<float>(lanes);
-        states = gpu.make<float>(size_t(Recurrent) * lanes * (depth + 1) * Heads * V * K);
-        histories = gpu.make<BF>(size_t(Recurrent) * lanes * (depth + 1) * Conv * 3);
+        candidates = gpu.make<Candidates>(lanes);
+        states = gpu.make<float>(size_t(Recurrent) * lanes * depth * Heads * V * K);
+        histories = gpu.make<BF>(size_t(Recurrent) * lanes * depth * Conv * 3);
         hidden = gpu.make<BF>(batch * Hidden);
         verified = gpu.make<BF>(lanes * (depth + 1) * Hidden);
         layer.kvStride = 2 * Head;
