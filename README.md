@@ -123,9 +123,9 @@ curl -s http://127.0.0.1:8000/v1/responses \
 ```bash
 # 平时只构建需要的目标
 ninja -C build -j8 fastnano
-# 可选的快速编译，使用支持 --Ofast-compile 的 nvcc，正式测速使用 Release 默认值
-cmake -S . -B build-dev -G Ninja -DFASTNANO_QUICK=ON -DBUILD_TESTING=OFF
-ninja -C build-dev -j8 fastnano
+# 快速迭代，示例为 2080 Ti，其他显卡请替换 75
+cmake -S . -B build-dev -G Ninja -DFASTNANO_ARCH=75 -DFASTNANO_QUICK=ON -DBUILD_TESTING=OFF
+ninja -C build-dev -j8 fastnano_micro && ./build-dev/fastnano_micro
 # 无权重测试
 ninja -C build -j8
 ctest --test-dir build --output-on-failure
@@ -135,6 +135,8 @@ for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic p2
   ./build/test_device "$MODEL" "$mode" || break
 done
 ```
+
+`fastnano_micro` 是可选的单卡算子测试，使用合成输入，不读模型。它计时并校验稀疏注意力、分组专家和 SM7x 的稠密投影。`FASTNANO_QUICK` 只降低 CUDA 文件的主机端优化等级，正式测速使用默认 Release 构建和实际权重。
 
 `test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
 

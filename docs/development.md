@@ -96,4 +96,6 @@ int main(int argc, char **argv) {
 
 建议只编译实际使用的 GPU 架构。稀疏注意力、分组专家计算和 SM7x 稠密投影分别由 [attention.cu](../src/attention.cu)、[grouped.cu](../src/grouped.cu) 和 [matrix.cu](../src/matrix.cu) 启动。在主机端分开调用，设备函数仍可内联，不需要 CUDA 设备链接。改共享的 `device.cuh` 或工作区布局仍会重编多个文件。
 
+调内核时先按 [迭代与验收](../README.md#迭代与验收) 构建 `fastnano_micro`。每项先预热，再调用 `seal()` 进入推理分派，执行一次后用 CUDA 事件取 20 次均值。SM7x 投影会回放已准备的 GEMM 图。测试检查所有输出元素和注意力选中的位置。它使用合成输入和均匀路由，不包含真实权重分布、主存换入或双卡通信。改调度、缓存或服务时直接构建对应程序。提交前用默认 Release 跑完整测试和实际模型。
+
 新增请求字段要同时考虑输入容量、每槽状态重置、输出上限与断连。新增算子先为最坏形状划好空间，并在 `prepare` 触达首次使用会分配的代码。把不规则尾块、冷 KV、不同草稿验证宽度和非常用槽组合都加入测试。新增分配入口同时补 [负向用例](../tests/guard.cpp) 和 [设备检查](../tests/device_audit.cpp)。
