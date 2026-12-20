@@ -1,9 +1,6 @@
 #pragma once
 #include "device.cuh"
 #include "storage.cuh"
-#if FASTNANO_SM7X == 75
-#include "matrix.h"
-#endif
 
 namespace fastnano {
 
@@ -24,9 +21,6 @@ struct PeerStream {
     Work work{};
     cudaStream_t stream = nullptr;
     cudaEvent_t ready = nullptr, done = nullptr;
-#if FASTNANO_SM7X == 75
-    MatrixEngine peerGemm;
-#endif
 
     void begin(cudaStream_t s) {
         check(cudaEventRecord(ready, s));

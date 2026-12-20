@@ -85,7 +85,6 @@ __global__ void SortRoutes(Work w, int n, const int *keyToSlot, unsigned long lo
     }
 }
 
-#if FASTNANO_SM7X == 75
 // plan() rewrites each key to its GPU slot. Both projections consume the
 // same jobs, including the tail of an expert with more than 32 routes.
 __global__ void ExpertJobs(Work w, int first, int n) {
@@ -98,7 +97,6 @@ __global__ void ExpertJobs(Work w, int first, int n) {
     __syncthreads();
     if (!threadIdx.x) *w.numJobs = total;
 }
-#endif
 
 // The LRU replaced the first plane of keys with physical slot IDs.
 __global__ void GroupRoutes(const int *tile, int n, Job *jobs, int *numJobs) {

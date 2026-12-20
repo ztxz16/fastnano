@@ -31,6 +31,34 @@ public:
     ~DeviceGuard() { cudaSetDevice(original); }
 };
 
+// A null destination binds lazy launch stubs without executing the probe.
+template<class Submit>
+void captureGraph(cudaStream_t stream, cudaGraphExec_t *out, Submit submit) {
+    cudaGraph_t graph = nullptr;
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    try {
+        submit();
+    } catch (...) {
+        cudaStreamEndCapture(stream, &graph);
+        if (graph) cudaGraphDestroy(graph);
+        throw;
+    }
+    check(cudaStreamEndCapture(stream, &graph));
+    auto status = out ? cudaGraphInstantiate(out, graph, 0) : cudaSuccess;
+    auto cleanup = cudaGraphDestroy(graph);
+    check(status);
+    check(cleanup);
+}
+
+struct Graph {
+    cudaGraphExec_t executable = nullptr;
+    Graph() = default;
+    Graph(const Graph &) = delete;
+    Graph &operator=(const Graph &) = delete;
+    Graph(Graph &&other) noexcept : executable(other.executable) { other.executable = nullptr; }
+    ~Graph() { if (executable) cudaGraphExecDestroy(executable); }
+};
+
 struct SideStream {
     cudaStream_t stream = nullptr;
     cudaEvent_t ready = nullptr, done = nullptr;
@@ -102,7 +130,8 @@ struct Storage {
     void release(T *&ptr, size_t count) {
         for (auto &p : allocations) if (p == ptr) {
             check(cudaFree(p));
-            p = ptr = nullptr;
+            p = nullptr;
+            ptr = nullptr;
             bytes -= count * sizeof(T);
             return;
         }

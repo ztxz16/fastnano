@@ -17,6 +17,7 @@ constexpr size_t KvRowBytes = SparseLayers * 2 * Head * sizeof(uint16_t);
 constexpr int Queries = AttnHeads * Head, QKV = Queries + 2 * Head;
 constexpr int CacheRow = 2 * Head + Index;
 constexpr int Sparse = QKV + Index * 5 + 4;
+constexpr int IndexPitch = (Sparse - QKV + 7) / 8 * 8; // aligned BF16 peer queries
 constexpr int Latent = 768, Experts = 512, Selected = 10, ExpertDim = 4096, DenseDim = 12288;
 constexpr int Splits = 32, Tile = Top / Splits;
 constexpr int ProjectionRows = 64;

@@ -122,22 +122,21 @@ public:
         return {};
     }
 
-    VocabHead vocabShard(Storage &owner, int rank, const cudaDeviceProp &prop) {
+    VocabHead vocabShard(Storage &owner, int rank) {
         const int rows = rank < 0 ? Vocab : Vocab / 2;
-        const size_t elements = size_t(rows) * Hidden;
-        if (prop.major == 7 && prop.minor == 5) {
-            // Load before allocating the expert pool. Only the final
-            // representation is charged to the persistent memory budget.
-            Storage tmp;
-            auto input = tmp.make<unsigned short>(elements);
-            copy("output.weight", input, "BF16", Vocab, Hidden, false, rank);
-            reader.flush(readers);
-            auto packed = packRows(owner, tmp, input, rows);
-            if (packed.data) return packed;
-        }
-        auto out = owner.make<BF>(elements);
+        auto out = owner.make<BF>(size_t(rows) * Hidden);
         copy("output.weight", out, "BF16", Vocab, Hidden, false, rank);
         return {out};
+    }
+
+    void compactVocab(Storage &owner, VocabHead &head, int rows) {
+        Storage tmp;
+        auto *plain = const_cast<BF *>(head.plain);
+        auto packed = packRows(owner, tmp, reinterpret_cast<unsigned short *>(plain), rows);
+        if (packed.data) {
+            owner.release(plain, size_t(rows) * Hidden);
+            head = packed;
+        }
     }
 
     Connection boundary(int layer) {
@@ -207,7 +206,6 @@ public:
         scales.clear();
     }
 
-#if FASTNANO_SM7X == 75
     void compactRank(std::vector<Layer> &layers, Storage &owner, bool remote, bool projects) {
         Storage scratch;
         int *bad = scratch.make<int>(1);
@@ -249,7 +247,6 @@ public:
             compactRank(layers, *densePeer, true, true);
         }
     }
-#endif
 
     Checkpoint(Storage &gpu, const std::string &dir, int other, int threads, bool defer)
         : gpu(gpu), reader(dir), readers(threads), deferExperts(defer), peer(other) {

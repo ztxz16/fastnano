@@ -52,16 +52,11 @@ struct Blas {
 #ifdef FASTNANO_SM7X
     MatrixEngine engine;
 #endif
-    struct Op {
-        cudaGraphExec_t graph = nullptr;
-        Op() = default;
-        Op(const Op &) = delete;
-        ~Op() { if(graph) cudaGraphExecDestroy(graph); }
-    };
     // All GEMM destinations are scratch planes of capacity rows. Only GEMMs
     // may see extra rows. Routing, position updates and KV use the true n.
-    using Key = std::tuple<uintptr_t,uintptr_t,uintptr_t,int>;
-    std::map<Key,Op> ops;
+    // A single expansion buffer serves several FFN matrix shapes.
+    using Key = std::tuple<uintptr_t,uintptr_t,uintptr_t,int,int,int>;
+    std::map<Key,Graph> ops;
     int capacity=0, chunk=0;
     cudaStream_t main=nullptr;
     bool planning=false, planBatch=false, compact=false;
@@ -79,33 +74,21 @@ struct Blas {
 #endif
     }
     template<class F>
-    bool replay(const void *weight, const void *src, const void *out, int n, F submit) {
+    bool replay(const void *weight, const void *src, const void *out, int n, int rows, int k, F submit) {
 #ifdef FASTNANO_SM7X
         // Only the inner GEMM uses the engine's fixed scratch addresses.
         return false;
 #else
         if(!planning && !sealed()) return false;
         n=bucket(n);
-        Key key{uintptr_t(weight),uintptr_t(src),uintptr_t(out),n};
+        Key key{uintptr_t(weight),uintptr_t(src),uintptr_t(out),n,rows,k};
         if(planning) {
             auto [it, inserted]=ops.try_emplace(key);
-            if(!inserted) return true;
-            cudaGraph_t graph=nullptr;
-            check(cudaStreamBeginCapture(main,cudaStreamCaptureModeThreadLocal));
-            try { submit(n); }
-            catch(...) {
-                cudaStreamEndCapture(main,&graph);
-                if(graph) cudaGraphDestroy(graph);
-                throw;
-            }
-            check(cudaStreamEndCapture(main,&graph));
-            auto status=cudaGraphInstantiate(&it->second.graph,graph,0);
-            cudaGraphDestroy(graph);
-            check(status);
+            if (inserted) captureGraph(main, &it->second.executable, [&] { submit(n); });
         } else {
             auto it=ops.find(key);
             require(it!=ops.end(),"unplanned matrix multiplication");
-            check(cudaGraphLaunch(it->second.graph,main));
+            check(cudaGraphLaunch(it->second.executable, main));
         }
         return true;
 #endif
@@ -160,7 +143,7 @@ struct Blas {
     }
 
     void dense(int n, int rows, int k, BF *weight, BF *src, BF *out, unsigned char *packed, cudaStream_t s) {
-        if (!replay(weight,src,out,n,[&](int m){denseOp(m,rows,k,weight,src,out,packed,s);}))
+        if (!replay(weight,src,out,n,rows,k,[&](int m){denseOp(m,rows,k,weight,src,out,packed,s);}))
             denseOp(n,rows,k,weight,src,out,packed,s);
     }
     void denseOp(int n, int rows, int k, BF *weight, BF *src, BF *out, unsigned char *packed, cudaStream_t s) {
@@ -188,8 +171,17 @@ struct Blas {
     }
 
     // The extra stream serves either a full-residency GDP projection
-    // with its own scratch, or the single-device SM75 expert cache.
+    // with its own scratch, or the single-device expert cache.
     bool streamExperts() const { return experts.stream; }
+
+    bool combineSnapshot() const {
+#if FASTNANO_SM7X == 75
+        return streamExperts();
+#else
+        // Address-bound GEMM plans cannot replay at arbitrary tail offsets.
+        return false;
+#endif
+    }
 
     ~Blas() {
         if (handle) cublasDestroy(handle);
@@ -211,7 +203,7 @@ struct Blas {
     template<class T>
     void gemm(int n, int rows, int k, BF *weight, BF *src, T *out, int inStride = 0, int outStride = 0) {
         auto submit=[&](int m){multiply(m,rows,k,weight,src,out,inStride,outStride);};
-        if(!replay(weight,src,out,n,submit)) submit(n);
+        if(!replay(weight,src,out,n,rows,k,submit)) submit(n);
     }
     template<class T>
     void multiply(int n, int rows, int k, BF *weight, BF *src, T *out, int inStride, int outStride) {
@@ -281,6 +273,15 @@ inline void projectSpans(const PrefillBatch &batch, BF *src, int stride, T *out,
 
 inline void denseRows(Blas &blas, Work w, int n, int rows, int k, BF *weight, BF *src, BF *out,
                       unsigned char *packed, cudaStream_t s, const PrefillBatch *batch) {
+    // Lossless storage drops the BF16 allocation. Expand once per
+    // projection into the retired expert plane.
+    if (!weight) {
+        require(packed, "missing dense weight");
+        weight = w.expertUp;
+        if (!blas.planning)
+            ExpandDense<<<rows * k / (8 * 256), 256, 0, s>>>(packed, weight, rows, k, 0, rows);
+        packed = nullptr;
+    }
     auto project = [&](int m, BF *in, BF *dst) { blas.dense(m, rows, k, weight, in, dst, packed, s); };
     // Once the mixer has consumed its projection, the same plane fits
     // the largest dense input and output, including GEMM bucket padding.
@@ -356,7 +357,13 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                 return;
             }
 #endif
-            blas.gemm(m, GDP, Hidden, l.project, src, out);
+            BF *weight = l.project;
+            if (l.packedProject.data) {
+                weight = w.sharedUp;
+                if (!blas.planning)
+                    ExpandRows<<<GDP, PackedRows::Blocks * 32, 0, s>>>(l.packedProject, 0, weight);
+            }
+            blas.gemm(m, GDP, Hidden, weight, src, out);
         };
         if (batch && PrefillBatch::SeparateProjections)
             projectSpans(*batch, w.input, Hidden, w.projected, GDP, nullptr, static_cast<BF *>(nullptr), s, input);
@@ -423,6 +430,7 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             projectSpans(*batch, w.mix, Queries, w.update, Hidden, w.projected, temp, s, output);
         else output(n, w.mix, w.update);
     } else {
+        PeerStream *peer = tp && !tp->nccl ? tp : nullptr;
         auto qkv = [&](int m, BF *in, BF *out) { blas.gemm(m, QKV, Hidden, l.project, in, out, Hidden, GDP); };
         if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) qkv(n, w.sharedUp, w.expertUp);
         if (batch && (batch->small || PrefillBatch::SeparateProjections))
@@ -466,29 +474,30 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                 }
                 Layer local = span.layers[layer];
                 local.routerBias = l.routerBias;
-                sparseAttention(row, local, span.count, last, s, true, {}, tp);
+                sparseAttention(row, local, span.count, last, s, true, {}, peer);
             }
         } else {
             queries(n, w.indexQ, w.projected);
             keys(n, w.shortcut, w.projected);
             if (!blas.planning)
-                sparseAttention(w, l, n, end, s, true, {}, tp, blas.streamExperts() ? blas.capacity : 0, reserved);
+                sparseAttention(w, l, n, end, s, true, {}, peer, blas.streamExperts() ? blas.capacity : 0, reserved);
         }
         denseRows(blas, w, n, Hidden, Queries, l.output, w.mix, w.update, l.out8, s, batch);
     }
 }
 
-#if FASTNANO_SM7X == 75
 inline void streamedExperts(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const Cache &cache, int slots,
                             bool concurrent = false) {
+    Work up = w;
+#if FASTNANO_SM7X == 75
     // Save the exact packed latent across waves. W2 correction lists and
     // the packed latent fit side by side until the shared FFN starts.
     static_assert(Selected * FixStride + LatentStride <= DenseDim);
-    Work up = w;
     w.corrections = reinterpret_cast<short *>(w.sharedUp);
     static_assert(LatentStride <= Hidden);
     up.corrections = l.state ? reinterpret_cast<short *>(w.indexQ) : w.corrections + n * Selected * FixStride;
     packLatent(up, n, s);
+#endif
     int wave = slots / 3;
     Expert *stage = nullptr;
     constexpr int minWave = 12;
@@ -542,6 +551,7 @@ inline void streamedExperts(Blas &blas, Work w, Layer l, int n, cudaStream_t s, 
     }
 }
 
+#if FASTNANO_SM7X == 75
 // Keep the TP projection shapes, pitch, and GEMV tail. Changing the cuBLAS
 // reduction geometry before routing can change the selected experts.
 inline void localSplitFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const PrefillBatch *batch, int split) {
@@ -594,16 +604,16 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
                        TensorParallel *tp, const PrefillBatch *batch = nullptr, int split = 0, bool routed = false) {
     bool moe = l.gateDown != nullptr;
     int d = moe ? ExpertDim : DenseDim;
-#if FASTNANO_SM7X == 75
     if (blas.streamExperts()) {
         if (routed) blas.experts.join(s);
         else if (moe && !blas.planning) streamedExperts(blas, w, l, n, s, cache, active);
+#if FASTNANO_SM7X == 75
         return localSplitFFN(blas, w, l, n, s, batch, split);
-    }
 #endif
+    }
     bool early = moe && l.state && blas.gdpScratch;
     bool pipelined = moe && cache.canPipeline(l, n);
-    if (!blas.planning && moe && !early && !pipelined) {
+    if (!blas.planning && moe && !early && !pipelined && !blas.streamExperts()) {
         bool hybrid = active < Experts;
         int routes = n * Selected;
         SortRoutes<<<1, Experts, 0, s>>>(w, routes, hybrid ? cache.view.keyToSlot : nullptr, cache.view.hitCount);

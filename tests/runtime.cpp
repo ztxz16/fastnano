@@ -226,7 +226,7 @@ int main(int argc,char **argv) try {
     if(is("many")) c.batch=7;
     if(is("pipe")) { c.pipeline=1; c.mtp=0; }
     const bool nccl=is("nccl") || is("tp-elastic") || is("tp-elastic-small");
-    const bool p2p=is("p2p-elastic") || is("p2p-elastic-small");
+    const bool p2p=is("p2p-elastic") || is("p2p-elastic-small") || is("tp-short");
     if(is("tp") || is("tp-cold") || nccl || p2p) c.tensor=1;
     if(nccl || p2p) c.backend=nccl?2:1;
     if(is("tp-cold")) { c.residentTokens=1024; c.prefillTokens=2048; }
@@ -250,16 +250,22 @@ int main(int argc,char **argv) try {
         c.budget=22ull<<30;
         c.prefixBytes=128ull<<20;
     }
-    if(is("cold") || is("append")) c.residentTokens=128;
-    if(is("append")) {
+    const bool append = is("append") || is("tp-append") || is("hybrid-append");
+    if (is("tp-append")) { c.tensor=1; c.backend=1; }
+    if (is("hybrid-append")) c.budget=24ull<<30;
+    if(is("cold") || append) c.residentTokens=128;
+    if(append) {
         c.batch=1;
-        c.maxTokens=131072;
+        c.maxTokens=is("tp-append") ? 524288 : 131072;
         c.records=0;
+    }
+    if(is("tp-short")) {
+        c.batch=1; c.maxTokens=1088; c.prefillTokens=1024; c.mtp=0; c.prefix=false;
     }
     if(is("plain")) c.mtp=0;
     std::vector<int> prompt(c.maxTokens);
     std::vector<float> logits(262144);
-    std::vector<float> reference(is("append") ? logits.size() : 0);
+    std::vector<float> reference(append || is("tp-short") ? logits.size() : 0);
     std::vector<unsigned short> trace(40*3*3072);
     for(int i=0;i<c.maxTokens;++i) prompt[i]=1000+i%1000;
     std::unique_ptr<Engine,decltype(&fastnano::close)> engine(open(c),fastnano::close);
@@ -269,7 +275,18 @@ int main(int argc,char **argv) try {
     warm(m);
     if (is("tp-elastic-small")) warm(m); // repeated warm-up must preserve the captured plans
     seal();
-    if(is("append")) {
+    if(is("tp-short")) {
+        // The captured peer KV copy must stay inside a sub-Top allocation.
+        step(m,0,prompt.data(),1025,true,nullptr,nullptr,0,reference.data(),trace.data());
+        release(m,0);
+        step(m,0,prompt.data(),1025,true,nullptr,nullptr,0,logits.data());
+        expect(reference==logits,"short peer prefill logits");
+        release(m,0);
+        puts("PASS short peer prefill");
+        unseal();
+        return 0;
+    }
+    if(append) {
         // Trace uses the original two passes. Compare every logit with
         // a joined pass and again after restoring its intermediate state.
         for(int n:{131, 255, 2127, 2180, 4095}) {

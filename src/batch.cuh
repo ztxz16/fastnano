@@ -64,9 +64,7 @@ __global__ void BatchProject(Work w, Layer l, int first = 0) {
             input = row < QKV + 4 * Index ? w.indexQ : w.shortcut + Hidden;
             if (row >= QKV + 4 * Index) stride *= 2;
         }
-#if FASTNANO_SM7X == 75
         if (l.packedProject.data) return packedDot<N>(input, l.packedProject, row, w.projected + row, GDP);
-#endif
         dotRows<N, Hidden>(l.project + row * Hidden, input, stride, w.projected + row, GDP);
     } else {
         row -= rows;

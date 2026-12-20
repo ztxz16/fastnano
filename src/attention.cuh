@@ -488,6 +488,35 @@ __global__ void SelectPositions(Work batch, int first = 0, const __grid_constant
     }
 }
 
+// A captured grid covers the largest prefix in its bucket. Read the
+// current position on the peer so replay only pulls initialized rows.
+// Keep the reversed KV plane anchored at the same address on every replay.
+template<bool WithKV>
+__global__ void PullAttention(BF *dst, const __grid_constant__ Layer src, int limit,
+                              const int *position, int rows) {
+    constexpr int kvCols = WithKV ? 2 * Head : 0;
+    constexpr int vectors = (kvCols + Index) / 8;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = i / vectors, col = i % vectors * 8;
+    if (row >= limit || row >= *position + rows) return;
+    const BF *from;
+    if (col < kvCols) {
+        from = src.kvRow(row) + col;
+        dst += (limit - 1 - row) * kvCols + col;
+    } else {
+        int offset = row * Index + (col - kvCols);
+        from = src.index + offset;
+        dst += limit * kvCols + offset;
+    }
+    *reinterpret_cast<Vec8 *>(dst) = *reinterpret_cast<const Vec8 *>(from);
+}
+
+template<bool WithKV>
+inline void pullAttention(BF *dst, Layer src, int limit, const int *position, int rows, cudaStream_t s) {
+    int vectors = limit * ((WithKV ? CacheRow : Index) / 8);
+    PullAttention<WithKV><<<(vectors + 127) / 128, 128, 0, s>>>(dst, src, limit, position, rows);
+}
+
 // Resolve cold rows once per query for all 16 heads. The full index stays
 // on device, so a long-context step reads at most Top rows from host memory.
 __global__ void StageContiguous(BF *dst, const BF *src, const int *position, int count, int hot) {
@@ -810,6 +839,7 @@ __global__ void PrefillAttention(Work batch, Layer l, int first) {
 
 // One warp scores eight index keys against four queries of each of
 // four consecutive tokens. Share K reads and skip all fully masked tiles.
+template<int Pitch = GDP>
 __global__ void PrefillIndex(Work batch, const BF *cache, int first, int count) {
 #if __CUDA_ARCH__ >= 800
     static_assert(Index == 128);
@@ -819,8 +849,9 @@ __global__ void PrefillIndex(Work batch, const BF *cache, int first, int count) 
     int last = min(3, first + count - 1 - token);
     if (pos + last < Top || key > pos + last) return;
     int lane = threadIdx.x % 32, r = lane / 4, sub = lane % 4;
-    const BF *q = batch.projected + (token + min(r / 4, last)) * GDP + QKV;
-    const BF *q1 = batch.projected + (token + min(r / 4 + 2, last)) * GDP + QKV;
+    const BF *queries = batch.projected + (Pitch == GDP ? QKV : 0);
+    const BF *q = queries + (token + min(r / 4, last)) * Pitch;
+    const BF *q1 = queries + (token + min(r / 4 + 2, last)) * Pitch;
     for (; key <= pos + last; key += gridDim.x * 32) {
         const BF *k = cache + min(key + r, pos + last) * Index;
         float a[4] = {};

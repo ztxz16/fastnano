@@ -5,6 +5,9 @@
 #include "weights.cuh"
 #include <nccl.h>
 #include "peer.cuh"
+#if FASTNANO_SM7X == 75
+#include "matrix.h"
+#endif
 
 namespace fastnano {
 
@@ -246,10 +249,12 @@ struct TensorParallel : PeerStream {
     int main;
     Storage storage;
     VocabHead head{};
+    bool overlapDecode = false;
     bool compact = false;
     Job *localJobs = nullptr, *peerJobs = nullptr;
     int *localCount = nullptr, *peerCount = nullptr;
 #if FASTNANO_SM7X == 75
+    MatrixEngine peerGemm;
     MatrixEngine *ownerGemm = nullptr;
     BF *ownerScratch = nullptr;
     SideStream relay;
@@ -314,7 +319,7 @@ struct TensorParallel : PeerStream {
         check(cudaMemGetInfo(&available, &total));
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-        head = ckpt.vocabShard(storage, 1, prop);
+        head = ckpt.vocabShard(storage, 1);
         if (nccl) peerCount = storage.make<int>(1);
         work.numJobs = storage.make<int>(1);
 #if FASTNANO_SM7X == 75
@@ -381,7 +386,7 @@ struct TensorParallel : PeerStream {
         // Decode receives route IDs, Prefill receives a permutation.
         work.routes = work.order = other.template make<int>(routes);
         work.jobs = other.template make<Job>(maxJobs(routes));
-        work.expertUp = other.template make<BF>((compact ? std::max(chunk, 1024) : chunk) * Selected * ExpertDim);
+        work.expertUp = other.template make<BF>((compact && splitDense ? std::max(chunk, 1024) : chunk) * Selected * ExpertDim);
         // The peer produces either expert rows or vocabulary logits.
         // Both can write the return plane directly, including during capture.
         work.expertDown = nccl ? send[1] : other.template make<BF>(routes * Latent);
@@ -433,22 +438,12 @@ struct TensorParallel : PeerStream {
         for (int power = MinLinkPower; power <= lastPower; ++power) {
             size_t n = std::min(linkBytes, size_t(1) << power);
             for (int from = 0; from < 2; ++from) {
-                cudaGraph_t graph{};
-                check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                try {
+                auto &link = links[from][power];
+                captureGraph(s, &link, [&] {
                     begin(s);
                     direct(s, {{send[from], recv[1 - from], n}}, from);
                     finish(s);
-                } catch (...) {
-                    cudaStreamEndCapture(s, &graph);
-                    if (graph) cudaGraphDestroy(graph);
-                    throw;
-                }
-                check(cudaStreamEndCapture(s, &graph));
-                auto &link = links[from][power];
-                auto result = cudaGraphInstantiate(&link, graph, 0);
-                cudaGraphDestroy(graph);
-                check(result);
+                });
                 check(cudaGraphLaunch(link, s));
             }
         }

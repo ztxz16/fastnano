@@ -19,7 +19,6 @@ void MatrixEngine::init(Storage &gpu, cudaStream_t s) {
 }
 
 void MatrixEngine::close() {
-    for (auto &entry : plans) if (entry.second) cudaGraphExecDestroy(entry.second);
     plans.clear();
     if (h) cublasDestroy(h);
     h = nullptr;
@@ -40,19 +39,14 @@ void MatrixEngine::gemm(int rows, int cols, int k, bool planning) {
         }
         auto it = plans.find(key);
         require(it != plans.end(), "unplanned SM7x GEMM");
-        check(cudaGraphLaunch(it->second, stream));
+        check(cudaGraphLaunch(it->second.executable, stream));
         return;
     }
     auto [it, added] = plans.try_emplace(key);
     if (!added) return;
-    cudaGraph_t graph = nullptr;
-    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    auto err = submit();
-    check(cudaStreamEndCapture(stream, &graph));
-    auto status = cudaGraphInstantiate(&it->second, graph, 0);
-    cudaGraphDestroy(graph);
-    require(err == CUBLAS_STATUS_SUCCESS, "SM7x dense GEMM failed");
-    check(status);
+    captureGraph(stream, &it->second.executable, [&] {
+        require(submit() == CUBLAS_STATUS_SUCCESS, "SM7x dense GEMM failed");
+    });
 }
 
 template <class T, class Flush>

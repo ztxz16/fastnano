@@ -28,7 +28,7 @@ struct MatrixEngine {
     // The GEMM only sees engine-owned planes. One capture per shape is
     // sufficient for all layers, with no cuBLAS planning after seal().
     using Key = std::tuple<int, int, int>;
-    std::map<Key, cudaGraphExec_t> plans;
+    std::map<Key, Graph> plans;
 
     void init(Storage &gpu, cudaStream_t s);
     ~MatrixEngine() { close(); }

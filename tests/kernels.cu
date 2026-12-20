@@ -254,7 +254,6 @@ static void testDensePack() {
         q.__x = packed[i];
         expect(std::ldexp(float(q), packed[rows * cols + pos] - 127) == float(x[i]), "MXFP8 round trip");
     }
-#if FASTNANO_SM7X == 75
     auto *bad = b.make<int>(1);
     *bad = 0;
     constexpr int blocks = (rows * cols / 8 + 255) / 256;
@@ -268,7 +267,55 @@ static void testDensePack() {
     ExpandDense<true><<<blocks, 256>>>(packed, x, rows, cols, 0, rows, bad);
     check(cudaDeviceSynchronize());
     expect(*bad, "reject inexact dense packing");
-#endif
+}
+
+static void testPeerPrefix() {
+    // Replay the same two transfer kernels without requiring a second GPU.
+    // A logit comparison alone cannot detect copies of unused suffix rows.
+    constexpr int rows = 640, limit = rows + 65, width = 2 * Head;
+    Buffers b;
+    Layer l{};
+    l.hot = rows + 3;
+    l.kvStride = 2 * width;
+    l.kv = b.make<BF>(l.hot * l.kvStride) + (l.hot - 1) * l.kvStride;
+    l.cold = b.make<BF>((limit - l.hot) * width);
+    l.index = b.make<BF>(limit * Index);
+    auto kvRow = [&](int i) {
+        return i < l.hot ? l.kv - i * l.kvStride : l.cold + (i - l.hot) * width;
+    };
+    for (int i = 0; i < limit; ++i) {
+        std::fill_n(kvRow(i), width, BF(1 + i % 251));
+        std::fill_n(l.index + i * Index, Index, BF(-1 - i % 251));
+    }
+    auto position = b.make<int>(1);
+    auto data = b.make<BF>(limit * CacheRow);
+    auto keys = b.make<BF>(limit * Index);
+    cudaStream_t s = cudaStreamPerThread;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    pullAttention<true>(data, l, limit, position, rows, s);
+    pullAttention<false>(keys, l, limit, position, rows, s);
+    check(cudaStreamEndCapture(s, &graph));
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    check(cudaGraphDestroy(graph));
+    for (int prefix : {limit - rows, 0, 7}) {
+        *position = prefix;
+        std::fill_n(data, limit * CacheRow, BF(0));
+        std::fill_n(keys, limit * Index, BF(0));
+        check(cudaGraphLaunch(exec, s));
+        check(cudaStreamSynchronize(s));
+        for (int i = 0; i < limit; ++i) {
+            auto verify = [&](const BF *dst, const BF *src, int count) {
+                if (i < prefix + rows) return std::equal(src, src + count, dst);
+                return std::all_of(dst, dst + count, [](BF x) { return float(x) == 0.f; });
+            };
+            expect(verify(data + (limit - 1 - i) * width, kvRow(i), width), "peer KV prefix");
+            expect(verify(data + limit * width + i * Index, l.index + i * Index, Index), "peer index prefix");
+            expect(verify(keys + i * Index, l.index + i * Index, Index), "index-only prefix");
+        }
+    }
+    check(cudaGraphExecDestroy(exec));
 }
 
 static void testPrefillAttention() {
@@ -462,7 +509,12 @@ static void testIndexBatch() {
     std::vector<int> ref(w.indices, w.indices + (first + span) * Top);
     run(span);
     expect(std::equal(ref.begin(), ref.end(), w.indices), "wide sparse index selection");
-#if FASTNANO_SM7X == 75
+    constexpr int pitch = IndexPitch;
+    BF *queries = b.make<BF>((first + span) * pitch);
+    for (int i = first; i < first + span; ++i)
+        std::copy_n(w.projected + i * GDP + QKV, Sparse - QKV, queries + i * pitch);
+    check(cudaMemset(w.indices, 0xff, (first + span) * Top * sizeof(int)));
+#ifdef FASTNANO_SM7X
     BF *packed = b.make<BF>(capacity * Index);
     for (int r = 0; r < capacity; ++r)
         for (int i = 0; i < Index; ++i)
@@ -472,7 +524,16 @@ static void testIndexBatch() {
     SelectPositions<<<dim3(1, 1, span), 256>>>(w, first);
     check(cudaDeviceSynchronize());
     expect(std::equal(ref.begin(), ref.end(), w.indices), "four-lane sparse index selection");
+    check(cudaMemset(w.indices, 0xff, (first + span) * Top * sizeof(int)));
+    w.projected = queries;
+    TiledIndex<2, pitch, true><<<dim3((span + 1) / 2, 128), 128>>>(w, packed, first, span);
+#else
+    w.projected = queries;
+    PrefillIndex<pitch><<<dim3(8, (span + 3) / 4), 128>>>(w, keys, first, span);
 #endif
+    SelectPositions<<<dim3(1, 1, span), 256>>>(w, first);
+    check(cudaDeviceSynchronize());
+    expect(std::equal(ref.begin(), ref.end(), w.indices), "peer index query pitch and odd tail");
 }
 
 static void testRouterAndCache() {
@@ -634,7 +695,6 @@ static void testHybridRoutes() {
     expect(*view.missCount == unique - slots && *view.hitCount + *view.missCount == rows,
            "hybrid duplicate and padding accounting");
 }
-#if FASTNANO_SM7X == 75
 __global__ void resolveWave(fastnano::cuda::ExpertCacheView v, int *routes, int count, int *out) {
     fastnano::cuda::expert_cache_detail::LruEnsureBlock<256, Experts>(
         v, routes, count, out, out + Experts, out + 2 * Experts);
@@ -719,7 +779,6 @@ static void testExpertWaves() {
         }
     }
 }
-#endif
 
 static void testJobCapacity() {
     // The worst case puts one row on every expert and all extras on one.
@@ -936,12 +995,10 @@ static void testVocabulary() {
     packed.logits = b.make<float>(stride * 4);
     for (int i = 0; i < 4 * Hidden; ++i) ref.input[i] = BF(float(i % 109 - 54) / 32);
     PackVocab<<<rows, VocabHead::Blocks * 32>>>(bits, layout, data);
-#if FASTNANO_SM7X == 75
     auto *restored = b.make<unsigned short>(rows * Hidden);
     ExpandRows<<<rows, VocabHead::Blocks * 32>>>({nullptr, layout, data}, 0, reinterpret_cast<BF *>(restored));
     check(cudaDeviceSynchronize());
     expect(std::equal(bits, bits + rows * Hidden, restored), "lossless projection including signed zeros");
-#endif
     auto compare = [&]<int N>() {
         BatchVocabulary<N><<<1, rows * 32>>>(ref, reinterpret_cast<BF *>(bits), stride);
         PackedVocabulary<N><<<1, rows * 32>>>(packed, {nullptr, layout, data}, stride);
@@ -1019,12 +1076,11 @@ int main() try {
     testRepair();
     testPackedIndex();
 #endif
-#if FASTNANO_SM7X == 75
     testExpertWaves();
-#endif
     testDensePack();
     testCandidates();
     testVocabulary();
+    testPeerPrefix();
     testPrefillAttention();
     testColdBatch();
     testIndexBatch();

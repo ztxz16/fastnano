@@ -209,7 +209,6 @@ __device__ inline int scaleIndex(int row, int col, int cols) {
            row % 32 * 16 + row % 128 / 32 * 4 + col % 128 / 32;
 }
 
-#if FASTNANO_SM7X == 75
 // E4M3 and half have the same denormal transition after a shift of
 // eight exponents. Expand two values together, including signed zeros.
 __device__ inline float2 expandPair(unsigned q, unsigned scale) {
@@ -219,8 +218,6 @@ __device__ inline float2 expandPair(unsigned q, unsigned scale) {
     float factor = __uint_as_float((scale + 8) << 23);
     return make_float2(v.x * factor, v.y * factor);
 }
-
-#endif
 
 template<int Dim>
 __device__ inline float dot(const BF *weight, const BF *input) {

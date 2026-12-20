@@ -116,7 +116,6 @@ __global__ void PackDense(const BF *input, unsigned char *out, int rows, int col
     }
 }
 
-#if FASTNANO_SM7X == 75
 template<bool Check = false>
 __global__ void ExpandDense(const unsigned char *packed, BF *dst, int rows, int cols, int first, int count,
                             int *bad = nullptr) {
@@ -139,7 +138,6 @@ __global__ void ExpandDense(const unsigned char *packed, BF *dst, int rows, int 
     }
     if constexpr (!Check) reinterpret_cast<Vec8 *>(dst)[i] = a;
 }
-#endif
 
 __device__ inline float vocabValue(unsigned code) {
     unsigned magnitude = (code & 0x7ff) + (PackedRows::MinExponent << 7);
@@ -166,7 +164,6 @@ __device__ inline void unpackBlock(PackedRows head, PackedRows::Row meta, int b,
     }
 }
 
-#if FASTNANO_SM7X == 75
 __global__ void ExpandRows(PackedRows packed, int first, BF *dst) {
     int b = threadIdx.x / 32, lane = threadIdx.x & 31;
     float v[8];
@@ -176,7 +173,6 @@ __global__ void ExpandRows(PackedRows packed, int first, BF *dst) {
     for (int i = 0; i < 8; ++i) a.a[i] = BF(v[i]);
     reinterpret_cast<Vec8 *>(dst + blockIdx.x * Hidden)[threadIdx.x] = a;
 }
-#endif
 
 template<int N, class T>
 __device__ inline void packedDot(const BF *input, PackedRows head, int row, T *out, int stride) {
@@ -226,11 +222,8 @@ __global__ void Project(Work w, Layer l, int first = 0) {
         input = row < QKV + 4 * Index ? w.indexQ : w.shortcut + Hidden;
     }
     float value = 0.f;
-#if FASTNANO_SM7X == 75
     if (IsGDP && l.packedProject.data) packedDot<1>(input, l.packedProject, row, &value, 1);
-    else
-#endif
-        value = dot<Hidden>(l.project + row * Hidden, input);
+    else value = dot<Hidden>(l.project + row * Hidden, input);
     float x = rounded(value);
     if (!(threadIdx.x & 31)) {
         if (IsGDP && row < Conv) {

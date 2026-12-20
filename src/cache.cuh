@@ -289,12 +289,16 @@ struct Cache {
     // Protect the whole decode or verification tile before either rank
     // replaces a slot. Only expert evaluation waits for both transfers.
     void startDecode(Work w, Layer l, int rows, bool fill, cudaStream_t s) const {
-        auto &tp = *transport;
         if (fill) plan(l, w.routes, rows * Selected, s);
-        // For a larger tile, run resident experts during this rank's
-        // transfers. Both streams scatter to disjoint original routes.
+        dispatch(w, l, rows, fill, transport->overlapDecode, s);
+    }
+
+    void dispatch(Work w, Layer l, int rows, bool fill, bool overlap, cudaStream_t s) const {
+        auto &tp = *transport;
+        // Both schedules group repeated routes. Splitting the jobs adds a
+        // second W1/W2 launch even when the entire tile hits in the cache.
         tp.onExpertStreams(s, [&](bool peer, cudaStream_t lane) {
-            if (fill && rows >= 4 && rows * Selected <= DecodeRoutes) {
+            if (fill && overlap && rows >= 4 && rows * Selected <= DecodeRoutes) {
                 int routes = rows * Selected;
                 auto row = peer ? tp.work : w;
                 auto *records = peer ? l.peerRecords : l.records;
@@ -334,13 +338,13 @@ struct Cache {
         int jobs = maxJobs(n * Selected);
         if (l.backing) {
             Partition<<<1, Experts, 0, s>>>(w, n * Selected, view, hostRow, missing, dest, count, l.residentSlots,
-                                            tp.splitDense ? l.placement : Placement{});
+                                            l.placement);
             EmitJobs<<<1, Experts, 0, s>>>(w, 0);
             tp.experts<true>(w, l, n, jobs, s);
             tp.onExpertStreams(s, [&](bool peer, cudaStream_t lane) {
                 // Keep mapped reads in flight without starving the concurrent
                 // recurrent kernel on the primary or the peer's expert tiles.
-                int blocks = tp.splitDense ? (peer ? 2 : 1) : 96;
+                int blocks = tp.splitDense ? (peer ? 2 : 1) : 12;
                 fillRank(l, dim3(blocks), peer, lane);
             });
         } else SortRoutes<<<1, Experts, 0, s>>>(w, n * Selected, nullptr);

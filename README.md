@@ -106,6 +106,8 @@ curl -s http://127.0.0.1:8000/v1/responses \
 | `--tp-backend auto` | 双向可访问时走 P2P，否则走 NCCL。可强制 `p2p` 或 `nccl`。词表头按行分片。每个专家的两次投影在同一卡上执行，两卡按各自剩余显存分配完整专家。借用的 KV 页始终留在主卡。SM75 双卡 P2P 且副卡空间足够时还会分摊部分稠密投影。 |
 | `--pipeline` / `--replicas` | 分层按 20 + 20 块执行，与 TP、MTP 互斥。多副本使用独立进程和 SO_REUSEPORT，每个副本各有 `--batch` 个槽，不能与 TP 或分层组合。 |
 
+**混推与双卡调度**　默认专家槽上限下，显存紧张时会尝试无损压缩词表头、GDP 投影和稠密 FFN 权重。词表头和 GDP 对超出编码范围的块保留原值，FFN 在加载时逐位校验还原结果，校验失败的矩阵保留 BF16。单卡按批次换入专家，并用预分配的工作区重叠计算与传输。双卡 P2P 有足够工作区时，预热会比较整批执行与分开执行命中、换入专家的耗时，再为 Decode 和 MTP 验证选择调度方式。Prefill 根据前缀长度、专家换入和可用工作区决定是否让副卡分担稀疏注意力或索引筛选。这些优化无需额外开关。
+
 **动态 MTP** 在单卡和双向 P2P 的 TP 上对贪心和采样都启用草稿短词表，包含前 32768 个词和该请求最近 4096 个 token 中的其他词。目标模型仍在完整的 262144 词上验证。拒绝采样使用实际草稿概率，未进入草稿候选集的词仍可被目标模型选中。罕见词较多时接受率可能下降。固定宽度、正阈值和 NCCL 仍使用完整草稿词表。动态模式会按单路或合批的实际耗时选择普通解码或推测解码。
 
 **弹性专家借页**与常驻 KV 共用一个分配。所有槽当前最深位置决定可借空间，写入前先收回本轮需要的 KV，包括 MTP 验证行。可用容量达到每层 512 个专家时切到全驻留路径。释放槽后，如果有主存快照，运行时可归还该槽的全部 KV。容量不足一个完整槽或已全驻留时不会借页。
@@ -130,15 +132,20 @@ ninja -C build-dev -j8 fastnano_micro && ./build-dev/fastnano_micro
 ninja -C build -j8
 ctest --test-dir build --output-on-failure
 # 实权重测试，双卡变体需要能看到设备 0 和 1
-for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic p2p-elastic; do
+for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic p2p-elastic append hybrid-append tp-append tp-short; do
   ./build/test_runtime "$MODEL" "$mode" || break
-  ./build/test_device "$MODEL" "$mode" || break
+  if [ -x ./build/test_device ]; then
+    ./build/test_device "$MODEL" "$mode" || break
+  fi
 done
 ```
 
 `fastnano_micro` 是可选的单卡算子测试，使用合成输入，不读模型。它计时并校验稀疏注意力、分组专家和 SM7x 的稠密投影。`FASTNANO_QUICK` 只降低 CUDA 文件的主机端优化等级，正式测速使用默认 Release 构建和实际权重。
 
 `test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
+
+`test_kernels` 在单卡上检查图回放只复制有效前缀。`tp-short` 在双卡 P2P 下用 1088 个位置、1024 行分块比较直接执行与图回放的全部 logits。
+`hybrid-append` 使用单卡 24 GiB 规划预算和 128K 上下文上限。`tp-append` 使用双卡 P2P 和 512K 上限。二者只将前 128 个位置的 KV 常驻显存，使用最长 8195 token 的输入检查跨分块追加、取消、恢复及 logits 一致性。
 
 - [C++ 接口和源码导读](docs/development.md)
 - [授权与来源](NOTICE)
