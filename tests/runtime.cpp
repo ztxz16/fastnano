@@ -384,6 +384,14 @@ int main(int argc,char **argv) try {
             verified |= width>0;
         }
         expect(plain && verified,"adaptive single-lane paths");
+        Sampling top{1.f,20,.95f};
+        verified=false;
+        for (int i=0; i<8; ++i) {
+            int width=speculate(m,1,&lane,3,-1,out,sizes,&top);
+            expect(sizes[0]>=1 && sizes[0]<=width+1,"adaptive sampled count");
+            verified |= width>0;
+        }
+        expect(verified,"adaptive sampled verification");
         release(m,lane);
     }
     puts("PASS prefix batch sampling");

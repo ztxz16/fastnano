@@ -1472,7 +1472,9 @@ public:
                 Work row = laneWork(lanes[j]);
                 CollectCandidates<<<1, 512, 0, s>>>(row.tokens, row.position, list + j);
             }
-            RecentVocabulary<<<dim3(Recent / Warps, batch), Threads, 0, s>>>(w, head, list, tp ? tp->head : VocabHead{});
+            if (params) MaskDraft<<<dim3((Vocab - Common + 255) / 256, batch), 256, 0, s>>>(w.logits);
+            RecentVocabulary<<<dim3(Recent / Warps, batch), Threads, 0, s>>>(
+                w, head, list, tp ? tp->head : VocabHead{}, params != nullptr);
         }
         vocabulary(batch, s, 0, list ? Common : Vocab);
         auto tokens = draft.proposal + (step + 1) * batch;
@@ -1528,7 +1530,7 @@ public:
         float peaks[3][4] = {};
         int width = 0;
         for (int step = 0; step < limit; ++step) {
-            propose(lanes, step, longest + step, minP != 0, params, window && !params);
+            propose(lanes, step, longest + step, minP != 0, params, window != nullptr);
             if (minP != 0) {
                 check(cudaMemcpyAsync(peaks[step], draft.peaks, batch * sizeof(float), cudaMemcpyDeviceToHost, s));
                 check(cudaStreamSynchronize(s));
@@ -2159,11 +2161,13 @@ public:
         auto seed=sampler.counter;
         DraftPosition<<<1,1,0,s>>>(w.position,0);
         if (liveSpan) SetSpan<<<1,1,0,s>>>(liveSpan,slots);
-        Sampling cfg[4]={{.8f,20,.9f},{1.f,0,1.f},{},{1.f,1,1.f}};
+        Sampling cfg[4]={{.8f,20,.9f},{1.f,0,.95f},{},{1.f,1,1.f}};
         int ids[16]{}, accepted[4]{};
         int peak=std::min(4,int(sequences.size()));
         check(cudaMemsetAsync(w.logits,0,size_t(peak)*(depth+1)*Vocab*sizeof(float),s));
-        sampler.draw(w.logits,cfg,peak,ids,s);
+        // Bind both sort paths even for one lane or a mixed sampling batch.
+        sampler.draw(w.logits,cfg,1,ids,s);
+        sampler.draw(w.logits,cfg+1,1,ids,s);
         if(depth) {
             sampler.propose(w.logits,draft.proposal,draft.peaks,cfg,0,depth,peak,s);
             check(cudaMemsetAsync(sampler.ids,0,peak*depth*sizeof(int),s));
@@ -2179,6 +2183,7 @@ public:
             if (depth) {
                 int id=0;
                 propose(Lanes(&id,1),0,capacity,true,nullptr,true);
+                MaskDraft<<<1,256,0,s>>>(w.logits);
                 for (int size = 1; size <= peak; ++size) projectDraft<true>(size);
                 RestoreDraft<<<1, 256, 0, s>>>(sequence().rollback, draft.states, draft.histories, depth);
                 int subset[]={0,1,2,3};

@@ -6,6 +6,42 @@
 
 using namespace fastnano;
 
+static void checkTopAndResidual() {
+    Storage gpu;
+    Sampler sampler;
+    sampler.init(gpu, 3, 4, 17);
+    constexpr int rows = 16;
+    auto *logits = gpu.make<float>(rows * Vocab);
+    std::vector<float> x(rows * Vocab), reference(12 * Vocab);
+    for (int r = 0; r < rows; ++r) for (int i = 0; i < Vocab; ++i)
+        x[r * Vocab + i] = r % 4 ? float((i * 1237 + r) % 8003) / 128.f : (i % 2 ? -0.f : 0.f);
+    check(cudaMemcpy(logits, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    Sampling cfg[] = {{1,20,.95f},{.8f,32,1},{0,0,1},{1,33,1}};
+    // A single lane with K > 32 selects the full stable sort for the batch.
+    sampler.target(logits, cfg, 4, 4, false, nullptr);
+    check(cudaMemcpy(reference.data(), sampler.p, reference.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    cfg[3].topK = 1;
+    sampler.target(logits, cfg, 4, 4, false, nullptr);
+    check(cudaMemcpy(x.data(), sampler.p, reference.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    require(std::equal(reference.begin(), reference.end(), x.begin()), "tiled top-k differs from stable sort");
+
+    // The draft only knows the final token. The target assigns all mass
+    // to an omitted token. Exact rejection has to restore it at its real ID.
+    std::fill_n(x.data(), 2 * Vocab, -INFINITY);
+    x[Vocab - 1] = 1.f;
+    check(cudaMemcpy(logits, x.data(), Vocab * sizeof(float), cudaMemcpyHostToDevice));
+    sampler.propose(logits, sampler.ids, nullptr, cfg, 0, 3, 1, nullptr);
+    int proposal;
+    check(cudaMemcpy(&proposal, sampler.ids, sizeof(int), cudaMemcpyDeviceToHost));
+    require(proposal == Vocab - 1, "masked draft distribution");
+    x[Vocab - 1] = -INFINITY;
+    x[Vocab / 2] = x[Vocab + 1] = 1.f;
+    check(cudaMemcpy(logits, x.data(), 2 * Vocab * sizeof(float), cudaMemcpyHostToDevice));
+    int out[2], accepted;
+    sampler.verify(logits, out, &accepted, cfg, 1, 1, 3, nullptr);
+    require(accepted == 0 && out[0] == Vocab / 2, "target support lost outside draft shortlist");
+}
+
 static void verifyLaw() {
     constexpr int batch = 4, width = 2, depth = 3, rows = width + 1;
     constexpr int reps = 2048;
@@ -96,6 +132,7 @@ int main() {
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, 0));
         if (prop.major < 7) return 77;
+        checkTopAndResidual();
         verifyLaw();
         std::puts("PASS fastnano GPU rejection sampling");
         return 0;

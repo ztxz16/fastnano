@@ -192,9 +192,8 @@ __global__ void BatchFinish(Work w, Layer l) {
     }
 }
 
-// Greedy auto mode verifies every suggestion against the full target
-// vocabulary. Limit only the proposed tokens to common low ranks and the
-// distinct higher ranks seen in this lane's recent context.
+// Adaptive MTP restricts only the proposal. Verification still uses the
+// entire target vocabulary, including words absent from this request.
 constexpr int Common = 32768, Recent = 4096;
 struct Candidates {
     int size;
@@ -236,17 +235,25 @@ __global__ void CollectCandidates(const int *tokens, const int *position, Candid
     }
 }
 
+// Sampling needs q in original token order for both the acceptance test
+// and the positive residual. Never reuse logits from an earlier proposal.
+__global__ void MaskDraft(float *logits) {
+    int i = Common + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < Vocab) logits[blockIdx.y * Vocab + i] = -CUDART_INF_F;
+}
+
 // In a P2P session the common rows are local. Only the distinct recent
 // IDs in the upper half of the vocabulary need a peer weight read.
-__global__ void RecentVocabulary(Work w, VocabHead head, const Candidates *list, VocabHead peer) {
+__global__ void RecentVocabulary(Work w, VocabHead head, const Candidates *list, VocabHead peer,
+                                  bool sampled = false) {
     int i = rowId(), j = blockIdx.y;
     if (i >= list[j].size) return;
     int id = list[j].ids[i];
+    float *out = w.logits + j * Vocab + (sampled ? id : Common + i);
     if ((peer.data || peer.plain) && id >= Vocab / 2) {
         head = peer;
         id -= Vocab / 2;
     }
-    float *out = w.logits + j * Vocab + Common + i;
     if (head.data) packedDot<1>(w.input + j * Hidden, head, id, out, Vocab);
     else dotRows<1, Hidden>(head.plain + id * Hidden, w.input + j * Hidden, Hidden, out, Vocab);
 }

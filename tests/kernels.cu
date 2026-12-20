@@ -962,6 +962,18 @@ static void testVocabulary() {
     RecentVocabulary<<<1, rows * 32>>>(packed, {}, list, {nullptr, layout, data});
     check(cudaDeviceSynchronize());
     expect(std::equal(ref.logits, ref.logits + rows, packed.logits + Common), "peer draft row mapping");
+    // Sampled proposals use full-vocabulary coordinates, including on the
+    // second shard. A stale high logit outside the list must be invisible.
+    packed.logits = b.make<float>(Vocab);
+    std::fill_n(packed.logits, Vocab, 99.f);
+    MaskDraft<<<(Vocab - Common) / 256, 256>>>(packed.logits);
+    RecentVocabulary<<<1, rows * 32>>>(packed, {}, list, {nullptr, layout, data}, true);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < Vocab; ++i) {
+        int j = i - Vocab / 2;
+        float expected = i < Common ? 99.f : j >= 0 && j < rows ? ref.logits[j] : -INFINITY;
+        expect(packed.logits[i] == expected, "sampled peer candidate or stale masked logit");
+    }
 }
 
 static void testCandidates() {

@@ -2,6 +2,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/block/block_reduce.cuh>
+#include <cub/block/block_radix_sort.cuh>
 #include <chrono>
 #include <cmath>
 
@@ -23,6 +24,57 @@ __device__ double uniform(uint64_t key) {
 __global__ void initIndices(int *indices) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     indices[i]=i;
+}
+
+// A tile below the first 32 maxima already has 32 tokens ahead of it,
+// including ties broken by token ID. Only sort the surviving tiles.
+constexpr int Keep = 32, Block = 256, TileItems = Keep * Keep;
+static_assert(Block * TileItems == Vocab);
+__global__ void tileMax(const float *src, float *maxima) {
+    using Max = cub::BlockReduce<float, Block>;
+    __shared__ Max::TempStorage tmp;
+    int base = blockIdx.y * Vocab;
+    const float *tile = src + base + blockIdx.x * TileItems;
+    float v = tile[threadIdx.x];
+    for (int i = Block; i < TileItems; i += Block) v = fmaxf(v, tile[i + threadIdx.x]);
+    float m = Max(tmp).Reduce(v, [] __device__ (float a, float b) { return fmaxf(a, b); });
+    if (!threadIdx.x) maxima[base + blockIdx.x] = m;
+}
+__global__ void pickTiles(const float *maxima, int *ids) {
+    using Sort = cub::BlockRadixSort<float, Block, 1, int>;
+    __shared__ Sort::TempStorage scratch;
+    int base = blockIdx.x * Vocab, t = threadIdx.x;
+    float keys[] = {maxima[base + t]};
+    int values[] = {t};
+    Sort(scratch).SortDescending(keys, values);
+    if (t < Keep) {
+        // Restore token order before the stable merge, even if two
+        // equal logits came from tiles with different maxima.
+        int rank = 0;
+        for (int i = 0; i < Keep; ++i) rank += __shfl_sync(0xffffffff, values[0], i) < values[0];
+        ids[base + rank] = values[0];
+    }
+}
+template<bool First>
+__global__ void tileTop(const float *src, const int *ids, float *dst, int *order) {
+    constexpr int Items = TileItems / Block;
+    using Sort = cub::BlockRadixSort<float, Block, Items, int>;
+    __shared__ typename Sort::TempStorage scratch;
+    int base = blockIdx.y * Vocab;
+    int first = (First ? ids[base + blockIdx.x] * TileItems : 0) + threadIdx.x * Items;
+    float keys[Items];
+    int values[Items];
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        keys[i] = src[base + first + i];
+        values[i] = First ? first + i : ids[base + first + i];
+    }
+    Sort(scratch).SortDescendingBlockedToStriped(keys, values);
+    if (threadIdx.x < Keep) {
+        int j = base + blockIdx.x * Keep + threadIdx.x;
+        dst[j] = keys[0];
+        order[j] = values[0];
+    }
 }
 
 // Split the vocabulary across CTAs. Reducing a full 262144-element
@@ -97,7 +149,8 @@ __device__ int locate(float x,float prefix,double key) {
 template<bool Residual>
 __global__ void selectMass(Distribution d,float *peaks,int *draws,uint64_t key) {
     int t=threadIdx.x,r=blockIdx.x,lane=r/d.width;
-    float2 part=d.parts[r*tiles+t];
+    int n=Residual ? Vocab : d.length(r);
+    float2 part=t*threads<n ? d.parts[r*tiles+t] : float2{-CUDART_INF_F,0.f};
     float peak=Residual ? 0.f : maximum(part.x);
     float tile=part.y;
     if(!Residual && tile>0.f) tile*=expf((part.x-peak)/d.cfg.t[lane]);
@@ -108,7 +161,6 @@ __global__ void selectMass(Distribution d,float *peaks,int *draws,uint64_t key) 
     ends[t]=prefix;
     __syncthreads();
     float mass=ends[tiles-1];
-    int n=Residual ? Vocab : d.length(r);
     float topP=!Residual && d.step<0?d.cfg.p[lane]:1.f;
     for(int pass=0;pass<2;++pass) {
         if(!pass && topP==1.f) continue;
@@ -143,11 +195,14 @@ __global__ void storeProbabilities(Distribution d) {
     int id=d.order?d.order[r*Vocab+i]:i;
     d.dst[row*Vocab+id]=i<c.count?d.weight(r,i,c.peak)*c.inverse:0.f;
 }
-void distribution(Distribution d,int rows,float *peaks,int *draws,uint64_t key,cudaStream_t s) {
-    dim3 grid(tiles,rows);
+void distribution(Distribution d,int rows,float *peaks,int *draws,uint64_t key,cudaStream_t s, bool small=false) {
+    dim3 grid(small ? 1 : tiles,rows);
     partial<<<grid,threads,0,s>>>(d);
     selectMass<false><<<rows,threads,0,s>>>(d,peaks,draws,key);
-    if(d.dst) storeProbabilities<<<grid,threads,0,s>>>(d);
+    if(d.dst) {
+        if (small) check(cudaMemsetAsync(d.dst,0,size_t(rows)*Vocab*sizeof(float),s));
+        storeProbabilities<<<grid,small ? Keep : threads,0,s>>>(d);
+    }
     check(cudaGetLastError());
 }
 }
@@ -175,19 +230,28 @@ void Sampler::init(Storage &gpu,int depth,int batch,uint64_t seed) {
 
 void Sampler::target(float *logits,const Sampling *params,int batch,int width,bool draw,cudaStream_t s) {
     SamplingRows cfg(params,batch);
-    bool sort=false;
-    for(int j=0;j<batch;++j) sort |= cfg.k[j]!=Vocab || cfg.p[j]<1;
+    bool sort=false, small=true;
+    for(int j=0;j<batch;++j) {
+        sort |= cfg.k[j]!=Vocab || cfg.p[j]<1;
+        small &= cfg.k[j]<=Keep;
+    }
     int rows=batch*width;
-    // A vocabulary is much larger than one CTA. Sort each row with
-    // the entire GPU and reuse the workspace in stream order.
-    if(sort) for(int row=0;row<rows;++row) {
+    if (small) {
+        // Reuse the tail of the preallocated sort planes as merge scratch.
+        auto *tmpKeys = sorted + TileItems;
+        auto *tmpIds = order + TileItems;
+        tileMax<<<dim3(Block,rows),Block,0,s>>>(logits,sorted);
+        pickTiles<<<rows,Block,0,s>>>(sorted,order);
+        tileTop<true><<<dim3(Keep,rows),Block,0,s>>>(logits,order,tmpKeys,tmpIds);
+        tileTop<false><<<dim3(1,rows),Block,0,s>>>(tmpKeys,tmpIds,sorted,order);
+    } else if(sort) for(int row=0;row<rows;++row) {
         size_t bytes=workspaceBytes;
         int offset=row*Vocab;
         check(cub::DeviceRadixSort::SortPairsDescending(workspace,bytes,logits+offset,sorted+offset,
                                                         indices,order+offset,Vocab,0,32,s));
     }
     distribution({sort?sorted:logits,sort?order:nullptr,draw?nullptr:p,parts,static_cast<Cut *>(cuts),
-                  cfg,width,0,-1},rows,nullptr,draw?out:nullptr,counter,s);
+                  cfg,width,0,-1},rows,nullptr,draw?out:nullptr,counter,s,small);
     counter+=rows;
 }
 
