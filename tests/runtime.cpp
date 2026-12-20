@@ -223,19 +223,29 @@ int main(int argc,char **argv) try {
     if(is("packed")) c.prefix=false;
     if(is("many")) c.batch=7;
     if(is("pipe")) { c.pipeline=1; c.mtp=0; }
-    if(is("tp") || is("nccl") || is("tp-elastic")) {c.tensor=1;c.backend=is("tp")?0:2;}
-    if(is("tp-cold")) { c.tensor=1; c.residentTokens=1024; c.prefillTokens=2048; }
+    const bool nccl=is("nccl") || is("tp-elastic") || is("tp-elastic-small");
+    const bool p2p=is("p2p-elastic") || is("p2p-elastic-small");
+    if(is("tp") || is("tp-cold") || nccl || p2p) c.tensor=1;
+    if(nccl || p2p) c.backend=nccl?2:1;
+    if(is("tp-cold")) { c.residentTokens=1024; c.prefillTokens=2048; }
     if(is("hybrid")) { c.slots=160;c.residentTokens=64; }
-    if(is("elastic") || is("tp-elastic")) {
-        c.budget=(is("elastic")?59184ull:35512ull)<<20;
+    if(is("elastic") || is("tp-elastic") || is("p2p-elastic")) {
+        // Force a 512-slot transition even with whole experts on P2P.
+        // SM7x has extra FP16 conversion scratch. The SM75 TP head
+        // is compressed, so that configuration already has room.
+        size_t mib=is("elastic")?59184:29256;
+#ifdef FASTNANO_SM7X
+        if(is("elastic") || FASTNANO_SM7X==70) mib+=64;
+#endif
+        c.budget=mib<<20;
         c.maxTokens=13312;
         c.prefixBytes=256ull<<20; // must fit the long prefix to recycle it
     }
     // Even when 512 experts cannot fit, KV must be able to reclaim
     // borrowed slots and restore them after the last request releases.
-    const bool partial=is("elastic-small") || is("tp-elastic-small");
+    const bool partial=is("elastic-small") || is("tp-elastic-small") || is("p2p-elastic-small");
     if(partial) {
-        if(is("tp-elastic-small")) {c.tensor=1;c.backend=2;}
+        c.budget=22ull<<30;
         c.prefixBytes=128ull<<20;
     }
     if(is("cold")) c.residentTokens=128;
@@ -356,9 +366,9 @@ int main(int argc,char **argv) try {
         }
         puts("PASS prompt boundaries");
     }
-    if(c.budget || partial) {
+    if(c.budget) {
         expect(x.elastic && (partial ? x.slots<512 : x.slots==512) && x.slots>x.baseSlots,"elastic plan");
-        int n=partial?c.maxTokens-64:c.maxTokens-(c.tensor>=0?1428:2856)+1;
+        int n=partial?c.maxTokens-64:c.maxTokens-2856+1;
         int token=step(m,0,prompt.data(),n,true);
         printf("after prefill %lu slots",stats(m).slots);
         expect(stats(m).slots==x.baseSlots,"shrink");

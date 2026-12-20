@@ -20,6 +20,8 @@ MODEL=/data/NemoChonk-Nano-95B-A7B-Preview
 
 目录下需要 `params.json`、`tekken.json` 和 `consolidated-00001-of-00004.safetensors` 到 `consolidated-00004-of-00004.safetensors`。模型文件不随项目分发。开发时可以用 `--ids` 打印带模板的输入 token，不加载模型。默认模板强度是 `--effort low`，另有 `high`、`max`。思考部分计入生成长度。
 
+单次构建只针对一个架构。SM70 用支持 Volta 的 CUDA 12.9 和 `-DFASTNANO_ARCH=70`，SM80、86、89 分别填 `80`、`86`、`89`。SM70 的 MoE 分组计算用 FP32 累加，SM75 会检查激活值在转换后能否精确表示，必要时逐行回退。
+
 双 RTX 2080 Ti 可用 CUDA 12.8 和 `-DFASTNANO_ARCH=75` 单独编译。`--tp 1` 表示将设备 1 作为主卡 0 的并行伙伴。
 
 ### 常驻服务
@@ -96,12 +98,12 @@ curl -s http://127.0.0.1:8000/v1/responses \
 | `--host-mib` | 所有槽的冷 KV 预算。主存专家、快照和 HTTP 缓冲区单独计费。 |
 | `--slots 512` | 专家槽上限，最少 10。单副本混推无法借到全驻留时，仅为显存基础槽以外的专家分配主存。借页可到 512 槽时保留完整的 44.625 GiB 主存表，用于恢复原始槽号。多个独立副本共享仍需换页的整层专家。需要足够的可锁页主存。 |
 | `--budget-mib 0` | 正数限制每张卡的规划预算，预算内扣除固定权重、工作区和至少 1 GiB 余量。物理空闲显存还要覆盖通信和按图数量估算的开销。视觉单独分配。驱动、图、第三方库等可能导致进程总占用高于数字。 |
-| `--prefill 4096` | 每路分块上限，64 至 4096 的 64 倍数。单卡全驻留默认分块下，按显存余量为合批预留最多 16384 行工作区。显式规划预算或手动减少专家容量时沿用 64 行分块。SM120 系列在满足容量和形状条件时自动使用 MXFP8 稠密投影。 |
+| `--prefill 4096` | 每路分块上限，64 至 4096 的 64 倍数。单卡全驻留默认分块下，按显存余量为合批预留最多 16384 行工作区。显存受限时优先保住可达到的全驻留状态和 MTP 验证宽度，再选择尽可能大的分块。手动减少专家容量或设置预算的分层推理使用 64 行分块。分块和投影形状变化可能改变浮点舍入及生成结果。SM120 系列在满足容量和形状条件时自动使用 MXFP8 稠密投影。 |
 | `--prefix` / `--no-prefix` | 服务默认开启，CLI 默认关闭。每槽保留一次 64 token 对齐的状态快照。MTP 还核对下一 token。 |
 | `--records 8 --prefix-mib 512` | 服务默认的跨槽主存 LRU 快照上限。任一为 0 仅保留槽内快照。重复请求的命中量见用量中的 `cached_tokens`。不同副本独立。每阶段预算不超过 512 MiB 时优先使用页锁定主存，申请失败或超过该值时使用普通主存。 |
 | `--mtp 0` | 支持 1 至 3 步。每轮先起草，再验证和回滚。采样按 min(1,p/q) 接受，首次拒绝后按正残差补采。 |
 | `--draft-min-p 0` | 0 固定步数，正值按置信度截短，`auto` 根据并发、接受和耗时调整，可切回普通合批。单卡或双卡 P2P 的贪心生成可先试 `--mtp 3 --draft-min-p auto`。 |
-| `--tp-backend auto` | 双向可访问时走 P2P，否则走 NCCL。可强制 `p2p` 或 `nccl`。词表头按行分片。专家通常按矩阵行切分。SM75 双卡 P2P 且副卡空间足够时还会分摊部分稠密投影，固定缓存满足条件时按完整专家分配到两卡。 |
+| `--tp-backend auto` | 双向可访问时走 P2P，否则走 NCCL。可强制 `p2p` 或 `nccl`。词表头按行分片。每个专家的两次投影在同一卡上执行，两卡按各自剩余显存分配完整专家。借用的 KV 页始终留在主卡。SM75 双卡 P2P 且副卡空间足够时还会分摊部分稠密投影。 |
 | `--pipeline` / `--replicas` | 分层按 20 + 20 块执行，与 TP、MTP 互斥。多副本使用独立进程和 SO_REUSEPORT，每个副本各有 `--batch` 个槽，不能与 TP 或分层组合。 |
 
 **动态 MTP** 在单卡和双向 P2P 的 TP 贪心请求上，只为草稿计算前 32768 个词和该请求最近 4096 个 token 中的其他词。目标模型仍在完整的 262144 词上验证。罕见词较多时接受率可能下降。固定宽度、正阈值、采样和 NCCL 仍使用完整草稿词表。动态模式会按单路或合批的实际耗时选择普通解码或推测解码。
@@ -128,13 +130,13 @@ ninja -C build-dev -j8 fastnano
 ninja -C build -j8
 ctest --test-dir build --output-on-failure
 # 实权重测试，双卡变体需要能看到设备 0 和 1
-for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic; do
+for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic p2p-elastic; do
   ./build/test_runtime "$MODEL" "$mode" || break
   ./build/test_device "$MODEL" "$mode" || break
 done
 ```
 
-`test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。`elastic` 和 `tp-elastic` 使用 72 GB 卡的预算来验证跨过 512 槽边界。22 GiB 卡可用 `elastic-small` 和 `tp-elastic-small` 验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
+`test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
 
 - [C++ 接口和源码导读](docs/development.md)
 - [授权与来源](NOTICE)

@@ -409,9 +409,9 @@ static void testExpert() {
 // Mirror both launch widths used by the cache. The tile is updated in
 // place, including duplicates and cache hits that must not be evicted.
 template<int Threads, int Queries>
-__global__ void resolve(fastnano::cuda::ExpertCacheView v, int *routes, int *out) {
+__global__ void resolve(fastnano::cuda::ExpertCacheView v, int *routes, int *out, int count = Queries) {
     fastnano::cuda::expert_cache_detail::LruEnsureBlock<Threads, Queries>(
-        v, routes, Queries, out, out + Experts, out + 2 * Experts);
+        v, routes, count, out, out + Experts, out + 2 * Experts);
 }
 
 static void testExpertLRU() {
@@ -439,6 +439,65 @@ static void testExpertLRU() {
     expect(out[2 * Experts] == Experts - Selected, "LRU elastic expansion");
     for (int i = 0; i < Experts; ++i)
         expect(unsigned(routes[i]) < Experts && slots[routes[i]] == i && keys[i] == routes[i], "LRU mapping");
+}
+
+static void testPlacement() {
+    for (int slots : {Selected, 73, 347, Experts - 1, Experts}) {
+        for (int local : {0, 1, slots / 2, slots - 1, slots}) {
+            Placement p{local, slots, slots + 9, 37};
+            int here = 0, peer = 0;
+            for (int i = 0; i < slots; ++i) {
+                int id = p.locate(i);
+                if (id < 0) expect(~id == peer++, "contiguous peer expert records");
+                else expect(id == here++, "contiguous local expert records");
+            }
+            expect(here == local && peer == slots - local, "expert placement split");
+            for (int i = slots; i < Experts; ++i)
+                expect(p.locate(i) == p.firstLoan + (i - slots) * p.stride, "local interleaved loan");
+        }
+    }
+}
+
+static void testHybridRoutes() {
+    Buffers b;
+    constexpr int rows = 4096 * Selected, slots = 73, unique = 215;
+    Work w{};
+    w.routes = b.make<int>(rows);
+    w.order = b.make<int>(rows);
+    w.jobs = b.make<Job>(maxJobs(rows));
+    w.numJobs = b.make<int>(1);
+    w.sorted = b.make<int>(3 * Experts);
+    auto *keys = b.make<int>(Experts), *ids = b.make<int>(slots);
+    auto *age = b.make<unsigned long long>(slots + 3);
+    auto *out = b.make<int>(2 * Experts + 1);
+    std::fill_n(keys, Experts, -1);
+    std::fill_n(age, slots + 3, 0);
+    for (int i = 0; i < slots; ++i) keys[ids[i] = 2 * i] = i;
+    fastnano::cuda::ExpertCacheView view{keys, ids, age, age + slots, age + slots + 1, age + slots + 2, slots};
+    // One very long expert plus small tails, hits and unused padding.
+    for (int i = 0; i < rows; ++i) w.routes[i] = i < unique ? i : 1;
+    SortRoutes<<<1, Experts>>>(w, rows, keys, view.hitCount);
+    std::vector<int> seen(rows);
+    for (int start = 0; start < Experts; start += slots) {
+        int n = std::min(slots, Experts - start);
+        resolve<256, Experts><<<1, 256>>>(view, w.sorted + start, out, n);
+        GroupRoutes<<<1, Experts>>>(w.sorted + start, n, w.jobs, w.numJobs);
+        check(cudaDeviceSynchronize());
+        expect(*w.numJobs <= maxJobs(rows, n), "hybrid job overflow");
+        for (int j = 0; j < *w.numJobs; ++j) {
+            Job job = w.jobs[j];
+            expect(unsigned(job.expert) < slots && job.count > 0 && job.count <= TensorGroup &&
+                   job.first >= 0 && job.first + job.count <= rows, "invalid hybrid tile");
+            for (int i = 0; i < job.count; ++i) {
+                int route = w.order[job.first + i];
+                expect(unsigned(route) < rows && w.routes[route] == ids[job.expert] && !seen[route]++,
+                       "wrong expert or duplicate hybrid route");
+            }
+        }
+    }
+    expect(std::count(seen.begin(), seen.end(), 1) == rows, "missing hybrid route");
+    expect(*view.missCount == unique - slots && *view.hitCount + *view.missCount == rows,
+           "hybrid duplicate and padding accounting");
 }
 
 static void testJobCapacity() {
@@ -522,10 +581,26 @@ static void testGrouped(bool direct) {
         }
     }
 #if FASTNANO_SM7X == 75
-    // The accelerated P2P path converts the routed activations in place.
-    // Check the packed result against the unmodified BF16 rows above.
+    // Exercise the single-GPU exact fallback with mixed and partial
+    // tiles, including a scale that cannot use the half fast path.
     std::vector<BF> reference(w.expertDown, w.expertDown + routes * Latent);
+    for (int i = 0; i < routes; i += 3) w.expertUp[i * ExpertDim + 17] = BF(0x1p-40f);
+    auto &scale = l.expert(0).s2[0];
+    auto savedScale = scale;
+    scale = 132;
+    TensorExpert<false><<<dim3(Latent / TensorColumns, maxJobs(routes)), 128>>>(w, l);
+    check(cudaDeviceSynchronize());
+    std::vector<BF> exact(w.expertDown, w.expertDown + routes * Latent);
     w.corrections = b.make<short>(routes * FixStride);
+    IndexTiny<<<maxJobs(routes), 256>>>(w, true);
+    TensorExpert<false><<<dim3(Latent / TensorColumns, maxJobs(routes)), 128>>>(w, l);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < routes; i += 3)
+        expect(w.corrections[i * FixStride] < 0, "inexact W2 input preserved");
+    for (int i = 0; i < routes * Latent; ++i)
+        expect(float(w.expertDown[i]) == float(exact[i]), "packed W2 fallback");
+    scale = savedScale;
+    // P2P uses the correction list instead. Rebuild W1 from the original input.
     PackLatent<<<n, Latent / 8>>>(w);
     TensorExpert<true><<<dim3(ExpertDim / TensorColumns, maxJobs(routes)), 128>>>(w, l);
     IndexTiny<<<maxJobs(routes), 256>>>(w);
@@ -712,6 +787,8 @@ int main() try {
     testRouterAndCache();
     testExpert();
     testExpertLRU();
+    testPlacement();
+    testHybridRoutes();
     testJobCapacity();
     testGrouped(false);
     testGrouped(true);
