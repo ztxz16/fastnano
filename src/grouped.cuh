@@ -4,7 +4,12 @@
 namespace fastnano {
 
 // W1 and W2 share the same route tiles. Tails have no padding reads.
+#if FASTNANO_SM7X == 75
+// Reuse a decoded MXFP4 fragment across six groups of eight routes.
+constexpr int TensorGroup = 48;
+#else
 constexpr int TensorGroup = 32;
+#endif
 struct Job {
     // Offset into the route permutation, valid on both TP ranks.
     int expert, count, first;
@@ -359,7 +364,7 @@ __global__ void PackLatent(Work w) {
 }
 
 #if __CUDA_ARCH__ == 750
-// Turing m16n8k8: one warp computes 16 output channels and up to 32 routes.
+// Turing m16n8k8: one warp computes 16 output channels for a route tile.
 __device__ __forceinline__ unsigned e2half(unsigned q, int e) {
     unsigned mag = __byte_perm(0x3e3c3800u, 0x46444240u, q & 0x77u);
     unsigned xy = __byte_perm(0u, mag, 0x5040) | ((q & 8) << 12) | ((q & 128) << 24);
@@ -564,8 +569,10 @@ __device__ __forceinline__ void expertTile75(Work w, const Expert &rec, const Jo
         expertMma<Up, 1, Packed>(w, rec, job);
     else if (job.count <= 16)
         expertMma<Up, 2, Packed>(w, rec, job);
-    else
+    else if (job.count <= 32)
         expertMma<Up, 4, Packed>(w, rec, job);
+    else
+        expertMma<Up, TensorGroup / 8, Packed>(w, rec, job);
 }
 #endif
 #endif

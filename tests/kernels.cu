@@ -3,6 +3,9 @@
 #include "batch.cuh"
 #include "grouped.cuh"
 #include "lru.cuh"
+#ifdef FASTNANO_SM7X
+#include "sm75.cuh"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -14,9 +17,11 @@
 
 using namespace fastnano;
 
+#ifndef FASTNANO_SM7X
 static void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
+#endif
 
 static void expect(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
@@ -32,6 +37,44 @@ struct Buffers {
     }
     ~Buffers() { for (auto p : blocks) cudaFree(p); }
 };
+
+#ifdef FASTNANO_SM7X
+namespace {
+constexpr int M = 1040, N = 133, Width = 512, Pitch = Width + 16;
+
+__global__ void checkRepair(const BF *w, const BF *x, const float *c, int *errors) {
+    int i = rowId(), j = blockIdx.y;
+    float ref = dot<Width>(w + i * Width, x + j * Pitch);
+    if (i % 13 && j % 2) ref = -123.f;
+    if (!(threadIdx.x & 31) && c[j * M + i] != ref) atomicAdd(errors, 1);
+}
+
+static void testRepair() {
+    Buffers b;
+    auto w = b.make<BF>(M * Width), x = b.make<BF>(N * Pitch);
+    auto c = b.make<float>(M * N);
+    auto mask = b.make<unsigned>((M + 31) / 32 + (N + 31) / 32);
+    auto tokens = mask + (M + 31) / 32;
+    auto rows = b.make<unsigned>(M + 1), cols = b.make<unsigned>(N + 1);
+    auto errors = b.make<int>(1);
+    *errors = 0;
+    std::fill(mask, tokens + (N + 31) / 32, 0u);
+    std::fill_n(c, M * N, -123.f);
+    std::mt19937 rng(138);
+    for (int i = 0; i < M * Width; ++i) w[i] = BF(float(int(rng() % 4096) - 2048) / 511);
+    for (int j = 0; j < N * Pitch; ++j) x[j] = BF(float(int(rng() % 4096) - 2048) / 997);
+    // Cross the 1024-row scan boundary and the last partial tile on
+    // both axes. Untouched elements must retain the original GEMM value.
+    for (int i = 0; i < M; i += 13) mask[i >> 5] |= 1u << (i & 31);
+    for (int j = 0; j < N; j += 2) tokens[j >> 5] |= 1u << (j & 31);
+    ListExceptions<<<1, 64>>>(mask, tokens, M, N, rows, cols);
+    RepairProjection<<<11, 128>>>(c, M, N, mask, rows, cols, w, x, Width, Pitch);
+    checkRepair<<<dim3(M / 4, N), 128>>>(w, x, c, errors);
+    check(cudaDeviceSynchronize());
+    expect(!*errors && *rows == 80 && *cols == 67, "BF16 projection repair changed exact dot products");
+}
+} // namespace
+#endif
 
 // Exhaust BF16 bit patterns at representative scales. Probe both sides of
 // every E4M3 half-way point in FP32 as well as exact ties and signed zero.
@@ -262,7 +305,7 @@ static void testPrefillAttention() {
         else IndexScores<<<dim3(5, 1, n), 128>>>(w, l.index, 0);
         SelectPositions<<<dim3(1, 1, n), 256>>>(w);
 #ifdef FASTNANO_SM7X
-        if (tensor) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, n), Head>>>(w, l, 0);
+        if (tensor) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, n), SharedThreads>>>(w, l, 0);
 #else
         if (tensor) PrefillAttention<<<dim3(Splits, 1, n), 128>>>(w, l, 0);
 #endif
@@ -900,6 +943,7 @@ int main() try {
     testSelection();
     testParallelSelection();
 #ifdef FASTNANO_SM7X
+    testRepair();
     testPackedIndex();
 #endif
 #if FASTNANO_SM7X == 75

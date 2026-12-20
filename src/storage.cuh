@@ -31,6 +31,40 @@ public:
     ~DeviceGuard() { cudaSetDevice(original); }
 };
 
+struct SideStream {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready = nullptr, done = nullptr;
+
+    SideStream() = default;
+    SideStream(const SideStream &) = delete;
+    SideStream &operator=(const SideStream &) = delete;
+    // TP transfer streams share the owning rank's ready event.
+    void initTransfer() {
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+    }
+    void init() {
+        initTransfer();
+        check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    }
+    template<class Fn>
+    void fork(cudaStream_t s, Fn submit) {
+        check(cudaEventRecord(ready, s));
+        check(cudaStreamWaitEvent(stream, ready));
+        submit(stream);
+        check(cudaEventRecord(done, stream));
+    }
+    void join(cudaStream_t s) const { check(cudaStreamWaitEvent(s, done)); }
+    void close() {
+        if (stream) cudaStreamDestroy(stream);
+        if (ready) cudaEventDestroy(ready);
+        if (done) cudaEventDestroy(done);
+        stream = nullptr;
+        ready = done = nullptr;
+    }
+    ~SideStream() { close(); }
+};
+
 struct Storage {
     std::vector<void *> allocations;
     std::vector<std::unique_ptr<cuda::MappedHostBuffer>> mapped;

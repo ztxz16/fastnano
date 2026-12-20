@@ -48,30 +48,6 @@ __global__ void Router(Work w, Layer l) {
     route(w.row(blockIdx.x), l.routerBias);
 }
 
-struct SideStream {
-    cudaStream_t stream = nullptr;
-    cudaEvent_t ready = nullptr, done = nullptr;
-
-    void init() {
-        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
-        check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-    }
-    template<class Fn>
-    void fork(cudaStream_t s, Fn submit) {
-        check(cudaEventRecord(ready, s));
-        check(cudaStreamWaitEvent(stream, ready));
-        submit(stream);
-        check(cudaEventRecord(done, stream));
-    }
-    void join(cudaStream_t s) { check(cudaStreamWaitEvent(s, done)); }
-    ~SideStream() {
-        if (stream) cudaStreamDestroy(stream);
-        if (ready) cudaEventDestroy(ready);
-        if (done) cudaEventDestroy(done);
-    }
-};
-
 struct Blas {
 #ifdef FASTNANO_SM7X
     MatrixEngine engine;
@@ -353,6 +329,59 @@ struct IndexPipeline {
     }
 };
 
+// The peer finishes whole causal queries while the owner works on later
+// rows. Only copy the prefix visible to the peer's last query.
+__global__ void PullAttention(BF *kv, BF *index, const __grid_constant__ Layer src, int limit) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = i / (CacheRow / 8), col = i % (CacheRow / 8) * 8;
+    if (row < limit) {
+        auto from = col < 2 * Head ? src.kvRow(row) + col : src.index + row * Index + col - 2 * Head;
+        auto to = col < 2 * Head ? kv + (limit - 1 - row) * 2 * Head + col : index + row * Index + col - 2 * Head;
+        *reinterpret_cast<Vec8 *>(to) = *reinterpret_cast<const Vec8 *>(from);
+    }
+}
+
+inline int peerAttention(TensorParallel &tp, Work w, Layer l, int n, int end, cudaStream_t s) {
+    // The first Top queries have a triangular work distribution. With
+    // a full prefix both sides process the same number of keys per row.
+    int dense = std::clamp(Top - (end - n), 0, n);
+    int rows = (n / 2 + dense / 8) / ProjectionRows * ProjectionRows;
+    int limit = end - n + rows;
+    // Reuse the idle peer expert and GEMM planes. The routing permutation
+    // and latent are still in use by the expert phase after the mixer.
+    size_t need = size_t(rows) * (GDP + Top * 2) + size_t(limit) * CacheRow + 8;
+    if (need > size_t(tp.scratchRows) * Selected * ExpertDim) return 0;
+    static_assert(ProjectionRows * AttnHeads * Splits * (Head + 2) <= MatrixEngine::Elements);
+    static_assert(ProjectionRows * SplitIndexRows <= MatrixEngine::Out);
+    Work q = w;
+    q.projected = tp.work.expertUp;
+    q.indices = reinterpret_cast<int *>(q.projected + rows * GDP);
+    BF *kv = reinterpret_cast<BF *>(q.indices + rows * Top);
+    BF *index = kv + limit * 2 * Head;
+    q.position = reinterpret_cast<int *>(index + limit * Index);
+    q.capacity = limit;
+    q.parts = reinterpret_cast<float *>(tp.peerGemm.a);
+    q.scores = reinterpret_cast<unsigned *>(tp.peerGemm.c);
+    tp.fork(s, [&] {
+        auto stream = tp.stream;
+        PullTile<<<1, 1, 0, stream>>>(q.position, w.position, 1, 1);
+        int vectors = limit * (CacheRow / 8);
+        PullAttention<<<(vectors + 127) / 128, 128, 0, stream>>>(kv, index, l, limit);
+        check(cudaMemcpy2DAsync(q.projected, GDP * sizeof(BF), w.projected, GDP * sizeof(BF),
+                                Sparse * sizeof(BF), rows, cudaMemcpyDeviceToDevice, stream));
+        l.kv = kv + (limit - 1) * 2 * Head;
+        l.kvStride = 2 * Head;
+        l.hot = limit;
+        for (int i = 0; i < rows; i += ProjectionRows) {
+            if (end - n + i + ProjectionRows > Top)
+                IndexPipeline::score<GDP>(q, index, limit, i, ProjectionRows, stream);
+            SharedAttention<8><<<dim3(Splits, AttnHeads / 8, ProjectionRows), SharedThreads, 0, stream>>>(q, l, i);
+            AttentionMerge<<<dim3(AttnHeads, 1, ProjectionRows), Head, 0, stream>>>(q, i);
+        }
+    });
+    return rows;
+}
+
 #endif
 
 inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bool prefill = false,
@@ -362,10 +391,6 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
     SparseCache<<<dim3(10, 1, n), Experts, 0, s>>>(w, l, lanes);
 #if FASTNANO_SM7X == 75
     IndexPipeline pipe;
-    bool peerIndex = prefill && pipe.init(tp, w, l, n, maxPosition, s);
-    if (peerIndex) pipe.submit(w, 0, n);
-#else
-    constexpr bool peerIndex = false;
 #endif
     int *table = nullptr;
     int slots = 0;
@@ -403,6 +428,15 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
             stage = false;
         }
     }
+    int first = 0;
+#if FASTNANO_SM7X == 75
+    if (prefill && tp && tp->splitDense && n >= 1024 && maxPosition <= SplitIndexRows && !stage && !table)
+        first = peerAttention(*tp, w, l, n, maxPosition, s);
+    bool peerIndex = !first && prefill && pipe.init(tp, w, l, n, maxPosition, s);
+    if (peerIndex) pipe.submit(w, 0, n);
+#else
+    constexpr bool peerIndex = false;
+#endif
     int group = ProjectionRows;
     const bool parallel = maxPosition > (prefill ? SplitIndexRows : ParallelSelectionMin);
     if (!peerIndex && !parallel && prefill && maxPosition > Top && n > ProjectionRows) {
@@ -412,7 +446,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
             group = std::min(8, tiles) * ProjectionRows;
         }
     }
-    for (int start = 0; start < n; start += ProjectionRows) {
+    for (int start = first; start < n; start += ProjectionRows) {
         int count = std::min(n - start, ProjectionRows);
 #if FASTNANO_SM7X == 75
         if (peerIndex) {
@@ -423,7 +457,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
             if (start + count < n) pipe.submit(w, start + count, n);
         } else
 #endif
-        if (maxPosition > Top && start % group == 0) {
+        if (maxPosition > Top && (start - first) % group == 0) {
             int span = std::min(n - start, group);
 #ifdef FASTNANO_SM7X
             int width = lanes.width ? lanes.width : span;
@@ -461,7 +495,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
             int rows = std::min(step, count - i);
             if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, shared);
 #ifdef FASTNANO_SM7X
-            if (prefill) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, rows), Head, 0, s>>>(w, rowsLayer, start + i);
+            if (prefill) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, rows), SharedThreads, 0, s>>>(w, rowsLayer, start + i);
 #else
             if (prefill) PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, rowsLayer, start + i);
 #endif
@@ -469,6 +503,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
         }
         AttentionMerge<<<dim3(AttnHeads, 1, count), Head, 0, s>>>(w, start, lanes);
     }
+    if (first) tp->join(s);
 }
 
 struct PrefillBatch {

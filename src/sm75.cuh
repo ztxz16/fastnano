@@ -5,6 +5,7 @@
 #include <cublas_v2.h>
 #include <map>
 #include <tuple>
+#include <type_traits>
 
 namespace fastnano {
 
@@ -32,78 +33,97 @@ __global__ void EncodeHalf(const BF *src, int pitch, half *dst, int k, unsigned 
     if (miss) atomicOr(bad + (row >> 5), 1u << (row & 31));
 }
 
-// Fast case writes a full warp of columns. On range exceptions, tile a
-// handful of affected outputs over the same K slice, preserving both the
-// lane-wise FMA order and the final warp reduction of the BF16 reference.
-template <class T>
-__global__ void FromFloat(const float *src, int m, T *dst, int ld, const unsigned *badW, const unsigned *badX,
-                          const BF *w, const BF *x, int k, int pitch, int cols) {
-    constexpr int N = 4;
-    int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * N;
-    if ((i & ~31) >= m) return;
+// Compact the two range masks entirely on device. Each warp emits the
+// count followed by the exceptional indices in increasing order.
+__global__ void ListExceptions(const unsigned *badW, const unsigned *badX, int m, int n,
+                               unsigned *rows, unsigned *cols) {
     int lane = threadIdx.x & 31;
-    unsigned mask = badW[i >> 5];
-    unsigned bad = (badX[j >> 5] >> (j & 31)) & 15u;
+    bool weight = threadIdx.x < 32;
+    const unsigned *mask = weight ? badW : badX;
+    unsigned *list = weight ? rows : cols;
+    int size = weight ? m : n, total = 0;
+    for (int base = 0; base < size; base += 1024) {
+        int i = base + lane * 32;
+        unsigned bits = i < size ? mask[i >> 5] : 0;
+        int pos = __popc(bits);
 #pragma unroll
-    for (int b = 0; b < N; ++b) {
-        if (j + b < cols && i < m && !(mask & (1u << lane)) && !(bad & (1u << b)))
-            dst[(j + b) * ld + i] = T(src[(j + b) * m + i]);
+        for (int offset = 1; offset < 32; offset *= 2) {
+            int prev = __shfl_up_sync(~0u, pos, offset);
+            if (lane >= offset) pos += prev;
+        }
+        int end = total + pos + 1;
+        total += __shfl_sync(~0u, pos, 31);
+        for (; bits; bits &= bits - 1) list[end - __popc(bits)] = i + __ffs(bits) - 1;
     }
-    if (mask) {
-        while (mask) {
-            int row = (i & ~31) + __ffs(mask) - 1;
-            float sum[N] = {};
-            for (int a = lane * 8; a < k; a += 256) {
-                Vec8 u = *reinterpret_cast<const Vec8 *>(w + row * k + a);
+    if (!lane) *list = total;
+}
+
+// One warp recomputes 4 exceptional vectors against 8 consecutive ones.
+// Preserve dot()'s exact lane-wise FMA order and reduction. The row pass
+// owns intersections, so each GEMM result is overwritten at most once.
+__global__ void RepairProjection(float *src, int m, int n, const unsigned *badW,
+                                 const unsigned *rows, const unsigned *cols,
+                                 const BF *w, const BF *x, int k, int pitch) {
+    constexpr int N = 4, M = 8;
+    int lane = threadIdx.x & 31;
+    int nr = *rows, nc = *cols;
+    int nx = (n + M - 1) / M, nw = (m + M - 1) / M;
+    int rowJobs = (nr + N - 1) / N * nx;
+    int jobs = rowJobs + (nc + N - 1) / N * nw;
+    for (int job = (blockIdx.x * blockDim.x + threadIdx.x) / 32; job < jobs; job += gridDim.x * blockDim.x / 32) {
+        bool weight = job < rowJobs;
+        int count = weight ? nr : nc, width = weight ? nx : nw;
+        int tile = weight ? job : job - rowJobs;
+        // Bound the set of exceptional vectors competing for L2.
+        int groups = (count + N - 1) / N;
+        int first = tile / (16 * width) * 16;
+        int span = min(16, groups - first);
+        int inner = tile - first * width;
+        int start = inner / span * M;
+        int group = first + inner % span;
+
+        int limit = weight ? n : m;
+        const BF *a = weight ? w : x, *b = weight ? x : w;
+        int lda = weight ? k : pitch, ldb = weight ? pitch : k;
+        int idx[N];
 #pragma unroll
-                for (int b = 0; b < N; ++b) {
-                    Vec8 v = *reinterpret_cast<const Vec8 *>(x + min(cols - 1, j + b) * pitch + a);
+        for (int r = 0; r < N; ++r) idx[r] = (weight ? rows : cols)[min(group * N + r + 1, count)];
+        float sum[N][M] = {};
+        for (int z = lane * 8; z < k; z += 256) {
+            Vec8 u[N];
 #pragma unroll
-                    for (int p = 0; p < 8; ++p) sum[b] = fmaf(float(u.a[p]), float(v.a[p]), sum[b]);
+            for (int r = 0; r < N; ++r) u[r] = *reinterpret_cast<const Vec8 *>(a + idx[r] * lda + z);
+#pragma unroll
+            for (int i = 0; i < M; ++i) {
+                Vec8 v = *reinterpret_cast<const Vec8 *>(b + min(limit - 1, start + i) * ldb + z);
+#pragma unroll
+                for (int r = 0; r < N; ++r) {
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) sum[r][i] = fmaf(float(u[r].a[p]), float(v.a[p]), sum[r][i]);
                 }
             }
+        }
+        unsigned skip = weight ? 0 : badW[start >> 5];
 #pragma unroll
-            for (int b = 0; b < N; ++b) {
-                float value = warpSum(sum[b]);
-                if (!lane && j + b < cols) dst[(j + b) * ld + row] = T(value);
+        for (int i = 0; i < M; ++i) {
+#pragma unroll
+            for (int r = 0; r < N; ++r) {
+                float s = warpSum(sum[r][i]);
+                int v = start + i;
+                if (!lane && v < limit && group * N + r < count && !(skip & (1u << (v & 31))))
+                    src[weight ? v * m + idx[r] : idx[r] * m + v] = s;
             }
-            mask &= mask - 1;
         }
     }
-    // Reuse weight vectors across exceptional token rows. Accumulate
-    // the same eight products per lane as the scalar reference.
-    while (bad) {
-        int col = j + __ffs(bad) - 1;
-        if (col >= cols) break;
-        bad &= bad - 1;
-        int other = bad ? j + __ffs(bad) - 1 : cols;
-        if (other < cols) bad &= bad - 1;
-        for (int row = (i & ~31); row < min((i & ~31) + 32, m); row += 8) {
-            float sum[2][8] = {};
-            for (int a = lane * 8; a < k; a += 256) {
-                Vec8 v = *reinterpret_cast<const Vec8 *>(x + col * pitch + a);
-                Vec8 t = *reinterpret_cast<const Vec8 *>(x + min(other, cols - 1) * pitch + a);
+}
+
+template <class T>
+__global__ void FromFloat(const float *src, int m, T *dst, int ld, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y * 4;
 #pragma unroll
-                for (int b = 0; b < 8; ++b) {
-                    Vec8 u = *reinterpret_cast<const Vec8 *>(w + (row + b) * k + a);
-#pragma unroll
-                    for (int p = 0; p < 8; ++p) {
-                        sum[0][b] = fmaf(float(u.a[p]), float(v.a[p]), sum[0][b]);
-                        if (other < cols) sum[1][b] = fmaf(float(u.a[p]), float(t.a[p]), sum[1][b]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                float value = warpSum(sum[0][b]);
-                if (!lane) dst[col * ld + row + b] = T(value);
-                if (other < cols) {
-                    float value = warpSum(sum[1][b]);
-                    if (!lane) dst[other * ld + row + b] = T(value);
-                }
-            }
-        }
-    }
+    for (int b = 0; b < 4; ++b)
+        if (i < m && j + b < n) dst[(j + b) * ld + i] = T(src[(j + b) * m + i]);
 }
 
 // SM7x: reuse converted BF16 values across both output channels and tokens.
@@ -235,8 +255,9 @@ struct MatrixEngine {
         check(status);
     }
 
-    template <class T>
-    void run(int n, int m, int k, const BF *weights, const BF *x, int pitch, T *dst, int ld, bool planning = false) {
+    template <class T, class Flush = std::nullptr_t>
+    void run(int n, int m, int k, const BF *weights, const BF *x, int pitch, T *dst, int ld, bool planning = false,
+             Flush flush = nullptr) {
         for (int j = 0; j < n;) {
             int cols = std::min(std::min(n - j, MaxCols), (Elements / k) / 128 * 128);
             int padded = planColumns(cols);
@@ -253,8 +274,17 @@ struct MatrixEngine {
                 }
                 gemm(rows, padded, k, planning);
                 if (planning) continue;
+                // Only the encoded activations survive across row tiles.
+                // Borrow the spent weight plane until the next EncodeHalf.
+                static_assert((MaxRows + MaxCols + 2) * sizeof(unsigned) <= Elements * sizeof(half));
+                auto rowList = reinterpret_cast<unsigned *>(a);
+                auto colList = rowList + MaxRows + 1;
+                ListExceptions<<<1, 64, 0, stream>>>(bad, bad + RowWords, rows, cols, rowList, colList);
+                RepairProjection<<<768, 128, 0, stream>>>(
+                    c, rows, cols, bad, rowList, colList, weights + i * k, x + j * pitch, k, pitch);
                 FromFloat<<<dim3((rows + 127) / 128, (cols + 3) / 4), 128, 0, stream>>>(
-                    c, rows, dst + j * ld + i, ld, bad, bad + RowWords, weights + i * k, x + j * pitch, k, pitch, cols);
+                    c, rows, dst + j * ld + i, ld, cols);
+                if constexpr (!std::is_same_v<Flush, std::nullptr_t>) flush(j, i, cols, rows);
             }
             j += cols;
         }

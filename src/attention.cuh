@@ -594,11 +594,18 @@ __device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, i
     return w.stage + slot * 2 * Head;
 }
 
-// Keep queries in registers and reuse each K and V across heads. Splitting
-// only the heads preserves the scalar reduction and summation order.
+// A smaller Turing block reuses each query across more keys and shares
+// each score across four output columns. Keep the original K and V order.
+#if FASTNANO_SM7X == 75
+constexpr int SharedThreads = 64;
+#else
+constexpr int SharedThreads = Head;
+#endif
 template <int HeadsPerWarp>
 __global__ void SharedAttention(Work batch, Layer l, int first) {
     constexpr int H = HeadsPerWarp;
+    constexpr int Warps = SharedThreads / 32, Columns = Head / SharedThreads;
+    static_assert(SharedThreads >= Tile && Head % SharedThreads == 0);
     int token = first + blockIdx.z, start = blockIdx.x * Tile;
     Work w = batch.row(token);
     int n = *w.position + token + 1, len = min(n - start, Tile);
@@ -612,7 +619,7 @@ __global__ void SharedAttention(Work batch, Layer l, int first) {
 #pragma unroll
     for (int h = 0; h < H; ++h) q[h] = reinterpret_cast<const Vec8 *>(w.projected + (head + h) * Head)[lane];
     __syncthreads();
-    for (int i = warp; i < len; i += 8) {
+    for (int i = warp; i < len; i += Warps) {
         Vec8 k = reinterpret_cast<const Vec8 *>(rows[i])[lane];
         float a[H] = {};
 #pragma unroll
@@ -627,24 +634,37 @@ __global__ void SharedAttention(Work batch, Layer l, int first) {
         }
     }
     __syncthreads();
-    if (warp < H) {
-        float x = lane < len ? scores[warp][lane] : -CUDART_INF_F;
-        float y = lane + 32 < len ? scores[warp][lane + 32] : -CUDART_INF_F;
+    for (int h = warp; h < H; h += Warps) {
+        float x = lane < len ? scores[h][lane] : -CUDART_INF_F;
+        float y = lane + 32 < len ? scores[h][lane + 32] : -CUDART_INF_F;
         float m = warpMax(fmaxf(x, y));
-        scores[warp][lane] = expf(x - m);
-        scores[warp][lane + 32] = expf(y - m);
-        if (!lane) w.parts[((head + warp) * Splits + blockIdx.x) * (Head + 2) + Head] = m;
+        scores[h][lane] = expf(x - m);
+        scores[h][lane + 32] = expf(y - m);
+        if (!lane) w.parts[((head + h) * Splits + blockIdx.x) * (Head + 2) + Head] = m;
     }
     __syncthreads();
-    float v[H] = {};
+    float v[H][Columns] = {};
+#if FASTNANO_SM7X == 75
+#pragma unroll 4
+#else
 #pragma unroll 8
+#endif
     for (int i = 0; i < len; ++i) {
-        float x = float(rows[i][Head + threadIdx.x]);
+        float x[Columns];
 #pragma unroll
-        for (int h = 0; h < H; ++h) v[h] = fmaf(scores[h][i], x, v[h]);
+        for (int j = 0; j < Columns; ++j) x[j] = float(rows[i][Head + threadIdx.x + j * SharedThreads]);
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) v[h][j] = fmaf(scores[h][i], x[j], v[h][j]);
+        }
     }
 #pragma unroll
-    for (int h = 0; h < H; ++h) w.parts[((head + h) * Splits + blockIdx.x) * (Head + 2) + threadIdx.x] = v[h];
+    for (int h = 0; h < H; ++h) {
+        auto out = w.parts + ((head + h) * Splits + blockIdx.x) * (Head + 2) + threadIdx.x;
+#pragma unroll
+        for (int j = 0; j < Columns; ++j) out[j * SharedThreads] = v[h][j];
+    }
     if (!warp && lane < H) {
         float total = 0;
         for (int i = 0; i < len; ++i) total += scores[lane][i];

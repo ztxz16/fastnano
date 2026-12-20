@@ -179,19 +179,9 @@ struct TensorParallel {
     MatrixEngine *ownerGemm = nullptr;
     BF *ownerScratch = nullptr;
     MatrixEngine peerGemm;
+    SideStream relay;
 #endif
-    struct TransferLane {
-        cudaStream_t stream = nullptr;
-        cudaEvent_t done = nullptr;
-        void init() {
-            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-        }
-        void close() {
-            if (stream) cudaStreamDestroy(stream);
-            if (done) cudaEventDestroy(done);
-        }
-    } transfers[2];
+    SideStream transfers[2];
     Work work{};
     size_t available = 0;
 
@@ -213,6 +203,7 @@ struct TensorParallel {
         for (auto c : comm) if (c) ncclCommDestroy(c);
         cudaSetDevice(peer);
 #if FASTNANO_SM7X == 75
+        relay.close();
         peerGemm.close();
 #endif
         transfers[1].close();
@@ -275,14 +266,15 @@ struct TensorParallel {
         if (splitDense) {
             ckpt.split(storage);
             peerGemm.init(storage, stream);
+            relay.init();
             static_assert(size_t(MaxPrefill) * Selected * FixStride <= 2 * MatrixEngine::Elements);
             work.corrections = reinterpret_cast<short *>(peerGemm.a);
         }
 #endif
         if (!nccl) {
-            transfers[1].init();
+            transfers[1].initTransfer();
             DeviceGuard ownerDevice(main);
-            transfers[0].init();
+            transfers[0].initTransfer();
         }
         // Up to four lanes, each with an initial token and three drafts.
         // Use separate inputs so an outstanding expert tile cannot alias
@@ -484,9 +476,22 @@ struct TensorParallel {
         static_assert(K <= Selected * ExpertDim);
         BF *scratch = work.expertUp;
         inputTile(scratch, x, K, pitch, n);
-        // Stream the final converted values straight into the peer's
-        // disjoint output columns. The owner waits before consuming them.
-        peerGemm.multiply(n, Width, K, matrix, scratch, out, K, ld);
+        // The peer has room for a complete staging tile after the input
+        // and expanded weights. Only pay for a transfer stream when a
+        // following GEMM can overlap the copy of the previous tile.
+        static_assert(2048 * (Selected * ExpertDim - K - Width) >= Width * K);
+        if (n < 2048 || (n * Width <= MatrixEngine::Out && n * K <= MatrixEngine::Elements))
+            return peerGemm.multiply(n, Width, K, matrix, scratch, out, K, ld);
+        BF *stage = peerScratch<K, Width>(n) + Width * K;
+        peerGemm.run(n, Width, K, matrix, scratch, K, stage, Width, false,
+                     [&](int j, int i, int cols, int rows) {
+            relay.fork(stream, [&](cudaStream_t lane) {
+                check(cudaMemcpy2DAsync(out + j * ld + i, ld * sizeof(BF), stage + j * Width + i,
+                                        Width * sizeof(BF), rows * sizeof(BF), cols,
+                                        cudaMemcpyDeviceToDevice, lane));
+            });
+        });
+        relay.join(stream);
     }
 
     void prefillProject(BF *input, BF *out, Layer l, int n, cudaStream_t s, bool planning) {
@@ -611,7 +616,7 @@ struct TensorParallel {
     }
 
     void waitExperts(cudaStream_t s) const {
-        for (const auto &lane : transfers) check(cudaStreamWaitEvent(s, lane.done));
+        for (const auto &lane : transfers) lane.join(s);
     }
 
     template<bool Peer, bool Grouped>

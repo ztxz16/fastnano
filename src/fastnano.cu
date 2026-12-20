@@ -2190,7 +2190,14 @@ public:
             if (depth) {
                 for (int rows : {1, 2, 3, 4, 8}) draftPrefill(rows, w.input);
             }
-            // Bind peer index and rolling KV staging launches before seal.
+            // Bind peer attention and its full-pitch tiled index. A prefix
+            // ending at Top would skip scoring on the peer entirely.
+            if (tp && tp->splitDense && chunk >= 1024) {
+                for (const auto &l : sequence().layers) if (!l.state) {
+                    sparseAttention(w, l, 1024, std::min(capacity, 2 * Top), s, true, {}, tp.get());
+                    break;
+                }
+            }
             // This graph is discarded, so the probe never reads the cache.
             if (tp && tp->splitDense && chunk >= 512 && capacity > 8192) {
                 for (const auto &l : sequence().layers) if (!l.state) {

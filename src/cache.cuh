@@ -65,8 +65,9 @@ __global__ void PlanExperts(cuda::ExpertCacheView view, int *ids, int n, int *mi
 // Consume victims first, then overlap the unaffected working set with the swap.
 // Per-key metadata aliases the route sort scratch, dead during these passes.
 __global__ void Partition(Work w, int n, cuda::ExpertCacheView v, int *map, int *source, int *dest, int *length,
-                          int base) {
+                          int base, Placement placement) {
     __shared__ int count[Experts], offset[Experts], score[Experts], victims[Experts], miss[Experts];
+    __shared__ bool peer[Experts];
     __shared__ int total, missing;
     int k = threadIdx.x;
     count[k] = 0;
@@ -80,6 +81,7 @@ __global__ void Partition(Work w, int n, cuda::ExpertCacheView v, int *map, int 
     int old = v.keyToSlot[k];
     int occupant = k < active ? v.slotKeys[k] : -1;
     score[k] = occupant >= 0 ? count[occupant] : -1;
+    peer[k] = k < active && placement.locate(k) < 0;
     int size = count[k];
     int id = old < 0 && size ? atomicAdd(&missing, 1) : -1;
     if (id >= 0) miss[id] = k;
@@ -87,8 +89,18 @@ __global__ void Partition(Work w, int n, cuda::ExpertCacheView v, int *map, int 
     offset[k] = start;
     __syncthreads();
     if (k < active) {
+        // Split large exchanges across the two PCIe links. Keep the original
+        // global order for small plans and when KV lends temporary slots.
+        bool split = active == base && placement.total == active && missing >= 64;
         int rank = 0;
-        for (int i = 0; i < active; i++) rank += score[i] < score[k] || (score[i] == score[k] && i < k);
+        for (int i = 0; i < active; ++i)
+            rank += (!split || peer[i] == peer[k]) && (score[i] < score[k] || (score[i] == score[k] && i < k));
+        if (split) {
+            // Order: selected local, selected peer, remaining local, remaining peer.
+            int local = min(placement.local, max((missing + 1) / 2, missing - (active - placement.local)));
+            if (peer[k]) rank += rank < missing - local ? local : placement.local;
+            else if (rank >= local) rank += missing - local;
+        }
         victims[rank] = k;
     }
     for (int i = k; i < n; i += Experts) w.order[atomicAdd(offset + w.routes[i], 1)] = i;
@@ -301,11 +313,15 @@ struct Cache {
         auto &tp = *transport;
         int jobs = maxJobs(n * Selected);
         if (l.backing) {
-            Partition<<<1, Experts, 0, s>>>(w, n * Selected, view, hostRow, missing, dest, count, l.residentSlots);
+            Partition<<<1, Experts, 0, s>>>(w, n * Selected, view, hostRow, missing, dest, count, l.residentSlots,
+                                            tp.splitDense ? l.placement : Placement{});
             EmitJobs<<<1, Experts, 0, s>>>(w, 0);
             tp.experts<true>(w, l, n, jobs, s);
             tp.onExpertStreams(s, [&](bool peer, cudaStream_t lane) {
-                fillRank(l, dim3(tp.splitDense ? 4 : 96), peer, lane);
+                // Keep mapped reads in flight without starving the concurrent
+                // recurrent kernel on the primary or the peer's expert tiles.
+                int blocks = tp.splitDense ? (peer ? 2 : 1) : 96;
+                fillRank(l, dim3(blocks), peer, lane);
             });
         } else SortRoutes<<<1, Experts, 0, s>>>(w, n * Selected, nullptr);
         tp.begin(s);
@@ -316,7 +332,7 @@ struct Cache {
         auto run = [&]<bool Peer>(cudaStream_t lane) {
             if (!l.backing) return tp.owned<Peer, true>(w, l, n, jobs, true, lane);
             tp.owned<Peer, true>(w, l, n, jobs, false, lane, 1);
-            check(cudaStreamWaitEvent(lane, tp.transfers[Peer].done));
+            tp.transfers[Peer].join(lane);
             tp.owned<Peer, true>(w, l, n, jobs, false, lane, 2);
         };
         {

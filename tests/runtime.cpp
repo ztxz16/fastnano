@@ -16,7 +16,9 @@ static void checkSlices(Engine *m,int *ids,bool prefix,bool mtp) {
     // A mostly high-rank prompt exercises the draft candidate list. Use
     // different token prefixes for the reference and the in-flight lanes.
     for(int i=0;i<4096;++i) ids[i]=34000+(i*67)%217000;
-    constexpr int len=3703;
+    // Cross Top on the peer's half as well as on the owner. This also
+    // checks that the peer index kernel was bound before seal().
+    constexpr int len=3987;
     int expected[33];
     expected[0]=step(m,3,ids+19,len,true);
     for(int i=1;i<33;++i) expected[i]=step(m,3);
