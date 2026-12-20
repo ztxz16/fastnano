@@ -180,7 +180,7 @@ Reader::Reader(const std::string &dir) : state(new State) {
 }
 Reader::~Reader() = default;
 void Reader::tensor(const std::string &name, void *dst, const char *type, int rows, int cols,
-                    int dev, int part, int cut) {
+                    int dev, int part) {
     auto found = state->table.find(name);
     require(found != state->table.end(), "missing " + name);
     auto &e = found->second;
@@ -189,12 +189,11 @@ void Reader::tensor(const std::string &name, void *dst, const char *type, int ro
     if (name=="vision_encoder.patch_conv.weight")
         shape=e.dims==std::vector<int>{2048,3,14,14} && rows==2048 && cols==588;
     require(e.bytes == bytes && e.type == type && shape && part >= -1 && part <= 1 &&
-            (part < 0 || (cut ? cut > 0 && cut < rows : !(rows % 2))), "wrong type, offset or shape " + name);
+            (part < 0 || !(rows % 2)), "wrong type, offset or shape " + name);
     size_t start = e.offset;
     if (part >= 0) {
-        size_t first = cut ? bytes / rows * cut : bytes / 2;
-        if (part == 1) start += first;
-        bytes = part == 1 ? bytes - first : first;
+        bytes /= 2;
+        if (part == 1) start += bytes;
     }
     for (size_t pos = 0; pos < bytes; pos += chunk)
         state->jobs.push_back({e.fd, start+pos, std::min(chunk, bytes-pos), static_cast<char *>(dst)+pos, dev});

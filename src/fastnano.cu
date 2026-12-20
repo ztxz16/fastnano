@@ -295,7 +295,7 @@ class Engine {
     template<int Dim>
     void output(Layer l, int n, cudaStream_t s) {
         tiles(n, [&](Work row, auto count) {
-            int rows = Hidden + (l.gateDown && !l.localShard.data ? count * Selected * ExpertDim : 0);
+            int rows = Hidden + (l.gateDown && !l.placement.total ? count * Selected * ExpertDim : 0);
             OutputAndExperts<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
         });
     }
@@ -465,9 +465,10 @@ class Engine {
 #endif
         constexpr bool moe = Dim == ExpertDim;
         tiles(n, [&](Work row, auto count) {
-            int rows = Dim + (moe && !l.localShard.data ? count * Selected * Latent : 0);
+            int rows = Dim + (moe && !l.placement.total ? count * Selected * Latent : 0);
             SharedAndDown<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
         });
+        if (l.placement.total && !tp->nccl) tp->waitExperts(s);
         PrepareDown<false><<<dim3(Dim / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
         constexpr int size = (moe ? 2 : 1) * Hidden / Warps;
         tiles(n, [&](Work row, auto count) {
@@ -607,18 +608,13 @@ class Engine {
             }
             if (trace && i) check(cudaMemcpyAsync(trace + (i-1) * Streams * Hidden, lastResidual,
                 Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
-            const bool fuseOutput = moe && l.peerUp && !l.placement.total && !batched && n == 1;
             const bool fill = l.backing && active < Experts;
-            const bool asyncExperts = l.placement.total && (batched || n == 1);
-            const bool overlap = asyncExperts || (fill && l.peerUp && caches[i].hostRow && (batched || n == 1));
+            const bool asyncExperts = l.placement.total && !tp->nccl && (batched || n == 1);
             Layer mixer = l;
-            if (overlap) {
+            if (asyncExperts) {
                 project<true>(l, n, s);
                 Router<<<n, Experts, 0, s>>>(w, l);
-                if (fill) caches[i].startDecode(w, l, n, s);
-#if FASTNANO_SM7X == 75
-                if (asyncExperts) tp->startOwned(w, l, n, fill, s);
-#endif
+                caches[i].startDecode(w, l, n, fill, s);
                 mixer.gateDown = nullptr;
                 mixer.routerBias = nullptr;
             }
@@ -658,11 +654,11 @@ class Engine {
                     for (int j = 0; j < batch; ++j) {
                         int id = lanes[j];
                         Layer lane = sequences[id].layers[i];
-                        if (overlap) lane.routerBias = nullptr;
+                        if (asyncExperts) lane.routerBias = nullptr;
                         sparseAttention(laneWork(id, j * width), lane, width, end, s);
                     }
                 }
-                if (fill && !overlap) caches[i].ensure(l, w.routes, Selected * n, s);
+                if (fill && !asyncExperts) caches[i].ensure(l, w.routes, Selected * n, s);
                 if (l.state) output<Heads * V>(l, n, s);
                 else output<Queries>(l, n, s);
             } else if (n > 1) {
@@ -673,7 +669,7 @@ class Engine {
                     Router<<<n, Experts, 0, s>>>(w, l);
                     mixer.gateDown = nullptr;
                     mixer.routerBias = nullptr;
-                    caches[i].pipeline(w, l, n, *tp, s, [&] {
+                    caches[i].pipeline(w, l, n, s, [&] {
                         prefillMixer(blas, w, mixer, n, end, s, packed, int(i), tp.get());
                     });
                 } else prefillMixer(blas, w, l, n, end, s, packed, int(i), tp.get());
@@ -688,17 +684,16 @@ class Engine {
 #endif
                     Project<true><<<(GDP + routes) / Warps, Threads, 0, s>>>(w, mixer);
                 DeltaProduct<false><<<Heads + int(routes != 0), Experts, 0, s>>>(w, l, 1);
-                if (fill && !overlap) caches[i].ensure(l, w.routes, Selected, s);
-                if (!fuseOutput) OutputAndExperts<Heads * V><<<outRows / Warps, Threads, 0, s>>>(w, l);
+                if (fill && !asyncExperts) caches[i].ensure(l, w.routes, Selected, s);
+                OutputAndExperts<Heads * V><<<outRows / Warps, Threads, 0, s>>>(w, l);
             } else {
                 Project<false><<<(Sparse + routes) / Warps, Threads, 0, s>>>(w, l);
                 sparseAttention(w, mixer, 1, end, s);
-                if (fill && !overlap) caches[i].ensure(l, w.routes, Selected, s);
-                if (!fuseOutput) OutputAndExperts<Queries><<<outRows / Warps, Threads, 0, s>>>(w, l);
+                if (fill && !asyncExperts) caches[i].ensure(l, w.routes, Selected, s);
+                OutputAndExperts<Queries><<<outRows / Warps, Threads, 0, s>>>(w, l);
             }
-            if (overlap && !asyncExperts) caches[i].finishFill(s);
             if (tp && moe && !asyncExperts && (n == 1 || batched))
-                tp->experts<false>(w, l, n, Selected * n, s, fuseOutput);
+                tp->experts<false>(w, l, n, Selected * n, s);
             if (l.up) {
                 WideRead<false, true, false><<<rows, 768, 0, s>>>(w, l.mixer, l.ffn, {}, nullptr, nullptr, nullptr, false);
                 if (n > 1 && !batched)
@@ -813,7 +808,6 @@ public:
         const int batch=kv.batch, records=kv.records, mtp=kv.mtp, tensorPeer=kv.tensor;
         size_t budget = kv.budget;
         const bool savePrefix=kv.prefix;
-        int expertSlots=slots;
         size_t freeBytes, totalBytes;
         check(cudaMemGetInfo(&freeBytes, &totalBytes));
         require(slots >= Selected && slots <= Experts, "expert slots must be in [10,512]");
@@ -846,10 +840,10 @@ public:
         check(cudaMemset(stats, 0, 2 * sizeof(unsigned long long)));
         Checkpoint ckpt(gpu, kv.directory, tensorPeer, kv.readers);
         sampler.init(gpu, depth, batch, kv.seed);
-        // Keep the original workspace for tight budgets and small sessions.
-        chunk = budget || expertSlots < Experts ? ProjectionRows :
+        // Pipeline stages must agree on the boundary shape.
+        chunk = (rank && budget) || kv.slots < Experts ? ProjectionRows :
                 std::clamp(capacity / ProjectionRows * ProjectionRows, ProjectionRows, kv.prefillTokens);
-        if (tp) tp->init(ckpt, chunk, budget, gpu);
+        if (tp) tp->init(ckpt, budget, gpu);
         if (rank != 1) {
             head = tp ? ckpt.vocabShard(gpu, 0, prop) : VocabHead{ckpt.bf("output.weight", Vocab, Hidden)};
             final = {ckpt.bf("wide_residual_readout.read_logit", Streams), ckpt.bf("norm.weight", Hidden)};
@@ -860,7 +854,8 @@ public:
         const auto stagePattern = rank == 1 ? Pattern.substr(0, 36) :
                                   rank == 2 ? Pattern.substr(36) : Pattern;
         size_t expertBytes = std::count(stagePattern.begin(), stagePattern.end(), 'E') * Experts * ExpertBytes;
-        if (rank != 2) embedding = ckpt.embedding(!tp && replicaFd < 0 && expertBytes >= freeBytes);
+        size_t limitBytes = budget ? std::min(budget, freeBytes) : freeBytes;
+        if (rank != 2) embedding = ckpt.embedding(replicaFd < 0 && expertBytes >= limitBytes);
         if (rank == 2) previous = ckpt.boundary(34);
         auto &layers = sequence().layers;
         std::vector<int> source;
@@ -888,7 +883,7 @@ public:
         if (hot < capacity) w.stage = gpu.make<BF>(size_t(StageRows) * Top * 2 * Head);
         kvBytes = (layers.size() - recurrent) * 2 * Head * sizeof(BF);
         require(kvBytes == (rank ? KvRowBytes / 2 : KvRowBytes), "unexpected sparse layer count");
-        slotBytes = moeLayers * (tp ? ExpertBytes / 2 : ExpertBytes);
+        slotBytes = moeLayers * ExpertBytes;
         size_t kvPool = batch * size_t(hot) * kvBytes;
         for (int i = 0; i < batch; ++i) {
             auto &seq = sequences[i];
@@ -932,7 +927,7 @@ public:
             w.images = storage.template make<const BF *>(1);
             w.routes = storage.template make<int>(maxRoutes);
             w.order = storage.template make<int>(maxRoutes);
-            if (budget || tp || expertSlots < Experts) w.sorted = storage.template make<int>(maxRoutes);
+            if (budget || tp || kv.slots < Experts) w.sorted = storage.template make<int>(3 * Experts);
             w.indices = storage.template make<int>(workspace * Top);
             w.residual = storage.template make<BF>(workspace * Streams * Hidden);
             w.input = storage.template make<BF>(workspace * Hidden);
@@ -949,18 +944,31 @@ public:
             w.router = storage.template make<float>(workspace * Experts);
             w.weights = storage.template make<float>(workspace * Selected);
             w.parts = storage.template make<float>(std::max(ProjectionRows * AttnHeads * Splits * (Head + 2), workspace * Heads * V));
-            if (!tp && !budget && expertSlots == Experts)
+            if (!tp && !budget && kv.slots == Experts)
                 scratch = storage.template make<BF>(workspace * Heads * sizeof(GdpInputs) / sizeof(BF));
         };
-        int workspace = chunk;
+        blas.init(stream.handle, gpu);
         // A user budget already includes a 1 GiB safety margin. Count
         // physical free space outside that budget towards graph headroom.
         const int graphs = ((1 << std::min(batch, 4)) - 1) * (depth + 1) * (attentionPlan(capacity) + 1);
         const bool nccl = tp && tp->nccl;
         auto reserve = [&](bool peer) {
             int mib = nccl ? 768 + 9 * graphs : peer ? 192 + 6 * graphs : 384 + 7 * graphs;
+#ifndef FASTNANO_SM7X
+            // The owner also captures a cuBLAS graph for each distinct
+            // projection address and row bucket, independently of Decode.
+            if (!peer) {
+                int buckets = 0;
+                for (int n = 1; n <= chunk; n = blas.bucket(n + 1)) {
+                    ++buckets;
+                    if (n == chunk) break;
+                }
+                mib = std::max(1024, 512 + 5 * graphs) + 48 * buckets + (nccl ? 768 : 0);
+            }
+#endif
             return size_t(std::max(1024, mib)) << 20;
         };
+        blas.capacity = chunk;
         if (!tp && !budget) {
             WorkspaceSize estimate;
             Work probe{};
@@ -970,6 +978,57 @@ public:
             if (kvPool + size_t(slots) * slotBytes + estimate.bytes + reserve(false) > free)
                 budget = freeBytes;
         }
+        size_t localFree = 0, peerFree = 0;
+        if (budget || tp) {
+            blas.compact = !rank && (budget || expertBytes >= freeBytes);
+            auto usable = [&](size_t free, bool peer) {
+                constexpr size_t margin = size_t(1) << 30;
+                size_t extra = reserve(peer);
+                if (free <= extra || (budget && budget <= margin)) return size_t(0);
+                return budget ? std::min(free - extra, budget - margin) : free - extra;
+            };
+            const size_t cacheBytes = Experts * (24 + 2 * sizeof(int)) + 12;
+            const size_t fixed = gpu.bytes + kvPool + moeLayers * cacheBytes + sizeof(int);
+            const size_t loan = size_t(hot - 1) * kvBytes * batch;
+            // Evaluate both ranks before allocating either workspace. Keep
+            // full residency (including loans) and verification capacity
+            // whenever they fit at the minimum tile size.
+            auto plan = [&](int rows) {
+                chunk = blas.capacity = rows;
+                WorkspaceSize owner, other;
+                Work probe{};
+                buffers(owner, probe, rows);
+                if (tp) tp->workspace(owner, other, rows);
+                size_t available = usable(freeBytes, false);
+                localFree = available - std::min(available, fixed + owner.bytes);
+                if (tp) {
+                    available = usable(tp->available, true);
+                    peerFree = available - std::min(available, tp->storage.bytes + other.bytes);
+                    if (peerFree < ExpertBytes || localFree < ExpertBytes) return slots = 0;
+                }
+                // Count integral expert records. Every loan is an extra
+                // complete slot across layers on the KV-owning rank.
+                size_t records = localFree / ExpertBytes + peerFree / ExpertBytes;
+                slots = int(std::min(size_t(kv.slots), records / moeLayers));
+                return std::min(kv.slots, slots + int(loan / slotBytes));
+            };
+            const int limit = chunk;
+            const int peak = plan(ProjectionRows);
+            int floor = Selected;
+            for (int lanes = 1; lanes <= std::min(4, batch); ++lanes)
+                for (int width = 1; width <= depth + 1; ++width)
+                    if (int count = Selected * lanes * width; count <= slots) floor = std::max(floor, count);
+            if (slots == Experts) floor = Experts;
+            if (limit > ProjectionRows) {
+                for (int rows = limit; rows >= ProjectionRows; rows -= ProjectionRows) {
+                    int live = plan(rows);
+                    if (slots >= floor && (peak < Experts || live == Experts)) break;
+                }
+            }
+            require(slots >= Selected,
+                    "GPU budget too small for ten experts per layer and fixed weights");
+        }
+        int workspace = chunk;
         bool fullBatch = !budget && !tp && !rank && slots == Experts && hot == capacity && batch > 1 && chunk == MaxPrefill;
         if (fullBatch) {
             size_t free, total;
@@ -985,6 +1044,7 @@ public:
                 }
             }
         }
+        if (tp) tp->workspace(gpu, tp->storage, chunk);
         buffers(gpu, w, workspace);
         // Between layers this plane is dead. Decode and short draft
         // repairs only touch the first DecodeRows rows.
@@ -1006,40 +1066,12 @@ public:
                 }
             }
         }
-        blas.init(stream.handle, gpu, workspace, chunk);
+        blas.capacity = workspace;
+        blas.chunk = chunk;
         if (scratch) blas.overlap(scratch);
 #if FASTNANO_SM7X == 75
         if (tp) tp->ownerGemm = &blas.engine;
 #endif
-        const bool splitDense = tp && tp->splitDense;
-        size_t localFree = 0, peerFree = 0;
-        if (budget || tp) {
-            // Each nonempty lane mask, verification width and attention
-            // plan can add one executable. NCCL captures communication too.
-            auto usable = [&](size_t free, bool peer) {
-                constexpr size_t margin = size_t(1) << 30;
-                size_t extra = reserve(peer);
-                if (free <= extra || (budget && budget <= margin)) return size_t(0);
-                return budget ? std::min(free - extra, budget - margin) : free - extra;
-            };
-            const size_t available = usable(freeBytes, false);
-            const size_t cacheBytes = Experts * (24 + 2 * sizeof(int)) + 12;
-            const size_t fixed = gpu.bytes + kvPool + moeLayers * cacheBytes + sizeof(int);
-            if (tp) {
-                const size_t peerAvailable = usable(tp->available, true);
-                require(available > fixed && peerAvailable > tp->storage.bytes, "TP budget too small for fixed weights");
-                localFree = available - fixed;
-                peerFree = peerAvailable - tp->storage.bytes;
-                tp->balance(localFree / moeLayers, peerFree / moeLayers, expertSlots);
-                slotBytes = moeLayers * tp->local.bytes();
-                size_t peerSlots = peerFree / (moeLayers * tp->pool.bytes());
-                require(peerSlots >= Selected, "TP peer has insufficient memory");
-                expertSlots = int(std::min(size_t(expertSlots), peerSlots));
-            }
-            require(available >= fixed + Selected * slotBytes,
-                    "GPU budget too small for ten experts per layer and fixed weights");
-            slots = int(std::min(size_t(expertSlots), (available - fixed) / slotBytes));
-        }
         require(!depth || slots >= Selected * (depth + 1), "insufficient expert slots for MTP");
         // Replicas can keep entire layers private in VRAM. Use at most
         // half the pool for them, leaving at least one full verification
@@ -1056,25 +1088,23 @@ public:
         // Interleave the layers so one slot across all experts can borrow an
         // integral suffix of the KV pool. KV grows backwards, experts forwards.
         // A single owner frees both, regardless of the last graph replayed.
-        maxSlots = std::min(expertSlots, slots + int((hot - 1) * kvBytes * batch / slotBytes));
-        // Whole experts avoid the 4096-wide W1 exchange. Both ranks must
-        // fit the original slot count after rounding to integral records.
-        // Keep row sharding for elastic, NCCL and non-SM75 configurations.
-        size_t totalRecords = maxSlots * moeLayers;
-        bool whole = splitDense && maxSlots == slots && slots >= Experts / 2 &&
-                     localFree / ExpertBytes + peerFree / ExpertBytes >= totalRecords;
+        maxSlots = std::min(kv.slots, slots + int((hot - 1) * kvBytes * batch / slotBytes));
+        // Keep both projections of an expert on the same rank.
+        // Distribute permanent records evenly when capacity allows. The
+        // loaned suffix follows the local records, in slot-major order.
+        const size_t totalRecords = slots * moeLayers;
         size_t localRecords = 0;
-        if (whole) {
-            auto target = totalRecords * tp->local.bytes() / ExpertBytes;
-            localRecords = std::clamp(target, totalRecords - std::min(totalRecords, peerFree / ExpertBytes),
-                                      localFree / ExpertBytes);
+        if (tp) {
+            size_t least = totalRecords - std::min(totalRecords, peerFree / ExpertBytes);
+            localRecords = std::clamp(totalRecords / 2, least, localFree / ExpertBytes);
         }
-        size_t poolBytes = (whole ? localRecords * ExpertBytes : slots * slotBytes) + kvPool +
+        size_t poolBytes = (tp ? localRecords * ExpertBytes : slots * slotBytes) + kvPool +
                            size_t(privateLayers) * Experts * ExpertBytes;
         auto *pool = gpu.make<unsigned char>(poolBytes);
+        Expert *peerPool = nullptr;
         if (tp) {
-            size_t bytes = whole ? (totalRecords - localRecords) * ExpertBytes : totalRecords * tp->pool.bytes();
-            tp->allocate(bytes);
+            DeviceGuard guard(tp->peer);
+            peerPool = tp->storage.make<Expert>(totalRecords - localRecords);
         }
         poolEnd = reinterpret_cast<BF *>(pool + poolBytes);
         if (maxSlots > slots) liveSpan = gpu.make<int>(1);
@@ -1083,13 +1113,13 @@ public:
         // existing pool on complete layers and distribute the remainder evenly.
         // Keep explicit slot caps and the interleaved elastic layout intact.
         int pinned = 0;
-        if (splitDense && !liveSpan && kv.slots == Experts && slots > Experts / 2 && slots < Experts)
+        if (tp && !liveSpan && kv.slots == Experts && slots > Experts / 2 && slots < Experts)
             pinned = std::min(int(moeLayers) / 8,
                               int(moeLayers) * (slots - Experts / 2) / (Experts / 2));
         int rest = int(moeLayers) - pinned, remaining = slots * int(moeLayers) - pinned * Experts;
         // Gate rows are BF16 and need no scale conversion. Finish their
         // queued reads before choosing the initial location of each expert.
-        const bool seed = splitDense && maxSlots < Experts && slots >= Experts / 2;
+        const bool seed = tp && maxSlots < Experts && slots >= Experts / 2;
         if (seed) ckpt.flush();
         constexpr size_t layerBytes = ExpertBytes * Experts;
         ReplicaWeights replicas(shared ? replicaFd : -1, (moeLayers - privateLayers) * layerBytes);
@@ -1103,23 +1133,17 @@ public:
             if (!l.gateDown) continue;
             int layerSlots = moeIndex < pinned + privateLayers ? Experts :
                              remaining / rest + int(moeIndex - pinned < remaining % rest);
-            if (whole) {
+            if (tp) {
                 // Round cumulative offsets so no per-layer padding can
                 // consume KV or exceed the original sharded memory plan.
                 const auto local = [&](int i) { return int(size_t(i) * localRecords / totalRecords); };
                 const int start = local(offset);
-                l.placement = {local(offset + layerSlots) - start, layerSlots};
-                l.localShard = {pool + size_t(start) * ExpertBytes, ExpertDim, Latent};
-                l.peerShard = {tp->pool.data + size_t(offset - start) * ExpertBytes, ExpertDim, Latent};
+                l.placement = {local(offset + layerSlots) - start, layerSlots,
+                               int(localRecords) - start + moeIndex, int(moeLayers)};
+                l.records = reinterpret_cast<Expert *>(pool) + start;
+                l.peerRecords = peerPool + (offset - start);
                 l.expertStride = 1;
                 offset += layerSlots;
-            } else if (tp) {
-                l.expertStride = pinned ? 1 : int(moeLayers);
-                l.localShard = tp->local;
-                l.localShard.data = pool + size_t(offset) * tp->local.bytes();
-                l.peerShard = tp->pool;
-                l.peerShard.data = tp->pool.at(offset);
-                offset += pinned ? layerSlots : 1;
             } else {
                 l.records = reinterpret_cast<Expert *>(pool);
                 if (moeIndex < privateLayers) {
@@ -1150,12 +1174,12 @@ public:
                 ckpt.experts(l, source[i], layerSlots < Experts, sorted ? order : nullptr);
             }
             ++moeIndex;
+            caches[i].transport = tp.get();
             if (l.backing) {
                 if (sorted) check(cudaMemcpy(w.order, order, sizeof(order), cudaMemcpyHostToDevice));
                 caches[i].init(gpu, pinned ? layerSlots : maxSlots, stats, l.residentSlots,
                                sorted ? w.order : nullptr);
                 caches[i].view.liveSlots = liveSpan;
-                if (tp && tp->cachePlan) caches[i].transport = tp.get();
             }
         }
         ckpt.finish();
@@ -1170,8 +1194,7 @@ public:
                 l.down8 = base.down8;
                 l.out8 = base.out8;
                 l.records = base.records;
-                l.localShard = base.localShard;
-                l.peerShard = base.peerShard;
+                l.peerRecords = base.peerRecords;
                 l.expertStride = base.expertStride;
                 l.placement = base.placement;
                 l.backing = base.backing;
@@ -1195,7 +1218,12 @@ public:
         }
     }
 
-    void attach(Engine *stage) { second = stage; }
+    void attach(Engine *stage) {
+        second = stage;
+        // Auto budgeting can shrink the two stages independently. Both
+        // must use the same row count for boundary copies and graph replay.
+        chunk = second->chunk = std::min(chunk, second->chunk);
+    }
 
     int findIdle(const int *ids, int count, Lanes pending = {}) const {
         int best = -1, longest = 0;
@@ -1996,7 +2024,6 @@ public:
             if (depth) {
                 for (int rows : {1, 2, 3, 4, 8}) draftPrefill(rows, w.input);
             }
-            if (chunk >= 128) body(std::min(160, chunk), capacity, {.withHead = false});
             // Bind peer index and rolling KV staging launches before seal.
             // This graph is discarded, so the probe never reads the cache.
             if (tp && tp->splitDense && chunk >= 512 && capacity > 8192) {
@@ -2016,6 +2043,10 @@ public:
                 }
             }
 #endif
+            // Bind the large projection and the P2P partition/emit kernels.
+            // A session with capacity == chunk has no full-chunk graph,
+            // and a two-row probe only exercises the tiled cache path.
+            if (chunk >= 128) body(std::min(160, chunk), capacity, {.withHead = false});
             // A long capture can select the gather path exclusively. Bind the
             // contiguous cold copy as well before a short request reaches it.
             if (hot < capacity) body(2, std::min(hot + 2, capacity));

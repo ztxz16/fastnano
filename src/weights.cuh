@@ -23,8 +23,8 @@ class Checkpoint {
     int coldLayer = 0;
 
     void copy(const std::string &name, void *out, const char *dtype, int rows, int cols = 0,
-              bool host = false, int part = -1, int cut = 0) {
-        reader.tensor(name, out, dtype, rows, cols, host ? -1 : (part == 1 ? peer : primary), part, cut);
+              bool host = false, int part = -1) {
+        reader.tensor(name, out, dtype, rows, cols, host ? -1 : (part == 1 ? peer : primary), part);
     }
 
     void matrix(const std::string &name, BF *out, int rows, int cols, bool mx, int part = -1) {
@@ -105,8 +105,7 @@ public:
         return connection("layers." + std::to_string(layer) + ".", "ffn");
     }
 
-    // Read each tensor once. TP splits complete output rows into adjacent
-    // records, ready for a cache miss without further repacking.
+    // Read both projections directly into the rank that owns the expert.
     void experts(Layer &l, int layer, bool hybrid, const int *order = nullptr, Expert *host = nullptr) {
         std::string p = layer < 0 ? "mtp_layers.0.experts." : "layers." + std::to_string(layer) + ".experts.";
         if (hybrid) {
@@ -118,32 +117,16 @@ public:
             auto base = p + std::to_string(order ? order[i] : i);
             bool cold = host && i >= l.residentSlots;
             auto *row = cold ? host + (i - l.residentSlots) : nullptr;
-            if (!l.localShard.data || l.placement.total) {
-                auto *record = row;
-                int device = cold ? -1 : primary;
-                if (!cold && l.placement.total) {
-                    int slot = l.placement.locate(i);
-                    if (slot < 0) device = peer;
-                    record = reinterpret_cast<Expert *>(slot < 0 ? l.peerShard.at(~slot) : l.localShard.at(slot));
-                } else if (!cold) record = &l.expert(i);
-                reader.tensor(base + ".w1.weight", record->w1, "U8", ExpertDim, Latent / 2, device);
-                reader.tensor(base + ".w2.weight", record->w2, "U8", Latent, ExpertDim / 2, device);
-                reader.tensor(base + ".w1.weight_scale", record->s1, "U8", ExpertDim, Latent / 32, device);
-                reader.tensor(base + ".w2.weight_scale", record->s2, "U8", Latent, ExpertDim / 32, device);
-                continue;
-            }
-            for (int r = 0; r < 2; ++r) {
-                const auto &shard = r ? l.peerShard : l.localShard;
-                auto *dst = cold ? reinterpret_cast<unsigned char *>(row) + r * l.localShard.bytes()
-                                 : shard.at(i * l.expertStride);
-                copy(base + ".w1.weight", dst, "U8", ExpertDim, Latent / 2, cold, r, l.localShard.up);
-                dst += shard.up * Latent / 2;
-                copy(base + ".w2.weight", dst, "U8", Latent, ExpertDim / 2, cold, r, l.localShard.down);
-                dst += shard.down * ExpertDim / 2;
-                copy(base + ".w1.weight_scale", dst, "U8", ExpertDim, Latent / 32, cold, r, l.localShard.up);
-                dst += shard.up * Latent / 32;
-                copy(base + ".w2.weight_scale", dst, "U8", Latent, ExpertDim / 32, cold, r, l.localShard.down);
-            }
+            int device = cold ? -1 : primary;
+            if (!cold && l.placement.total) {
+                int slot = l.placement.locate(i);
+                if (slot < 0) device = peer;
+                row = slot < 0 ? l.peerRecords + ~slot : l.records + slot;
+            } else if (!cold) row = &l.expert(i);
+            reader.tensor(base + ".w1.weight", row->w1, "U8", ExpertDim, Latent / 2, device);
+            reader.tensor(base + ".w2.weight", row->w2, "U8", Latent, ExpertDim / 2, device);
+            reader.tensor(base + ".w1.weight_scale", row->s1, "U8", ExpertDim, Latent / 32, device);
+            reader.tensor(base + ".w2.weight_scale", row->s2, "U8", Latent, ExpertDim / 32, device);
         }
     }
 

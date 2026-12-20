@@ -13,7 +13,7 @@ public:
     ~Reader();
     Reader(const Reader &) = delete;
     void tensor(const std::string &name, void *dst, const char *type, int rows, int cols,
-                int device, int part = -1, int cut = 0);
+                int device, int part = -1);
     void flush(int threads);
     void finish(int threads);
 };

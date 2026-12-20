@@ -19,30 +19,14 @@ struct Expert {
 };
 static_assert(sizeof(Expert) == ExpertBytes);
 
-// Each rank owns complete output rows. Pack weights and scales in the
-// same order on the host and device so a miss only copies contiguous bytes.
-struct Shard {
-    unsigned char *data = nullptr;
-    int up = ExpertDim / 2, down = Latent / 2;
-    __host__ __device__ int bytes() const { return (up * Latent + down * ExpertDim) / 32 * 17; }
-    __host__ __device__ unsigned char *at(int i) const { return data + size_t(i) * bytes(); }
-
-    struct View {
-        const unsigned char *w1, *w2, *s1, *s2;
-    };
-    __device__ View operator[](int i) const {
-        auto *w1 = at(i);
-        auto *w2 = w1 + up * Latent / 2;
-        auto *s1 = w2 + down * ExpertDim / 2;
-        return {w1, w2, s1, s1 + up * Latent / 32};
-    }
-};
-
 // Interleave complete experts in the original slot namespace. Only the
 // storage address changes. A negative return value encodes a peer record.
 struct Placement {
     int local = 0, total = 0;
+    // Loaned slots follow all permanent records, interleaved by layer.
+    int firstLoan = 0, stride = 0;
     __host__ __device__ int locate(int slot) const {
+        if (slot >= total) return firstLoan + (slot - total) * stride;
         int before = slot * local / total;
         return (slot + 1) * local >= (before + 1) * total ? before : ~(slot - before);
     }
@@ -68,8 +52,7 @@ struct Layer {
     BF *indexQNorm, *indexQBias, *indexKNorm, *indexKBias;
     BF *gateDown, *raise, *latentNorm, *up, *down;
     float *routerBias;
-    Expert *records;
-    Shard localShard, peerShard;
+    Expert *records, *peerRecords;
     Placement placement{};
     Expert *backing;
     int residentSlots = 0;

@@ -64,7 +64,7 @@ struct Blas {
     std::map<Key,Op> ops;
     int capacity=0, chunk=0;
     cudaStream_t main=nullptr;
-    bool planning=false, planBatch=false;
+    bool planning=false, planBatch=false, compact=false;
     int bucket(int n) const {
 #ifdef FASTNANO_SM7X
         return std::min(MatrixEngine::planColumns(n), capacity);
@@ -72,6 +72,9 @@ struct Blas {
         if(n<=4) return n;
         if(n>32 && n<64) return 63; // Preserve the sub-64 BF16 path.
         int unit=n<=32 ? 8 : n<=128 ? 32 : n<=512 ? 64 : n<=1024 ? 128 : n<=MaxPrefill ? 256 : 1024;
+        // On constrained sessions, fewer large GEMM shapes leave space
+        // for a full prompt chunk. Only GEMM may touch the extra rows.
+        if (compact && n > 256) unit = n <= 512 ? 256 : n <= 1024 ? 512 : n <= 2048 ? 1024 : 2048;
         return std::min((n+unit-1)/unit*unit,capacity);
 #endif
     }
@@ -193,10 +196,8 @@ struct Blas {
         if (handle) cublasDestroy(handle);
     }
 
-    void init(cudaStream_t s, Storage &gpu, int rows, int limit) {
+    void init(cudaStream_t s, Storage &gpu) {
         main=s;
-        capacity=rows;
-        chunk=limit;
 #ifdef FASTNANO_SM7X
         engine.init(gpu, s);
 #else
@@ -431,11 +432,6 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
     }
 }
 
-inline void tensorExperts(Work w, Layer l, int jobs, cudaStream_t s) {
-    TensorExpert<true><<<dim3(ExpertDim / TensorColumns, jobs), 128, 0, s>>>(w, l);
-    TensorExpert<false><<<dim3(Latent / TensorColumns, jobs), 128, 0, s>>>(w, l);
-}
-
 struct PrefillBatch {
     static constexpr int SmallRows = 128;
 #ifdef FASTNANO_SM7X
@@ -556,7 +552,7 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                 check(cudaEventRecord(blas.ready, s));
                 check(cudaStreamWaitEvent(blas.side, blas.ready));
                 SortRoutes<<<1, Experts, 0, blas.side>>>(w, n * Selected, nullptr);
-                tensorExperts(w, l, maxJobs(n * Selected), blas.side);
+                tensorExperts<true>(w, l, n, maxJobs(n * Selected), blas.side);
                 check(cudaEventRecord(blas.done, blas.side));
                 w.expertUp = blas.gdpScratch;
             }
@@ -653,17 +649,18 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
     bool pipelined = moe && cache.canPipeline(l, n);
     if (!blas.planning && moe && !early && !pipelined) {
         bool hybrid = active < Experts;
-        SortRoutes<<<1, Experts, 0, s>>>(w, n * Selected, hybrid ? cache.view.keyToSlot : nullptr);
-        int stride = hybrid ? active : n * Selected;
-        for (int first = 0; first < n * Selected; first += stride) {
-            int rows = std::min(stride, n * Selected - first);
+        int routes = n * Selected;
+        SortRoutes<<<1, Experts, 0, s>>>(w, routes, hybrid ? cache.view.keyToSlot : nullptr, cache.view.hitCount);
+        int keys = std::min(routes, Experts);
+        for (int first = 0; first < keys; first += active) {
+            int count = std::min(active, keys - first);
             if (hybrid) {
-                cache.ensure(l, w.sorted + first, rows, s);
-                GroupRoutes<<<1, Experts, 0, s>>>(w.sorted + first, rows, w.jobs, w.numJobs, first);
+                cache.ensure(l, w.sorted + first, count, s);
+                GroupRoutes<<<1, Experts, 0, s>>>(w.sorted + first, count, w.jobs, w.numJobs);
             }
-            int jobs = maxJobs(rows);
-            if (tp) tp->experts<true>(w, l, n, jobs, s);
-            else tensorExperts(w, l, jobs, s);
+            int jobs = maxJobs(routes, count);
+            if (tp) tp->experts<true>(w, l, n, jobs, s, first == 0);
+            else tensorExperts<true>(w, l, n, jobs, s);
         }
     }
 #if FASTNANO_SM7X == 75
@@ -681,10 +678,14 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
         }
         return;
     }
+    // Packed experts borrow sharedUp through the end of W2.
+    if (early && !blas.planning) check(cudaStreamWaitEvent(s, blas.done));
 #endif
     denseRows(blas, w, n, d, Hidden, l.up, w.input, w.sharedUp, l.up8, s, batch);
     if (!blas.planning) {
+#if FASTNANO_SM7X != 75
         if (early) check(cudaStreamWaitEvent(s, blas.done));
+#endif
         PrepareDown<true><<<dim3(d / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
     }
     denseRows(blas, w, n, Hidden, d, l.down, w.sharedUp, w.update, l.down8, s, batch);

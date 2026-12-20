@@ -69,7 +69,7 @@ __device__ inline void denseDot(const BF *matrix, const unsigned char *packed, i
 
 // Route from the original shortcut concurrently with the final mixer projection.
 // The top-10 rows directly address the packed experts; no token sort or padding.
-template<int Dim, int N = 1, bool Sharded = false>
+template<int Dim, int N = 1>
 __global__ void OutputAndExperts(Work w, Layer l) {
     int row = rowId();
     if (row < Hidden) {
@@ -77,13 +77,6 @@ __global__ void OutputAndExperts(Work w, Layer l) {
             denseDot<N, Dim>(l.output, l.out8, row, Hidden, w.mix, Queries, w.update, Hidden);
         else
             dotRows<N, Dim>(l.output + row * Dim, w.mix, Queries, w.update + row, Hidden);
-    } else if constexpr (Sharded) {
-        row -= Hidden;
-        int slot = row / l.localShard.up;
-        int localRow = row - slot * l.localShard.up;
-        auto rec = l.localShard[w.routes[slot] * l.expertStride];
-        float x = expertDot<Latent>(rec.w1, rec.s1, w.latent, localRow);
-        if (!(threadIdx.x & 31)) w.expertUp[slot * ExpertDim + localRow] = clampRelu2(x);
     } else {
         row -= Hidden;
         int token = row / (Selected * ExpertDim);

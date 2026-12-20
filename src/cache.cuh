@@ -120,42 +120,43 @@ __global__ void EmitJobs(Work w, int phase) {
     if (!i) *w.numJobs = total;
 }
 
-// Swap each 16-byte word in place. Both TP ranks read and write disjoint
-// ranges of a single mapped host record; no expert-sized scratch buffer.
+// Swap each 16-byte word in place. Each mapped host record is
+// transferred by a single rank without an expert-sized scratch buffer.
 __device__ inline void transferExpert(uint4 *dst, uint4 *src, int words, bool swap) {
-    for (int off = blockIdx.x * blockDim.x + threadIdx.x; off < words; off += gridDim.x * blockDim.x) {
-        uint4 incoming = src[off];
-        if (swap) src[off] = dst[off];
-        dst[off] = incoming;
+    // Issue several independent mapped reads before waiting on the
+    // first one. A partial final group must stay inside the record.
+    constexpr int group = 4;
+    int first = blockIdx.x * blockDim.x * group + threadIdx.x;
+    for (int off = first; off < words; off += gridDim.x * blockDim.x * group) {
+        uint4 incoming[group], outgoing[group];
+#pragma unroll
+        for (int k = 0; k < group; ++k) {
+            int i = off + k * blockDim.x;
+            if (i < words) {
+                incoming[k] = src[i];
+                if (swap) outgoing[k] = dst[i];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < group; ++k) {
+            int i = off + k * blockDim.x;
+            if (i < words) {
+                if (swap) src[i] = outgoing[k];
+                dst[i] = incoming[k];
+            }
+        }
     }
 }
 
-__global__ void FillExperts(Layer l, const int *missing, const int *dest, const int *count, int rank = -1) {
+__global__ void FillExperts(Layer l, const int *missing, const int *dest, const int *count, bool peer) {
     for (int i = blockIdx.y; i < *count; i += gridDim.y) {
         auto src = reinterpret_cast<uint4 *>(l.backing + missing[i]);
         int slot = dest[i];
         bool swap = slot < l.residentSlots;
-        if (l.placement.total) {
-            int id = l.placement.locate(slot);
-            if ((id < 0) == (rank == 1)) {
-                auto *dst = id < 0 ? l.peerShard.at(~id) : l.localShard.at(id);
-                transferExpert(reinterpret_cast<uint4 *>(dst), src, ExpertBytes / sizeof(uint4), swap);
-            }
-            continue;
-        }
-        if (!l.localShard.data) {
-            transferExpert(reinterpret_cast<uint4 *>(&l.expert(slot)), src, ExpertBytes / sizeof(uint4), swap);
-            continue;
-        }
-        // Plain P2P uses the owner for both halves. With separate
-        // loaders each rank touches only its own contiguous region.
-        int index = slot * l.expertStride;
-        int local = l.localShard.bytes() / sizeof(uint4);
-        if (rank != 1)
-            transferExpert(reinterpret_cast<uint4 *>(l.localShard.at(index)), src, local, swap);
-        if (rank != 0)
-            transferExpert(reinterpret_cast<uint4 *>(l.peerShard.at(index)), src + local,
-                           l.peerShard.bytes() / sizeof(uint4), swap);
+        int id = l.placement.total ? l.placement.locate(slot) : slot * l.expertStride;
+        if ((id < 0) != peer) continue;
+        auto *dst = id < 0 ? l.peerRecords + ~id : l.records + id;
+        transferExpert(reinterpret_cast<uint4 *>(dst), src, ExpertBytes / sizeof(uint4), swap);
     }
 }
 
@@ -232,47 +233,29 @@ struct Cache {
 
     TensorParallel *transport = nullptr;
 
-    void pullPlan(int *plan, cudaStream_t s) const {
-        int words = 2 * view.slots + 1;
-        PullTile<<<(words + 255) / 256, 256, 0, s>>>(plan, missing, words, words);
+    void fillRank(Layer l, dim3 grid, bool peer, cudaStream_t s) const {
+        int *plan = peer ? transport->cachePlan : missing;
+        if (peer && !transport->nccl) {
+            int words = 2 * view.slots + 1;
+            PullTile<<<(words + 255) / 256, 256, 0, s>>>(plan, missing, words, words);
+        }
+        FillExperts<<<grid, 256, 0, s>>>(l, plan, plan + view.slots, plan + 2 * view.slots, peer);
     }
 
     void fill(Layer l, dim3 grid, cudaStream_t s) const {
-        if (!transport) {
-            FillExperts<<<grid, 256, 0, s>>>(l, missing, dest, count);
-            return;
-        }
-        // Share only the replacement plan. Both GPUs fetch their rows
+        if (!transport) return fillRank(l, grid, false, s);
+        // Share only the replacement plan. Both GPUs fetch their experts
         // directly from the same portable, mapped host expert records.
         auto &tp = *transport;
-        int *plan = tp.cachePlan;
         tp.begin(s);
-        size_t bytes = size_t(2 * view.slots + 1) * sizeof(int);
         if (tp.nccl)
-            tp.exchange(s, {{missing, plan, bytes}});
-        else {
-            DeviceGuard guard(tp.peer);
-            pullPlan(plan, tp.stream);
-        }
-        FillExperts<<<grid, 256, 0, s>>>(l, missing, dest, count, 0);
+            tp.exchange(s, {{missing, tp.cachePlan, size_t(2 * view.slots + 1) * sizeof(int)}});
+        fillRank(l, grid, false, s);
         {
             DeviceGuard guard(tp.peer);
-            FillExperts<<<grid, 256, 0, tp.stream>>>(l, plan, plan + view.slots, plan + 2 * view.slots, 1);
+            fillRank(l, grid, true, tp.stream);
         }
         tp.finish(s);
-    }
-
-    void startFill(TensorParallel &tp, Layer l, cudaStream_t s, dim3 grid) const {
-        check(cudaEventRecord(tp.ready, s));
-        for (int d = 0; d < 2; ++d) {
-            DeviceGuard guard(d ? tp.peer : tp.main);
-            auto &lane = tp.transfers[d];
-            check(cudaStreamWaitEvent(lane.stream, tp.ready));
-            int *plan = d ? tp.cachePlan : missing;
-            if (d) pullPlan(plan, lane.stream);
-            FillExperts<<<grid, 256, 0, lane.stream>>>(l, plan, plan + view.slots, plan + 2 * view.slots, d);
-            check(cudaEventRecord(lane.done, lane.stream));
-        }
     }
 
     void plan(Layer l, int *ids, int n, cudaStream_t s) const {
@@ -287,64 +270,59 @@ struct Cache {
 
     // Protect the whole decode or verification tile before either rank
     // replaces a slot. Only expert evaluation waits for both transfers.
-    void startDecode(Work w, Layer l, int rows, cudaStream_t s) const {
-        plan(l, w.routes, rows * Selected, s);
-        // Bound the number of transfer blocks across all misses so a
-        // verification tile leaves SMs available for the shared branch.
-        startFill(*transport, l, s, dim3(6));
-    }
-
-    void finishFill(cudaStream_t s) const {
-        for (auto &lane : transport->transfers) check(cudaStreamWaitEvent(s, lane.done));
+    void startDecode(Work w, Layer l, int rows, bool fill, cudaStream_t s) const {
+        auto &tp = *transport;
+        if (fill) plan(l, w.routes, rows * Selected, s);
+        // Each rank queues W1 and W2 immediately after its own transfers.
+        tp.onExpertStreams(s, [&](bool peer, cudaStream_t lane) {
+            if (fill) fillRank(l, dim3(tp.splitDense ? 6 : 32), peer, lane);
+            if (peer) tp.owned<true, false>(w, l, rows, rows * Selected, true, lane);
+            else tp.owned<false, false>(w, l, rows, rows * Selected, true, lane);
+        });
     }
 
     bool canPipeline(const Layer &l, int n) const {
         // Borrowed slots can disappear between graph replays. Only
         // permanent slots count towards the single-pass guarantee.
-        if (l.placement.total && !l.backing) return true;
-        return transport && transport->splitDense && hostRow && l.residentSlots >= Experts / 2 &&
+        if (!l.placement.total || transport->nccl) return false;
+        if (!l.backing) return true;
+        return hostRow && l.residentSlots >= Experts / 2 &&
                n * Selected >= 3 * Experts;
     }
 
     template <class Mixer>
-    void pipeline(Work w, Layer l, int n, TensorParallel &tp, cudaStream_t s, Mixer mixer) const {
+    void pipeline(Work w, Layer l, int n, cudaStream_t s, Mixer mixer) const {
+        auto &tp = *transport;
         int jobs = maxJobs(n * Selected);
         auto run = [&](int phase) {
             EmitJobs<<<1, Experts, 0, s>>>(w, phase);
-            tp.experts<true>(w, l, n, jobs, s, false, phase == 0);
+            tp.experts<true>(w, l, n, jobs, s, phase == 0);
         };
         if (l.backing) {
             Partition<<<1, Experts, 0, s>>>(w, n * Selected, view, hostRow, missing, dest, count, l.residentSlots);
             run(0);
-            startFill(tp, l, s, dim3(4));
+            tp.onExpertStreams(s, [&](bool peer, cudaStream_t lane) {
+                fillRank(l, dim3(tp.splitDense ? 4 : 96), peer, lane);
+            });
         }
-#if FASTNANO_SM7X == 75
-        if (l.placement.total) {
-            // Publish hit jobs before the mixer. It can use the peer's
-            // matrix buffers and the owner's expert scratch, but never
-            // overwrites this permutation or the phase-zero latent.
-            if (l.backing) EmitJobs<<<1, Experts, 0, s>>>(w, 1);
-            else SortRoutes<<<1, Experts, 0, s>>>(w, n * Selected, nullptr);
-            tp.begin(s);
-            mixer();
-            // Each rank queues hits after its own last mixer kernel.
-            // On the peer this overlaps the owner's recurrent scan or
-            // sparse attention. The next job list needs both readers.
-            {
-                DeviceGuard guard(tp.peer);
-                tp.owned<true, true>(w, l, n, jobs, !l.backing, tp.stream);
-            }
-            tp.owned<false, true>(w, l, n, jobs, false, s);
-            tp.finish(s);
-            if (!l.backing) return;
-            finishFill(s);
-            run(2);
-            return;
-        }
-#endif
+        // Publish hit jobs before the mixer. It can use the peer's
+        // matrix buffers and the owner's expert scratch, but never
+        // overwrites this permutation or the phase-zero latent.
+        if (l.backing) EmitJobs<<<1, Experts, 0, s>>>(w, 1);
+        else SortRoutes<<<1, Experts, 0, s>>>(w, n * Selected, nullptr);
+        tp.begin(s);
         mixer();
-        run(1);
-        finishFill(s);
+        // Each rank queues hits after its own last mixer kernel.
+        // On the peer this overlaps the owner's recurrent scan or
+        // sparse attention. The next job list needs both readers.
+        {
+            DeviceGuard guard(tp.peer);
+            tp.owned<true, true>(w, l, n, jobs, !l.backing, tp.stream);
+        }
+        tp.owned<false, true>(w, l, n, jobs, false, s);
+        tp.finish(s);
+        if (!l.backing) return;
+        tp.waitExperts(s);
         run(2);
     }
 
@@ -355,8 +333,8 @@ struct Cache {
 
     void ensure(Layer l, int *ids, int n, cudaStream_t s) const {
         plan(l, ids, n, s);
-        // In-place exchange needs fewer concurrent mapped read/write pairs.
-        int blocks = hostRow ? (n == Selected ? 8 : 4) : (n == Selected ? 128 : 16);
+        // Small decode tiles have few misses to hide PCIe latency.
+        int blocks = transport && transport->splitDense ? (n == Selected ? 8 : 4) : (n == Selected ? 128 : 16);
         fill(l, dim3(blocks, n), s);
     }
 };

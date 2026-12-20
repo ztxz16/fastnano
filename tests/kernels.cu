@@ -474,7 +474,7 @@ static void testGrouped(bool direct) {
     l.records = b.make<Expert>(2);
     l.expertStride = 1;
     w.order = b.make<int>(routes);
-    w.sorted = b.make<int>(routes);
+    w.sorted = b.make<int>(3 * Experts);
     auto *resident = b.make<int>(Experts);
     std::fill_n(resident, Experts, -1);
     resident[1] = 0;
@@ -489,14 +489,15 @@ static void testGrouped(bool direct) {
         for (auto &v : rec.s2) v = 120 + rng() % 3;
     }
     SortRoutes<<<1, Experts>>>(w, routes, direct ? nullptr : resident);
-    if (!direct) GroupRoutes<<<1, Experts>>>(w.sorted, routes, w.jobs, w.numJobs, 0);
+    if (!direct) GroupRoutes<<<1, Experts>>>(w.sorted, routes, w.jobs, w.numJobs);
     TensorExpert<true><<<dim3(ExpertDim / TensorColumns, maxJobs(routes)), 128>>>(w, l);
     TensorExpert<false><<<dim3(Latent / TensorColumns, maxJobs(routes)), 128>>>(w, l);
     check(cudaDeviceSynchronize());
     if (!direct) {
-        expect(std::is_sorted(w.sorted, w.sorted + routes, std::greater<int>()), "cache hit ordering");
-        for (int i = 0; i < routes; ++i)
-            expect(w.sorted[i] == w.routes[w.order[i]], "route permutation");
+        expect(w.sorted[0] == 1 && w.sorted[1] == 0 && w.sorted[2] == -1, "cache hit ordering");
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < w.sorted[2 * Experts + j]; ++i)
+                expect(w.sorted[j] == w.routes[w.order[w.sorted[Experts + j] + i]], "route permutation");
     }
     const float lut[] = {0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
     for (int slot = 0; slot < routes; ++slot) {
