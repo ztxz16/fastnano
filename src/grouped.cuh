@@ -1,140 +1,7 @@
 #pragma once
-#include "experts.cuh"
+#include "jobs.cuh"
 
 namespace fastnano {
-
-// W1 and W2 share the same route tiles. Tails have no padding reads.
-#if FASTNANO_SM7X == 75
-// Reuse a decoded MXFP4 fragment across six groups of eight routes.
-constexpr int TensorGroup = 48;
-#else
-constexpr int TensorGroup = 32;
-#endif
-struct Job {
-    // Offset into the route permutation, valid on both TP ranks.
-    int expert, count, first;
-};
-
-// The first row of each expert can start a job. Every additional job
-// requires another full group of rows for that expert.
-constexpr int maxJobs(int rows, int keys = Experts) {
-    return rows <= keys ? rows : keys + (rows - keys) / TensorGroup;
-}
-
-__device__ inline void appendJobs(Job *jobs, int *total, int expert, int first, int count) {
-    int j = atomicAdd(total, (count + TensorGroup - 1) / TensorGroup);
-    for (int i = 0; i < count; i += TensorGroup)
-        jobs[j++] = {expert, min(TensorGroup, count - i), first + i};
-}
-
-// Keep each expert's tokens contiguous in both projections. Consume or
-// protect hits before admitting misses so later tiles never lose their hits.
-// All writes still use the original token and rank, including split batches.
-// Compact mode emits one key per bucket for the LRU, rather than one key
-// per route. The permutation still spans every token and top-k position.
-template<bool Compact = false>
-__global__ void SortRoutes(Work w, int n, const int *keyToSlot, unsigned long long *hitCount = nullptr,
-                           unsigned long long *age = nullptr, int wave = 0, int keep = 0) {
-    __shared__ int offsets[Experts], hits, misses, total;
-    __shared__ int last[Compact ? Experts : 1];
-    int e = threadIdx.x;
-    offsets[e] = 0;
-    if constexpr (Compact) last[e] = -1;
-    if (!e) hits = misses = total = 0;
-    __syncthreads();
-    for (int i = e; i < n; i += Experts) {
-        int id = w.routes[i];
-        atomicAdd(offsets + id, 1);
-        if constexpr (Compact) atomicMax(last + id, i);
-    }
-    __syncthreads();
-    bool hit = !keyToSlot || keyToSlot[e] >= 0;
-    int count = offsets[e];
-    if constexpr (Compact) {
-        // Defer hits in the last wave to keep the suffix hot for decode.
-        // The regular LRU hit restores their age when that wave runs.
-        if (!keep && age && hit && count && last[e] >= n - wave) {
-            age[keyToSlot[e]] = ~0ull;
-            hit = false;
-        }
-        if (hit) last[e] = -1;
-        else if (keep && count) last[e] += (last[e] >= n - 2 * Selected ? MaxPrefill + 1 : count) * n;
-    }
-    int at = count ? atomicAdd(hit ? &hits : &misses, Compact || keyToSlot ? 1 : count) : 0;
-    int start = keyToSlot && count ? atomicAdd(&total, count) : 0;
-    __syncthreads();
-    if (!hit) at += hits;
-    offsets[e] = keyToSlot ? start : at;
-    if (!Compact && !keyToSlot && count) appendJobs(w.jobs, &total, e, at, count);
-    __syncthreads();
-    if (!Compact && !keyToSlot && !e) *w.numJobs = total;
-    for (int i = e; i < n; i += Experts) {
-        int id = w.routes[i];
-        int j = atomicAdd(offsets + id, 1);
-        w.order[j] = i;
-    }
-    if constexpr (Compact) {
-        // Reuse routes only after the last scatter has read its input.
-        __syncthreads();
-        // Last-use positions give every deferred key a unique rank.
-        if (!hit && count) {
-            at = hits;
-            for (int i = 0; i < Experts; ++i)
-                at += last[i] >= 0 && last[i] < last[e];
-        }
-        if (count) {
-            // The first hits cover the first transfer. Weave subsequent
-            // hits through temporary misses, leaving real evictions last.
-            int transient = keep ? max(0, misses - keep) : 0;
-            bool staged = !hit && at < hits + transient;
-            if (transient && hits > wave && at >= wave && (hit || staged)) {
-                int rest = hits - wave, span = rest + transient;
-                at = wave + (hit ? (at - wave) * span / rest : ((at - hits + 1) * span - 1) / transient);
-            }
-            w.routes[at] = e + (staged ? Experts : 0);
-            w.sorted[at] = start;
-            w.sorted[Experts + at] = count;
-        }
-        if (e >= hits + misses) w.routes[e] = -1;
-        // The LRU itself accounts for the first access to every key.
-        if (!e && hitCount) *hitCount += n - hits - misses;
-    } else if (keyToSlot) {
-        if (count) {
-            w.sorted[at] = e;
-            w.sorted[Experts + at] = start;
-            w.sorted[2 * Experts + at] = count;
-        }
-        if (e >= hits + misses) w.sorted[e] = -1;
-        if (!e && hitCount) *hitCount += n - hits - misses;
-    }
-}
-
-#if FASTNANO_SM7X == 75
-// plan() rewrites each key to its GPU slot. Both projections consume the
-// same jobs, including the tail of an expert with more than 32 routes.
-__global__ void ExpertJobs(Work w, int first, int n) {
-    __shared__ int total;
-    if (!threadIdx.x) total = 0;
-    __syncthreads();
-    int i = first + threadIdx.x;
-    if (threadIdx.x < n && w.routes[i] >= 0)
-        appendJobs(w.jobs, &total, w.routes[i], w.sorted[i], w.sorted[Experts + i]);
-    __syncthreads();
-    if (!threadIdx.x) *w.numJobs = total;
-}
-#endif
-
-// The LRU replaced the first plane of keys with physical slot IDs.
-__global__ void GroupRoutes(const int *tile, int n, Job *jobs, int *numJobs) {
-    __shared__ int total;
-    if (!threadIdx.x) total = 0;
-    __syncthreads();
-    int i = threadIdx.x;
-    if (i < n && tile[i] >= 0)
-        appendJobs(jobs, &total, tile[i], tile[Experts + i], tile[2 * Experts + i]);
-    __syncthreads();
-    if (!threadIdx.x) *numJobs = total;
-}
 
 // Expand four checkpoint E2M1 values with their original E8M0 scale.
 // The portable path looks up the magnitude and copies each sign bit.
@@ -251,13 +118,6 @@ __device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job 
 }
 
 #if FASTNANO_SM7X == 75
-// For W2, keep a lossless representation in the routed activation buffer.
-// The common path stores exact shifted halves. Keep both the original BF16
-// and column for every value that cannot round-trip through this conversion.
-// Overflow rows remain in the original format for direct BF16 dot products.
-constexpr int FixStride = 512;
-constexpr int MaxFix = FixStride / 2 - 1;
-static_assert(Selected * FixStride <= DenseDim);
 __global__ void IndexTiny(Work w, bool keepInexact = false) {
     int id = blockIdx.x;
     if (id >= *w.numJobs) return;
@@ -333,9 +193,6 @@ __global__ void IndexTiny(Work w, bool keepInexact = false) {
         }
     }
 }
-
-constexpr int LatentStride = Latent + 8;
-static_assert(LatentStride <= Selected * FixStride);
 
 // Prepare one copy per input token for all its routed experts. The four
 // consecutive half pairs of each lane map directly to four m16n8k8 ops.
@@ -618,17 +475,5 @@ __global__ void TensorExpert(Work w, Layer l, const Expert *stage = nullptr) {
 #endif
 }
 
-template<bool Single>
-inline void tensorExperts(Work w, Layer l, int n, int jobs, cudaStream_t s) {
-#if FASTNANO_SM7X == 75
-    if constexpr (Single) w.corrections = reinterpret_cast<short *>(w.sharedUp);
-    if (w.corrections) PackLatent<<<n, Latent / 8, 0, s>>>(w);
-#endif
-    TensorExpert<true><<<dim3(ExpertDim / TensorColumns, jobs), 128, 0, s>>>(w, l);
-#if FASTNANO_SM7X == 75
-    if (w.corrections) IndexTiny<<<jobs, 256, 0, s>>>(w, Single);
-#endif
-    TensorExpert<false><<<dim3(Latent / TensorColumns, jobs), 128, 0, s>>>(w, l);
-}
 
 } // namespace fastnano

@@ -1,28 +1,7 @@
 #pragma once
-
-#include "kernels.cuh"
+#include "attention.h"
 
 namespace fastnano {
-
-// Flatten equal-width Decode/verification rows into one grid. Each
-// sequence still addresses its own causal position, index and KV rows.
-// A request keeps its own mapped KV, recent ring and deduplication plane.
-struct AttentionBatch {
-    struct Span {
-        const int *position;
-        BF *index, *kv;
-        BF *cold = nullptr;
-        RecentKV recent{};
-    } spans[4];
-    int width;
-
-    __device__ int position(const Work &w, int token) const {
-        if (!width) return *w.position + token;
-        return *spans[token / width].position + token % width;
-    }
-
-    __device__ int plane(int token) const { return width ? token / width : 0; }
-};
 
 // Round in groups of 128 like the FP8 DSA cache, storing the resulting values
 // in BF16 for the native dot products. The final CTA handles shortcut routing.
@@ -199,7 +178,6 @@ __global__ void TiledIndex(Work batch, const BF *cache, int first, int count,
     }
 }
 
-constexpr int ParallelSelectionMin = 16384;
 // Parallel radix passes for decode and long prefill tiles reuse idle
 // attention scratch. Each block writes its own histogram, then one CTA
 // identifies the next cutoff byte.
@@ -512,7 +490,6 @@ __global__ void SelectPositions(Work batch, int first = 0, const __grid_constant
 
 // Resolve cold rows once per query for all 16 heads. The full index stays
 // on device, so a long-context step reads at most Top rows from host memory.
-constexpr int StageRows = 8;
 __global__ void StageContiguous(BF *dst, const BF *src, const int *position, int count, int hot) {
     int n = *position + count - hot;
     for (int row = blockIdx.x; row < n; row += gridDim.x) {

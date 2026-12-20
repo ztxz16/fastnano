@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels.cuh"
+#include "device.cuh"
 #if CUDART_VERSION >= 12080
 #include <cuda_fp4.h>
 #endif

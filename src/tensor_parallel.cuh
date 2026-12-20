@@ -1,12 +1,10 @@
 #pragma once
 
 #include "batch.cuh"
-#include "grouped.cuh"
+#include "routes.cuh"
 #include "weights.cuh"
 #include <nccl.h>
-#if FASTNANO_SM7X == 75
-#include "sm75.cuh"
-#endif
+#include "peer.cuh"
 
 namespace fastnano {
 
@@ -180,14 +178,6 @@ inline void checkNccl(ncclResult_t status) {
         throw std::runtime_error(std::string("fastnano TP NCCL: ") + ncclGetErrorString(status));
 }
 
-// A device kernel avoids queueing tiny cross-device copies behind
-// outstanding PCIe reads in a captured graph.
-template <class T>
-__global__ void PullTile(T *dst, const T *src, int count, int stride) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) dst[blockIdx.y * count + i] = src[blockIdx.y * stride + i];
-}
-
 __global__ void PullRoutes(Work dst, Work src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n * Selected) dst.routes[i] = src.routes[i];
@@ -242,7 +232,7 @@ __global__ void SplitFFN(Work w, Layer l, const BF *input) {
 }
 #endif
 
-struct TensorParallel {
+struct TensorParallel : PeerStream {
     // The two communicators are private to this session. Neither rank
     // dereferences memory on the other GPU in NCCL mode.
     ncclComm_t comm[2]{};
@@ -251,29 +241,23 @@ struct TensorParallel {
     // two-rank transfers on a set of pre-captured staging sizes.
     cudaGraphExec_t links[2][32]{};
     size_t linkBytes = 0;
-    int scratchRows = 0;
     BF *send[2]{}, *recv[2]{};
     int *cachePlan = nullptr;
-    int main, peer;
+    int main;
     Storage storage;
-    cudaStream_t stream = nullptr;
-    cudaEvent_t ready = nullptr, done = nullptr;
     VocabHead head{};
-    bool splitDense = false;
     bool compact = false;
     Job *localJobs = nullptr, *peerJobs = nullptr;
     int *localCount = nullptr, *peerCount = nullptr;
 #if FASTNANO_SM7X == 75
     MatrixEngine *ownerGemm = nullptr;
     BF *ownerScratch = nullptr;
-    MatrixEngine peerGemm;
     SideStream relay;
 #endif
     SideStream transfers[2], resident[2];
-    Work work{};
     size_t available = 0;
 
-    TensorParallel(int device, int other, int backend) : main(device), peer(other) {
+    TensorParallel(int device, int other, int backend) : PeerStream(other), main(device) {
         require(backend >= 0 && backend <= 2, "invalid tensor parallel backend");
         int a = 0, b = 0;
         if (backend != 2) {
@@ -487,12 +471,6 @@ struct TensorParallel {
         checkNccl(status);
     }
 
-    void begin(cudaStream_t s) {
-        check(cudaEventRecord(ready, s));
-        DeviceGuard guard(peer);
-        check(cudaStreamWaitEvent(stream, ready));
-    }
-
     void finish(cudaStream_t s) {
         {
             DeviceGuard guard(peer);
@@ -531,17 +509,6 @@ struct TensorParallel {
         finish(s);
     }
 
-    // Event edges join the second stream back into the owner's CUDA graph.
-    template<class Fn>
-    void fork(cudaStream_t owner, Fn fn) {
-        begin(owner);
-        DeviceGuard guard(peer);
-        fn();
-        check(cudaEventRecord(done, stream));
-    }
-
-    void join(cudaStream_t owner) { check(cudaStreamWaitEvent(owner, done)); }
-
     void copy(void *dst, const void *src, size_t bytes) {
         check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
     }
@@ -575,15 +542,7 @@ struct TensorParallel {
         if (n < 2048 || (n * Width <= MatrixEngine::Out && n * K <= MatrixEngine::Elements))
             return peerGemm.multiply(n, Width, K, matrix, scratch, out, K, ld);
         BF *stage = peerScratch<K, Width>(n) + Width * K;
-        peerGemm.run(n, Width, K, matrix, scratch, K, stage, Width, false,
-                     [&](int j, int i, int cols, int rows) {
-            relay.fork(stream, [&](cudaStream_t lane) {
-                check(cudaMemcpy2DAsync(out + j * ld + i, ld * sizeof(BF), stage + j * Width + i,
-                                        Width * sizeof(BF), rows * sizeof(BF), cols,
-                                        cudaMemcpyDeviceToDevice, lane));
-            });
-        });
-        relay.join(stream);
+        peerGemm.relayTo(n, Width, K, matrix, scratch, stage, out, ld, relay);
     }
 
     void prefillProject(BF *input, BF *out, Layer l, int n, cudaStream_t s, bool planning) {

@@ -94,6 +94,6 @@ int main(int argc, char **argv) {
 
 ## 调试建议
 
-建议只编译一个实际使用的 GPU 架构。改服务或文件读取时，Ninja 只重编普通 C++ 与相关链接目标。改视觉或采样时只重编对应 CUDA 单元。当前模型 CUDA 核心集中为一个翻译单元，多个头文件共享设备端内联逻辑，无需设备端跨单元链接。默认用 Release 和 nvcc 并行编译。开发构建只用于迭代，不用其结果作正式性能承诺。
+建议只编译实际使用的 GPU 架构。稀疏注意力、分组专家计算和 SM7x 稠密投影分别由 [attention.cu](../src/attention.cu)、[grouped.cu](../src/grouped.cu) 和 [matrix.cu](../src/matrix.cu) 启动。在主机端分开调用，设备函数仍可内联，不需要 CUDA 设备链接。改共享的 `device.cuh` 或工作区布局仍会重编多个文件。
 
 新增请求字段要同时考虑输入容量、每槽状态重置、输出上限与断连。新增算子先为最坏形状划好空间，并在 `prepare` 触达首次使用会分配的代码。把不规则尾块、冷 KV、不同草稿验证宽度和非常用槽组合都加入测试。新增分配入口同时补 [负向用例](../tests/guard.cpp) 和 [设备检查](../tests/device_audit.cpp)。

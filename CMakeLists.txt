@@ -17,16 +17,23 @@ add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_${FASTNANO_ARCH}>
     $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread>
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>)
-option(FASTNANO_QUICK "Reduce nvcc optimization for local iteration" OFF)
+option(FASTNANO_QUICK "Reduce host optimization in CUDA files for local iteration" OFF)
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3)
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--split-compile=8>)
 endif()
 if(FASTNANO_QUICK)
-    add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--Ofast-compile=mid>)
+    # Retain the device optimizer. Disabling it can exceed the register limit
+    # for wide CTAs. nvcc -O controls the host compiler.
+    string(REGEX REPLACE "(^| )-O[0-3]( |$)" " " CMAKE_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE}")
+    string(APPEND CMAKE_CUDA_FLAGS_RELEASE " -O1")
 endif()
 include_directories(include src)
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-add_library(fastnano_core STATIC src/fastnano.cu src/loader.cpp src/vision.cu src/image.cpp src/sampling.cu)
+add_library(fastnano_core STATIC src/fastnano.cu src/attention.cu src/grouped.cu
+    src/loader.cpp src/vision.cu src/image.cpp src/sampling.cu)
+if(FASTNANO_ARCH STREQUAL "70" OR FASTNANO_ARCH STREQUAL "75")
+    target_sources(fastnano_core PRIVATE src/matrix.cu)
+endif()
 target_link_libraries(fastnano_core PUBLIC CUDA::cudart CUDA::cublas CUDA::cublasLt ${NCCL} Threads::Threads)
 add_library(firewall OBJECT src/guard.cpp)
 target_link_libraries(firewall PUBLIC CUDA::cudart)

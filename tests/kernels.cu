@@ -2,6 +2,7 @@
 #include "attention.cuh"
 #include "batch.cuh"
 #include "grouped.cuh"
+#include "routes.cuh"
 #include "lru.cuh"
 #ifdef FASTNANO_SM7X
 #include "sm75.cuh"

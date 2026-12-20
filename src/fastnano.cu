@@ -524,7 +524,7 @@ class Engine {
         if (blas.planning) return;
         d.position = draft.position;
         DraftCachePosition<<<1, 1, 0, s>>>(d.position, w.position, n + tail);
-        SparseCache<true><<<dim3(5, 1, n), 128, 0, s>>>(d, l);
+        cacheDraft(d, l, n, s);
     }
 
     template<bool KeysOnly>
@@ -558,7 +558,7 @@ class Engine {
             Work row = laneWork(id, j);
             DraftCachePosition<<<1, 1, 0, s>>>(draft.position + j, row.position, 1);
             row.position = draft.position + j;
-            SparseCache<true><<<5, 128, 0, s>>>(row, draftLayer(id));
+            cacheDraft(row, draftLayer(id), 1, s);
         }
     }
 
@@ -913,10 +913,7 @@ public:
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, device));
         require(prop.major >= 7, "requires SM70 or newer");
-        cudaFuncAttributes attr{};
-        check(cudaFuncGetAttributes(&attr, TensorExpert<true>));
-        const int target = prop.major == 7 ? 70 : 80;
-        require(attr.binaryVersion >= target && attr.ptxVersion >= target, "incompatible fastnano CUDA build");
+        checkExpertTarget(prop.major == 7 ? 70 : 80);
         check(cudaStreamCreateWithFlags(&stream.handle, cudaStreamNonBlocking));
         stats = gpu.make<unsigned long long>(2);
         check(cudaMemset(stats, 0, 2 * sizeof(unsigned long long)));
@@ -2225,8 +2222,7 @@ public:
             // Short appends can need rolling KV even when a full chunk
             // stages the whole cold prefix contiguously.
             if (hot < capacity && (blas.streamExperts() || (tp && tp->splitDense))) {
-                StageSelected<<<1, 256, 0, s>>>(w, sequence().layers.front(), 0, 1, Top, nullptr);
-                ResolveSelected<<<1, 256, 0, s>>>(w.indices, 1, hot, Top, nullptr);
+                bindStaging(w, sequence().layers.front(), hot, s);
             }
 #endif
             // Bind the large projection and the P2P partition/emit kernels.
