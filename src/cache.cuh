@@ -291,8 +291,28 @@ struct Cache {
     void startDecode(Work w, Layer l, int rows, bool fill, cudaStream_t s) const {
         auto &tp = *transport;
         if (fill) plan(l, w.routes, rows * Selected, s);
-        // Each rank queues W1 and W2 immediately after its own transfers.
+        // For a larger tile, run resident experts during this rank's
+        // transfers. Both streams scatter to disjoint original routes.
         tp.onExpertStreams(s, [&](bool peer, cudaStream_t lane) {
+            if (fill && rows >= 4 && rows * Selected <= DecodeRoutes) {
+                int routes = rows * Selected;
+                auto row = peer ? tp.work : w;
+                auto *records = peer ? l.peerRecords : l.records;
+                if (peer) {
+                    PullRoutes<<<(rows * (Latent / 8) + 127) / 128, 128, 0, lane>>>(row, w, rows);
+                    row.expertDown = w.expertDown;
+                }
+                auto &hits = tp.resident[peer];
+                hits.fork(lane, [&](cudaStream_t stream) {
+                    if (peer) DecodeJobs<true><<<1, DecodeRoutes, 0, stream>>>(row, l.placement, routes, dest, count);
+                    else DecodeJobs<false><<<1, DecodeRoutes, 0, stream>>>(row, l.placement, routes, dest, count);
+                    runDecodeJobs(row, records, routes, stream);
+                });
+                fillRank(l, dim3(tp.splitDense ? 6 : 32), peer, lane);
+                hits.join(lane);
+                runDecodeJobs(row, records, routes, lane, true);
+                return;
+            }
             if (fill) fillRank(l, dim3(tp.splitDense ? 6 : 32), peer, lane);
             if (peer) tp.owned<true, false>(w, l, rows, rows * Selected, true, lane);
             else tp.owned<false, false>(w, l, rows, rows * Selected, true, lane);

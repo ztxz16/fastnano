@@ -245,7 +245,7 @@ public:
 
     // Only q at this position and earlier is visible. Never undo an earlier
     // decision after seeing a later distribution conditioned on that draw.
-    Action Step(int index, const float *peaks, double now) {
+    Action Step(int index, const float *peaks, double now, int limit) {
         if (index < 0 || index >= Limit() || !live) return Action::Discard;
         if (!peaks) return Action::Finish;
         auto &cost = index ? nextDraft : firstDraft;
@@ -267,7 +267,7 @@ public:
         // Use the first step as a ceiling only until continuations warm up.
         const double step = nextDraft.Known() ? nextDraft.value :
             (nextDraft.value > 0 ? std::min(firstDraft.value, nextDraft.value) : firstDraft.value);
-        if (ShouldContinue(index, Limit(), expected, next, added, std::max(keep, drop), spent, step))
+        if (ShouldContinue(index, limit, expected, next, added, std::max(keep, drop), spent, step))
             return Action::Continue;
         return stop;
     }

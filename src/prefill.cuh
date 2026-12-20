@@ -485,20 +485,23 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
             ResolveSelected<<<count * Top / 256, 256, 0, s>>>(w.indices + start * Top, count, l.hot, slots, table);
             rowsLayer.cold = w.stage;
         }
-        // Only combine adjacent verification rows within a single lane.
-        // Packed batches and multi-tile prefill retain their own layouts.
-        const bool share = stage && !prefill && !lanes.width && n > 1 && n <= StageRows;
+        // Keep each lane's verification rows in the same staging pass.
+        // Marks refer to global token rows, but the stage is reused per pass.
+        int width = lanes.width ? lanes.width : n;
+        const bool share = stage && !prefill && width > 1 && width <= StageRows;
         const unsigned *shared = share ? w.scores : nullptr;
-        if (share) MarkCold<<<dim3((Top + 255) / 256, n), 256, 0, s>>>(w, l.hot);
-        int step = stage ? StageRows : count;
+        if (share) MarkCold<<<dim3((Top + 255) / 256, n), 256, 0, s>>>(w, l.hot, lanes);
+        int step = !stage ? count : share ? StageRows / width * width : StageRows;
         for (int i = 0; i < count; i += step) {
             int rows = std::min(step, count - i);
-            if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, shared);
+            if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, shared, lanes);
 #ifdef FASTNANO_SM7X
             if (prefill) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, rows), SharedThreads, 0, s>>>(w, rowsLayer, start + i);
 #else
             if (prefill) PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, rowsLayer, start + i);
 #endif
+            else if (lanes.width && rows >= 4)
+                SharedAttention<4><<<dim3(Splits, AttnHeads / 4, rows), SharedThreads, 0, s>>>(w, l, start + i, lanes, shared);
             else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i, lanes, shared);
         }
         AttentionMerge<<<dim3(AttnHeads, 1, count), Head, 0, s>>>(w, start, lanes);

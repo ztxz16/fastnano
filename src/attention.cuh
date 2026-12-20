@@ -6,11 +6,13 @@ namespace fastnano {
 
 // Flatten equal-width Decode/verification rows into one grid. Each
 // sequence still addresses its own causal position, index and KV rows.
-// The single-span path also handles chunked Prefill and cold KV staging.
+// A request keeps its own mapped KV, recent ring and deduplication plane.
 struct AttentionBatch {
     struct Span {
         const int *position;
         BF *index, *kv;
+        BF *cold = nullptr;
+        RecentKV recent{};
     } spans[4];
     int width;
 
@@ -18,6 +20,8 @@ struct AttentionBatch {
         if (!width) return *w.position + token;
         return *spans[token / width].position + token % width;
     }
+
+    __device__ int plane(int token) const { return width ? token / width : 0; }
 };
 
 // Round in groups of 128 like the FP8 DSA cache, storing the resulting values
@@ -63,12 +67,15 @@ __global__ void SparseCache(Work batch, const __grid_constant__ Layer l, const _
 #endif
         index[pos * Index + i] = q;
     } else if (group < 4) {
-        BF *dest = lanes.width ? lanes.spans[blockIdx.z / lanes.width].kv - size_t(pos) * l.kvStride : l.kvRow(pos);
+        const auto &span = lanes.spans[lanes.plane(blockIdx.z)];
+        BF *dest = !lanes.width ? l.kvRow(pos) :
+                   pos < l.hot ? span.kv - size_t(pos) * l.kvStride : span.cold + size_t(pos - l.hot) * 2 * Head;
         dest[group * Index + i] = l.draft ? BF(x) : q;
         // Also replace rejected speculative rows, even when not selected.
-        if (l.recent.rows && pos >= l.hot) {
-            l.recent.row(pos)[group * Index + i] = q;
-            if (!group && !i) l.recent.tags[pos % l.recent.rows] = pos + 1;
+        const auto &recent = lanes.width ? span.recent : l.recent;
+        if (recent.rows && pos >= l.hot) {
+            recent.row(pos)[group * Index + i] = q;
+            if (!group && !i) recent.tags[pos % recent.rows] = pos + 1;
         }
     } else {
         p[i] = q;
@@ -554,43 +561,54 @@ __global__ void ResolveSelected(int *ids, int count, int hot, int slots, int *ta
 // plane is dead after selection. Assign each selected cold position exactly
 // one staging row, including when the window straddles the top-k boundary.
 // No clear is needed: every lookup is preceded by a write in this window.
-__global__ void MarkCold(Work batch, int hot) {
+__global__ void MarkCold(Work batch, int hot, const __grid_constant__ AttentionBatch lanes = {}) {
     int token = blockIdx.y, row = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = *batch.position + token + 1;
+    int n = lanes.position(batch, token) + 1;
     if (row >= Top || row >= n) return;
     int slot = token * Top + row;
     int pos = n <= Top ? row : batch.indices[slot];
-    if (pos >= hot) atomicExch(batch.scores + pos, unsigned(slot));
+    if (pos >= hot) atomicExch(batch.scores + lanes.plane(token) * batch.capacity + pos, unsigned(slot));
 }
 
-__global__ void GatherCold(Work batch, Layer l, int first, const unsigned *shared = nullptr) {
+__global__ void GatherCold(Work batch, const __grid_constant__ Layer l, int first, const unsigned *shared = nullptr,
+                           const __grid_constant__ AttentionBatch lanes = {}) {
     int row = blockIdx.x, token = first + blockIdx.z;
-    int n = *batch.position + token + 1;
+    int n = lanes.position(batch, token) + 1;
     if (row >= n) return;
     int pos = n <= Top ? row : batch.indices[token * Top + row];
-    if (pos < l.hot || (shared && shared[pos] != blockIdx.z * Top + row)) return;
-    const BF *src = l.cold + (pos - l.hot) * 2 * Head;
+    int lane = lanes.plane(token);
+    if (pos < l.hot || (shared && shared[lane * batch.capacity + pos] != token * Top + row)) return;
+    const auto &span = lanes.spans[lane];
+    const auto &recent = lanes.width ? span.recent : l.recent;
+    const BF *src = (lanes.width ? span.cold : l.cold) + (pos - l.hot) * 2 * Head;
     BF *dst = batch.stage + (blockIdx.z * Top + row) * 2 * Head;
-    if (l.recent.rows && pos >= *batch.position + int(gridDim.z) - l.recent.rows) {
+    int end = lanes.width ? *span.position + lanes.width : *batch.position + int(gridDim.z);
+    if (recent.rows && pos >= end - recent.rows) {
         __shared__ bool hit;
         if (!threadIdx.x) {
-            int &tag = l.recent.tags[pos % l.recent.rows];
+            int &tag = recent.tags[pos % recent.rows];
             hit = tag == pos + 1;
             tag = pos + 1;
         }
         __syncthreads();
         if (hit) return;
-        dst = l.recent.row(pos);
+        dst = recent.row(pos);
     }
     reinterpret_cast<Vec8 *>(dst)[threadIdx.x] = reinterpret_cast<const Vec8 *>(src)[threadIdx.x];
 }
 
 __device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, int j,
-                                        const unsigned *shared = nullptr) {
+                                        const unsigned *shared = nullptr, const AttentionBatch &lanes = {}, int token = 0) {
     int pos = n <= Top ? j : w.indices[j];
-    if (pos < l.hot || l.cold == w.stage) return l.kvRow(pos);
-    if (l.recent.rows && pos >= *w.position + int(gridDim.z) - l.recent.rows) return l.recent.row(pos);
-    unsigned slot = shared ? shared[pos] : blockIdx.z * Top + j;
+    int lane = lanes.plane(token);
+    const auto &span = lanes.spans[lane];
+    if (pos < l.hot) return (lanes.width ? span.kv : l.kv) - size_t(pos) * l.kvStride;
+    if (!lanes.width && l.cold == w.stage) return l.kvRow(pos);
+    const auto &recent = lanes.width ? span.recent : l.recent;
+    int end = lanes.width ? *span.position + lanes.width : *w.position + int(gridDim.z);
+    if (recent.rows && pos >= end - recent.rows) return recent.row(pos);
+    int first = token - int(blockIdx.z);
+    unsigned slot = shared ? shared[lane * w.capacity + pos] - first * Top : blockIdx.z * Top + j;
     return w.stage + slot * 2 * Head;
 }
 
@@ -602,19 +620,20 @@ constexpr int SharedThreads = 64;
 constexpr int SharedThreads = Head;
 #endif
 template <int HeadsPerWarp>
-__global__ void SharedAttention(Work batch, Layer l, int first) {
+__global__ void SharedAttention(Work batch, const __grid_constant__ Layer l, int first,
+                                const __grid_constant__ AttentionBatch lanes = {}, const unsigned *shared = nullptr) {
     constexpr int H = HeadsPerWarp;
     constexpr int Warps = SharedThreads / 32, Columns = Head / SharedThreads;
     static_assert(SharedThreads >= Tile && Head % SharedThreads == 0);
     int token = first + blockIdx.z, start = blockIdx.x * Tile;
     Work w = batch.row(token);
-    int n = *w.position + token + 1, len = min(n - start, Tile);
+    int n = lanes.position(w, token) + 1, len = min(n - start, Tile);
     if (len <= 0) return;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int head = blockIdx.y * H;
     __shared__ const BF *rows[Tile];
     __shared__ float scores[H][Tile];
-    if (threadIdx.x < len) rows[threadIdx.x] = attentionRow(w, l, n, start + threadIdx.x);
+    if (threadIdx.x < len) rows[threadIdx.x] = attentionRow(w, l, n, start + threadIdx.x, shared, lanes, token);
     Vec8 q[H];
 #pragma unroll
     for (int h = 0; h < H; ++h) q[h] = reinterpret_cast<const Vec8 *>(w.projected + (head + h) * Head)[lane];
@@ -682,13 +701,7 @@ __global__ void AttentionTiles(Work batch, const __grid_constant__ Layer l, int 
     __shared__ float scores[Tile];
     __shared__ const BF *rows[Tile];
     int t = threadIdx.x;
-    if (t < len) {
-        int j = start + t;
-        if (lanes.width) {
-            int pos = n <= Top ? j : w.indices[j];
-            rows[t] = lanes.spans[token / lanes.width].kv - size_t(pos) * l.kvStride;
-        } else rows[t] = attentionRow(w, l, n, j, shared);
-    }
+    if (t < len) rows[t] = attentionRow(w, l, n, start + t, shared, lanes, token);
     __syncthreads();
     for (int j = t >> 5; j < len; j += 8) {
         float v = dot<Head>(w.projected + h * Head, rows[j]);

@@ -21,7 +21,7 @@ __device__ inline void dotRows(const BF *matrix, const BF *x, int stride, T *out
     }
     float sum[N] = {};
     int lane = threadIdx.x & 31;
-    #pragma unroll 2
+    #pragma unroll (N >= 8 ? 1 : 2)
     for (int i = lane * 8; i < Dim; i += 256) {
         float weight[8];
         if constexpr (Packed) {

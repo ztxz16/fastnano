@@ -399,7 +399,8 @@ __device__ inline void packedDot(const BF *input, PackedRows head, int row, T *o
     int lane = threadIdx.x & 31;
     auto meta = head.rows[row];
     float sum[N] = {};
-    #pragma unroll 4
+    // Larger verification blocks already have enough independent sums.
+    #pragma unroll (N >= 8 ? 1 : 4)
     for (int b = 0; b < PackedRows::Blocks; ++b) {
         float weight[8];
         unpackBlock(head, meta, b, lane, weight);

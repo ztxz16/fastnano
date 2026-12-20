@@ -27,8 +27,7 @@ __global__ void EmitJobs(Work w, int phase, Placement placement = {}, bool peer 
     if (!i) *w.numJobs = total;
 }
 
-// Compact jobs on each rank without duplicating the permutation. Decode
-// uses individual routes and preserves their original top-10 ordering.
+// Compact prefill jobs on each rank without duplicating the permutation.
 __global__ void PlaceJobs(Work w, Placement placement, bool peer, const Job *input, const int *length) {
     __shared__ int total;
     if (!threadIdx.x) total = 0;
@@ -59,6 +58,95 @@ __global__ void LocalExpert(Work w, const Expert *records, Placement placement) 
         float x = expertDot<ExpertDim>(rec.w2, rec.s2, w.expertUp + i * ExpertDim, row);
         if (!(threadIdx.x & 31)) w.expertDown[i * Latent + row] = BF(x);
     }
+}
+
+// Keep up to four byte offsets in one word. Jobs grow from either end of
+// the same preallocated array. The high half of numJobs counts misses.
+constexpr int DecodeRoutes = 256;
+template<bool Peer>
+__global__ void DecodeJobs(Work w, Placement placement, int routes, const int *dest = nullptr,
+                           const int *missCount = nullptr) {
+    __shared__ int slots[DecodeRoutes], misses[DecodeRoutes], total, pending;
+    int i = threadIdx.x;
+    int count = missCount ? *missCount : 0;
+    if (!i) total = pending = 0;
+    if (i < routes) slots[i] = w.routes[i];
+    if (i < count) misses[i] = dest[i];
+    __syncthreads();
+    if (i < routes) {
+        int slot = slots[i], id = placement.locate(slot);
+        if ((id < 0) == Peer) {
+            int before = 0;
+            for (int j = 0; j < i; ++j) before += slots[j] == slot;
+            if (!(before % 4)) {
+                unsigned offsets = i;
+                int size = 1;
+                for (int j = i + 1; j < routes && size < 4; ++j)
+                    if (slots[j] == slot) offsets |= unsigned(j) << (8 * size++);
+                bool wait = false;
+                for (int j = 0; j < count; ++j) wait |= slot == misses[j];
+                int job = wait ? routes - 1 - atomicAdd(&pending, 1) : atomicAdd(&total, 1);
+                w.jobs[job] = {Peer ? ~id : id, size, int(offsets)};
+            }
+        }
+    }
+    __syncthreads();
+    if (!i) *w.numJobs = total | (pending << 16);
+}
+
+template<bool Up, int N>
+__device__ __forceinline__ void decodeRows(Work w, const Expert &rec, Job job) {
+    int row = rowId();
+    constexpr int D = Up ? Latent : ExpertDim;
+    int ids[N];
+    const BF *inputs[N];
+    float sum[N] = {};
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        ids[t] = (unsigned(job.first) >> (t < job.count ? 8 * t : 0)) & 255;
+        inputs[t] = Up ? w.latent + ids[t] / Selected * D : w.expertUp + ids[t] * D;
+    }
+    expertRows<D, N>(Up ? rec.w1 : rec.w2, Up ? rec.s1 : rec.s2, inputs, row, sum);
+    if (!(threadIdx.x & 31)) {
+#pragma unroll
+        for (int t = 0; t < N; ++t) if (t < job.count) {
+            if (Up) w.expertUp[ids[t] * ExpertDim + row] = clampRelu2(sum[t]);
+            else w.expertDown[ids[t] * Latent + row] = BF(sum[t]);
+        }
+    }
+}
+
+template<bool Up>
+__global__ void DecodeExperts(Work w, const Expert *records, int back) {
+    int count = (unsigned(*w.numJobs) >> (back ? 16 : 0)) & 65535;
+    for (int i = blockIdx.y; i < count; i += gridDim.y) {
+        Job job = w.jobs[back ? back - 1 - i : i];
+        auto &rec = records[job.expert];
+        if (job.count == 1) decodeRows<Up, 1>(w, rec, job);
+        else if (job.count == 2) decodeRows<Up, 2>(w, rec, job);
+        else decodeRows<Up, 4>(w, rec, job);
+    }
+}
+
+inline void runDecodeJobs(Work w, const Expert *records, int routes, cudaStream_t s, bool pending = false) {
+    // A single W1 job already spans 1024 CTAs. Avoid launching the
+    // worst-case grid twice per layer, especially for rare misses.
+    int jobs = std::min(routes, pending ? 4 : 12);
+    int back = pending ? routes : 0;
+    DecodeExperts<true><<<dim3(ExpertDim / 4, jobs), 128, 0, s>>>(w, records, back);
+    DecodeExperts<false><<<dim3(Latent / 4, jobs), 128, 0, s>>>(w, records, back);
+}
+
+template<bool Peer>
+inline void decodeExperts(Work w, const Expert *records, Placement placement, int n, cudaStream_t s) {
+    int routes = n * Selected;
+    if (n == 1 || routes > DecodeRoutes) {
+        LocalExpert<true, Peer><<<dim3(ExpertDim / 4, routes), 128, 0, s>>>(w, records, placement);
+        LocalExpert<false, Peer><<<dim3(Latent / 4, routes), 128, 0, s>>>(w, records, placement);
+        return;
+    }
+    DecodeJobs<Peer><<<1, DecodeRoutes, 0, s>>>(w, placement, routes);
+    runDecodeJobs(w, records, routes, s);
 }
 
 __global__ void ReturnExperts(Work w, BF *dst) {
@@ -181,7 +269,7 @@ struct TensorParallel {
     MatrixEngine peerGemm;
     SideStream relay;
 #endif
-    SideStream transfers[2];
+    SideStream transfers[2], resident[2];
     Work work{};
     size_t available = 0;
 
@@ -206,11 +294,13 @@ struct TensorParallel {
         relay.close();
         peerGemm.close();
 #endif
+        resident[1].close();
         transfers[1].close();
         if (stream) cudaStreamDestroy(stream);
         if (done) cudaEventDestroy(done);
         storage.clear();
         cudaSetDevice(main);
+        resident[0].close();
         transfers[0].close();
         if (ready) cudaEventDestroy(ready);
         cudaSetDevice(previous);
@@ -273,8 +363,10 @@ struct TensorParallel {
 #endif
         if (!nccl) {
             transfers[1].initTransfer();
+            resident[1].init();
             DeviceGuard ownerDevice(main);
             transfers[0].initTransfer();
+            resident[0].init();
         }
         // Up to four lanes, each with an initial token and three drafts.
         // Use separate inputs so an outstanding expert tile cannot alias
@@ -648,8 +740,7 @@ struct TensorParallel {
                 PullRoutes<<<(n * (Latent / 8) + 127) / 128, 128, 0, s>>>(row, w, n);
                 row.expertDown = w.expertDown;
             }
-            LocalExpert<true, Peer><<<dim3(ExpertDim / 4, jobs), 128, 0, s>>>(row, records, l.placement);
-            LocalExpert<false, Peer><<<dim3(Latent / 4, jobs), 128, 0, s>>>(row, records, l.placement);
+            decodeExperts<Peer>(row, records, l.placement, n, s);
         }
     }
 

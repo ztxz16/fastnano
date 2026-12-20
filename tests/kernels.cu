@@ -367,6 +367,66 @@ static void testPrefillAttention() {
     }
 }
 
+static void testColdBatch() {
+    // Four lanes of three rows need two passes through the eight-row stage.
+    // The lanes cross the hot and top-k boundaries at different positions.
+    constexpr int width = 3, rows = 4 * width, capacity = Top + 32, hot = Top - 4;
+    Buffers b;
+    Layer l{};
+    l.hot = capacity;
+    l.kvStride = 2 * Head;
+    Work w{};
+    w.capacity = capacity;
+    w.indices = b.make<int>(rows * Top);
+    w.scores = b.make<unsigned>(rows * capacity);
+    w.parts = b.make<float>(rows * AttnHeads * Splits * (Head + 2));
+    w.mix = b.make<BF>(rows * Queries);
+    w.projected = b.make<BF>(rows * GDP);
+    w.stage = b.make<BF>(StageRows * Top * 2 * Head);
+    AttentionBatch lanes{};
+    lanes.width = width;
+    auto pos = b.make<int>(4);
+    std::mt19937 rng(357);
+    auto fill = [&](BF *p, int count) {
+        for (int i = 0; i < count; ++i) p[i] = BF(float(int(rng() % 17) - 8) / 8.f);
+    };
+    fill(w.projected, rows * GDP);
+    for (int j = 0; j < 4; ++j) {
+        pos[j] = hot - 1 + j * 9;
+        auto &span = lanes.spans[j];
+        span.position = pos + j;
+        auto base = b.make<BF>(capacity * l.kvStride);
+        fill(base, capacity * l.kvStride);
+        span.kv = base + (capacity - 1) * l.kvStride;
+        span.cold = b.make<BF>((capacity - hot) * l.kvStride);
+        for (int i = hot; i < capacity; ++i)
+            std::copy_n(span.kv - i * l.kvStride, l.kvStride, span.cold + (i - hot) * l.kvStride);
+        if (j % 2) {
+            span.recent = {b.make<BF>(7 * l.kvStride), b.make<int>(7), 7};
+            std::fill_n(span.recent.tags, 7, 0);
+        }
+        for (int i = 0; i < width; ++i)
+            std::iota(w.indices + (j * width + i) * Top, w.indices + (j * width + i + 1) * Top,
+                      std::max(0, pos[j] + i + 1 - Top));
+    }
+    AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head>>>(w, l, 0, lanes);
+    AttentionMerge<<<dim3(AttnHeads, 1, rows), Head>>>(w, 0, lanes);
+    check(cudaDeviceSynchronize());
+    std::vector<BF> reference(w.mix, w.mix + rows * Queries);
+    l.hot = hot;
+    for (int pass = 0; pass < 2; ++pass) {
+        MarkCold<<<dim3(Top / 256, rows), 256>>>(w, hot, lanes);
+        constexpr int step = StageRows / width * width;
+        for (int i = 0; i < rows; i += step) {
+            GatherCold<<<dim3(Top, 1, step), 2 * Head / 8>>>(w, l, i, w.scores, lanes);
+            SharedAttention<4><<<dim3(Splits, AttnHeads / 4, step), SharedThreads>>>(w, l, i, lanes, w.scores);
+        }
+        AttentionMerge<<<dim3(AttnHeads, 1, rows), Head>>>(w, 0, lanes);
+        check(cudaDeviceSynchronize());
+        expect(std::equal(reference.begin(), reference.end(), w.mix), "isolated cold batch attention");
+    }
+}
+
 static void testIndexBatch() {
     // Compare a wide score plane with the original 64-row scratch reuse,
     // including a nonzero offset, uneven tail and the first indexed query.
@@ -953,6 +1013,7 @@ int main() try {
     testCandidates();
     testVocabulary();
     testPrefillAttention();
+    testColdBatch();
     testIndexBatch();
     testRouterAndCache();
     testExpert();

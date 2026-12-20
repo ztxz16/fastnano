@@ -159,15 +159,27 @@ struct BatchCost {
             ms += weight * (elapsed - ms);
             output += weight * (tokens - output);
         }
-    } plain, speculative;
+    } path[4];
+    unsigned rounds = 0;
 
-    bool usePlain(bool single) const {
-        if (plain.count < 3) return true;
-        if (speculative.count < (single ? 4 : 9)) return false;
-        // Recheck a rejected draft path sooner as the content changes.
-        bool preferPlain = plain.ms * speculative.output < speculative.ms * plain.output;
-        int interval = single ? (preferPlain ? 5 : 64) : (preferPlain ? 8 : 32);
-        return (plain.count + speculative.count) % interval ? preferPlain : !preferPlain;
+    // Choose a cap before sampling. The confidence window can still stop
+    // early. Charge discarded proposals to the path that paid for them.
+    int choose(int limit, bool single) {
+        if (path[0].count < 3) return 0;
+        if (single) {
+            if (path[1].count < 4) return limit;
+            bool plain = path[0].ms * path[1].output < path[1].ms * path[0].output;
+            bool probe = (path[0].count + path[1].count) % (plain ? 5 : 64) == 0;
+            return plain != probe ? 0 : limit;
+        }
+        int best = 0;
+        for (int i = 1; i <= limit; ++i) {
+            if (path[i].count < 4) return i;
+            if (path[i].ms * path[best].output < path[best].ms * path[i].output) best = i;
+        }
+        // Periodically try a different budget as prompt locality changes.
+        if (++rounds % 8) return best;
+        return (best + 1 + (rounds / 8 - 1) % limit) % (limit + 1);
     }
 };
 
@@ -320,17 +332,14 @@ class Engine {
         tiles(n, [&](Work row, auto count) {
             row.input += first * Hidden;
             auto launch = [&](Work part, VocabHead weight, cudaStream_t stream, int stride) {
-                if constexpr (count <= 8) {
-                    if (weight.data) {
-                        PackedVocabulary<count><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                        return;
-                    }
-                }
-                BatchVocabulary<count><<<blocks, Threads, 0, stream>>>(part, weight.plain, stride);
+                if (weight.data)
+                    PackedVocabulary<count><<<blocks, Threads, 0, stream>>>(part, weight, stride);
+                else
+                    BatchVocabulary<count><<<blocks, Threads, 0, stream>>>(part, weight.plain, stride);
             };
             if (split) tp->vocabulary(row, head, count, s, launch);
             else launch(row, head, s, Vocab);
-        }, split && !tp->splitDense ? 4 : (split || head.data ? 8 : 0));
+        }, split && !tp->splitDense ? 4 : 0);
     }
 
     // Each time step interleaves the lanes. Copy only this lane's rows.
@@ -571,6 +580,7 @@ class Engine {
     void body(int n, int end, ForwardPass pass = {}) {
         auto [trace, withHead, lanes, packed, first, stop, draftPrefilled, split] = pass;
         const bool batched = !lanes.empty();
+        const bool decode = batched || n == 1;
         dim3 rows(1, 1, n);
         cudaStream_t s = stream.handle;
         Connection prev = previous;
@@ -587,7 +597,7 @@ class Engine {
         // A prefill, including a resumed slice, can overwrite any lane's
         // borrowed rows. Keep tags outside the workspace so partial and
         // cancelled passes cannot expose stale data to the next graph.
-        if (recentTags && n > 1 && !batched)
+        if (recentTags && !decode)
             check(cudaMemsetAsync(recentTags, 0, recentStride * sequences.size() * sizeof(int), s));
         if (batched && depth && !verify && !draftPrefilled) advanceDraft(lanes);
         const BF *lastResidual = trace ? w.residual + (n - 1) * Streams * Hidden : nullptr;
@@ -631,13 +641,14 @@ class Engine {
             if (trace && i) check(cudaMemcpyAsync(trace + (i-1) * Streams * Hidden, lastResidual,
                 Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
             const bool fill = l.backing && active < Experts;
-            const bool asyncExperts = l.placement.total && !tp->nccl && (batched || n == 1);
+            const bool asyncExperts = decode && l.placement.total && !tp->nccl;
             int usable = Experts;
             if (fill) {
                 usable = caches[i].view.slots;
                 if (!blas.streamExperts() || liveSpan) usable = std::min(slots, usable);
             }
-            const bool localFill = fill && blas.streamExperts() && (batched || n == 1);
+            const bool localFill = decode && fill && blas.streamExperts();
+            const bool syncFill = fill && !asyncExperts && !localFill;
             bool routed = false;
             Layer mixer = l;
             if (asyncExperts || localFill) {
@@ -650,10 +661,7 @@ class Engine {
                     blas.side.fork(s, [&](cudaStream_t stream) {
                         caches[i].fill(l, dim3(6), stream);
                         Placement local{0, 0, 0, l.expertStride};
-                        LocalExpert<true, false><<<dim3(ExpertDim / Warps, n * Selected), Threads, 0, stream>>>(
-                            w, l.records, local);
-                        LocalExpert<false, false><<<dim3(Latent / Warps, n * Selected), Threads, 0, stream>>>(
-                            w, l.records, local);
+                        decodeExperts<false>(w, l.records, local, n, stream);
                     });
                 } else caches[i].startDecode(w, l, n, fill, s);
                 mixer.gateDown = nullptr;
@@ -682,27 +690,24 @@ class Engine {
                     } else {
                         DeltaProduct<false><<<dim3(Heads + int(routes != 0), 1, batch), Experts, 0, s>>>(w, l, 1, lanesState);
                     }
-                } else if (batch > 1 && !l.cold) {
+                } else if (batch > 1) {
                     AttentionBatch group{};
                     group.width = width;
                     for (int j = 0; j < batch; ++j) {
                         auto &seq = sequences[lanes[j]];
                         auto &layer = seq.layers[i];
-                        group.spans[j] = {seq.position, layer.index, layer.kv};
+                        group.spans[j] = {seq.position, layer.index, layer.kv, layer.cold, layer.recent};
                     }
                     sparseAttention(w, mixer, n, end, s, false, group);
                 } else {
-                    for (int j = 0; j < batch; ++j) {
-                        int id = lanes[j];
-                        Layer lane = sequences[id].layers[i];
-                        if (asyncExperts || localFill) lane.routerBias = nullptr;
-                        sparseAttention(laneWork(id, j * width), lane, width, end, s);
-                    }
+                    Layer lane = sequences[lanes[0]].layers[i];
+                    lane.routerBias = mixer.routerBias;
+                    sparseAttention(laneWork(lanes[0]), lane, width, end, s);
                 }
-                if (fill && !asyncExperts && !localFill) caches[i].ensure(l, w.routes, Selected * n, s);
+                if (syncFill) caches[i].ensure(l, w.routes, Selected * n, s);
                 if (l.state) output<Heads * V>(localFill ? mixer : l, n, s);
                 else output<Queries>(localFill ? mixer : l, n, s);
-            } else if (n > 1) {
+            } else if (!decode) {
 #if FASTNANO_SM7X == 75
                 if (fill && blas.streamExperts() && !packed) {
                     size_t space = size_t(blas.capacity - n) * Selected * ExpertDim * sizeof(BF);
@@ -759,19 +764,19 @@ class Engine {
                     Project<true><<<grid, Threads, 0, s>>>(w, mixer, first);
                 });
                 DeltaProduct<false><<<Heads + int(routes != 0), Experts, 0, s>>>(w, l, 1);
-                if (fill && !asyncExperts && !localFill) caches[i].ensure(l, w.routes, Selected, s);
+                if (syncFill) caches[i].ensure(l, w.routes, Selected, s);
                 OutputAndExperts<Heads * V><<<outRows / Warps, Threads, 0, s>>>(w, l);
             } else {
                 Project<false><<<(Sparse + routes) / Warps, Threads, 0, s>>>(w, l);
                 sparseAttention(w, mixer, 1, end, s);
-                if (fill && !asyncExperts && !localFill) caches[i].ensure(l, w.routes, Selected, s);
+                if (syncFill) caches[i].ensure(l, w.routes, Selected, s);
                 OutputAndExperts<Queries><<<outRows / Warps, Threads, 0, s>>>(w, l);
             }
-            if (tp && moe && !asyncExperts && (n == 1 || batched))
+            if (decode && tp && moe && !asyncExperts)
                 tp->experts<false>(w, l, n, Selected * n, s);
             if (l.hasFFN()) {
                 WideRead<false, true, false><<<rows, 768, 0, s>>>(w, l.mixer, l.ffn, {}, nullptr, nullptr, nullptr, false);
-                if (n > 1 && !batched)
+                if (!decode)
                     prefillFFN(blas, w, l, n, s, caches[i], usable, tp.get(), packed, split, routed);
                 else if (moe) ffn<ExpertDim>(l, s, n, localFill);
                 else ffn<DenseDim>(l, s, n);
@@ -1500,11 +1505,12 @@ public:
         bool interleaved = pausedLane >= 0 && minP < 0 && !params;
         BatchCost *cost = minP < 0 ? &costs[params != nullptr][batch-1] : nullptr;
         double started = cost ? nowMs() : 0;
-        if (interleaved || (cost && cost->usePlain(batch == 1))) {
+        if (cost && !interleaved) limit = cost->choose(limit, batch == 1);
+        if (interleaved || !limit) {
             if (batch == 1) out[0] = run(nullptr, 1, false, nullptr, nullptr, lanes[0], nullptr, 0, params);
             else decodeBatch(lanes, out, params);
             std::fill_n(counts, batch, 1);
-            if (!interleaved) cost->plain.observe(nowMs() - started, batch);
+            if (!interleaved) cost->path[0].observe(nowMs() - started, batch);
             ++counters.batches[batch-1][0];
             return 0;
         }
@@ -1514,7 +1520,7 @@ public:
         };
         for (int j = 0; j < batch; ++j)
             copy(draft.proposal + j, laneWork(lanes[j]).tokens + base[j], sizeof(int));
-        AdaptiveDraftWindow *window = minP < 0 ? &windows[params != nullptr][batch-1] : nullptr;
+        AdaptiveDraftWindow *window = cost ? &windows[params != nullptr][batch-1] : nullptr;
         if (window) {
             window->Reset(depth);
             window->BeginSequence(batch, nowMs());
@@ -1527,7 +1533,7 @@ public:
                 check(cudaMemcpyAsync(peaks[step], draft.peaks, batch * sizeof(float), cudaMemcpyDeviceToHost, s));
                 check(cudaStreamSynchronize(s));
                 if (window) {
-                    auto action = window->Step(step, peaks[step], nowMs());
+                    auto action = window->Step(step, peaks[step], nowMs(), limit);
                     if (action == AdaptiveDraftWindow::Action::Discard && step) break;
                     ++width;
                     if (action != AdaptiveDraftWindow::Action::Continue) break;
@@ -1590,7 +1596,7 @@ public:
         for (int j = 0; j < batch; ++j) tokens += counts[j];
         counters.accepted += tokens - batch;
         if (window) window->ObserveTime(width, nowMs() - start);
-        if (cost) cost->speculative.observe(nowMs() - started, tokens);
+        if (cost) cost->path[batch == 1 ? 1 : limit].observe(nowMs() - started, tokens);
         return width;
     }
 
