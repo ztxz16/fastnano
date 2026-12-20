@@ -25,6 +25,7 @@ int main() {
         [] { void *p;cudaMalloc(&p,64); },
         [] { void *p;cudaMallocHost(&p,64); },
         [] { void *p;cudaHostAlloc(&p,64,0); },
+        [] { cudaHostRegister(nullptr,64,0); },
         [] { void *p;cudaMallocManaged(&p,64); },
         [] { void *p;cudaMallocAsync(&p,64,nullptr); },
         [] { void *p;size_t pitch;cudaMallocPitch(&p,&pitch,16,16); },

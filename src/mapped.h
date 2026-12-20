@@ -10,13 +10,10 @@
 
 namespace fastnano { namespace cuda {
 
-// Contiguous host records with a verified contiguous CUDA mapping. Large
-// cudaHostAlloc calls can fail on some driver/host configurations; bounded registrations
-// avoid requiring one large driver page-pointer allocation. No record layout
-// or GPU address arithmetic changes when this fallback is used.
+// Both allocation paths must expose one contiguous address range to CUDA.
 class MappedHostBuffer {
     void *host_ = nullptr, *device_ = nullptr;
-    size_t mappedBytes_ = 0, size_=0;
+    size_t mappedBytes_ = 0, size_ = 0;
     std::vector<void *> registrations_;
 public:
     MappedHostBuffer() = default;
@@ -36,12 +33,11 @@ public:
         mappedBytes_ = size_ = 0;
         registrations_.clear();
     }
-    cudaError_t Allocate(size_t bytes, int fd = -1, size_t fileOffset = 0) {
+    cudaError_t Allocate(size_t bytes, int fd = -1, size_t fileOffset = 0, bool defer = false) {
         Reset();
-        if (!bytes) return cudaErrorInvalidValue;
-        cudaError_t state = cudaErrorMemoryAllocation;
-        if (fd < 0) {
-            state = cudaHostAlloc(&host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        if (!bytes || (defer && fd >= 0)) return cudaErrorInvalidValue;
+        if (fd < 0 && !defer) {
+            auto state = cudaHostAlloc(&host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
             if (state == cudaSuccess) {
                 state = cudaHostGetDevicePointer(&device_, host_, 0);
                 if (state == cudaSuccess && device_) {
@@ -56,30 +52,43 @@ public:
             host_ = nullptr;
         }
         const long pageSize = sysconf(_SC_PAGESIZE);
-        if (pageSize <= 0) return state;
+        if (pageSize <= 0) return cudaErrorMemoryAllocation;
         const size_t page = size_t(pageSize);
-        if (bytes > std::numeric_limits<size_t>::max() - (page - 1)) return state;
+        if (bytes > std::numeric_limits<size_t>::max() - (page - 1)) return cudaErrorMemoryAllocation;
         const size_t extent = (bytes + page - 1) / page * page;
         void *mapping = mmap(nullptr, extent, PROT_READ | PROT_WRITE,
                              fd < 0 ? (MAP_PRIVATE | MAP_ANONYMOUS) : MAP_SHARED, fd, fileOffset);
         if (mapping == MAP_FAILED) return cudaErrorMemoryAllocation;
         host_ = mapping;
         mappedBytes_ = extent;
+        size_ = bytes;
+        return defer ? cudaSuccess : Register();
+    }
+
+    // Bound the driver's page list. A successful prefix of registrations
+    // does not guarantee that the whole region has contiguous device VAs.
+    cudaError_t Register() {
+        if (!mappedBytes_ || device_) return cudaErrorInvalidValue;
+        const size_t extent = mappedBytes_;
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        if (pageSize <= 0) return cudaErrorMemoryAllocation;
+        const size_t page = size_t(pageSize);
         size_t limit = std::max(page, size_t(32) << 20);
         for (size_t offset = 0; offset < extent;) {
             size_t count = std::min(limit, extent - offset);
             void *ptr = static_cast<uint8_t *>(host_) + offset;
-            state = cudaHostRegister(ptr, count, cudaHostRegisterMapped | cudaHostRegisterPortable);
+            registrations_.push_back(ptr);
+            auto state = cudaHostRegister(ptr, count, cudaHostRegisterMapped | cudaHostRegisterPortable);
             if (state != cudaSuccess) {
+                registrations_.pop_back();
                 cudaGetLastError();
-                if (count > page) {
+                if (count > page && state != cudaErrorNotSupported) {
                     limit = std::max(page, (count / 2 / page) * page);
                     continue;
                 }
                 Reset();
                 return state;
             }
-            registrations_.push_back(ptr);
             void *mapped = nullptr;
             state = cudaHostGetDevicePointer(&mapped, ptr, 0);
             if (offset == 0) device_ = mapped;
@@ -91,7 +100,6 @@ public:
             }
             offset += count;
         }
-        size_ = bytes;
         return cudaSuccess;
     }
 };

@@ -917,7 +917,8 @@ public:
         check(cudaStreamCreateWithFlags(&stream.handle, cudaStreamNonBlocking));
         stats = gpu.make<unsigned long long>(2);
         check(cudaMemset(stats, 0, 2 * sizeof(unsigned long long)));
-        Checkpoint ckpt(gpu, kv.directory, tensorPeer, kv.readers);
+        Checkpoint ckpt(gpu, kv.directory, tensorPeer, kv.readers,
+                        prop.hostRegisterSupported && prop.canMapHostMemory);
         sampler.init(gpu, depth, batch, kv.seed);
         // Pipeline stages must agree on the boundary shape.
         chunk = (rank && budget) || kv.slots < Experts ? ProjectionRows :
@@ -1302,7 +1303,7 @@ public:
             }
             ++moeIndex;
             caches[i].transport = tp.get();
-            if (l.backing) {
+            if (layerSlots < Experts) {
                 if (sorted) check(cudaMemcpy(w.order, order, sizeof(order), cudaMemcpyHostToDevice));
                 caches[i].init(gpu, pinned || loan ? layerSlots : maxSlots, stats, l.residentSlots,
                                sorted ? w.order : nullptr);

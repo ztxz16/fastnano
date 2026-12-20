@@ -70,15 +70,19 @@ struct Storage {
     std::vector<std::unique_ptr<cuda::MappedHostBuffer>> mapped;
     size_t bytes = 0, hostBytes = 0;
 
-    cuda::MappedHostBuffer &host(size_t n, int fd = -1, size_t offset = 0) {
-        mapped.emplace_back(new cuda::MappedHostBuffer);
-        check(mapped.back()->Allocate(n, fd, offset));
+    cuda::MappedHostBuffer &host(size_t n, int fd = -1, size_t offset = 0, bool defer = false) {
+        auto buf = std::make_unique<cuda::MappedHostBuffer>();
+        auto status = buf->Allocate(n, fd, offset, defer);
+        if (defer && status == cudaErrorMemoryAllocation) status = buf->Allocate(n, fd, offset);
+        check(status);
+        mapped.push_back(std::move(buf));
         hostBytes += n;
         return *mapped.back();
     }
 
     void *hostAddress(const void *device) {
         for(auto &buf : mapped) {
+            if (!buf->Device()) continue;
             uintptr_t delta=uintptr_t(device)-uintptr_t(buf->Device());
             if(delta<buf->Size()) return static_cast<unsigned char *>(buf->Host())+delta;
         }

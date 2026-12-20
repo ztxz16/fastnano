@@ -207,6 +207,7 @@ void Reader::finish(int threads) {
 void Reader::flush(int threads) {
     require(threads >= 1 && threads <= 64, "expected 1..64 readers");
     auto &jobs = state->jobs;
+    if (jobs.empty()) return;
     std::sort(jobs.begin(), jobs.end(), [](const Slice &a,const Slice &b) {
         if (a.device != b.device) return a.device < b.device;
         return a.fd == b.fd ? a.offset < b.offset : a.fd < b.fd;

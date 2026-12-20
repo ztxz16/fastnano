@@ -13,6 +13,14 @@ class Checkpoint {
     Storage &gpu;
     Reader reader;
     int readers;
+    bool deferExperts;
+    struct ColdLayer {
+        Layer *layer;
+        cuda::MappedHostBuffer *records;
+        std::string prefix;
+        std::vector<int> order;
+    };
+    std::vector<ColdLayer> pending;
     struct Conversion { BF *out; int count; size_t offset; int part; };
     std::vector<Conversion> conversions;
     std::vector<std::tuple<std::string,int,int>> scales;
@@ -55,6 +63,31 @@ class Checkpoint {
         l.latentNorm = bf(p + "routed_expert_norm.weight", Latent);
         l.routerBias = gpu.make<float>(Experts);
         copy(p + "router_biases", l.routerBias, "F32", Experts);
+    }
+
+    void readExpert(const std::string &base, Expert *row, int device) {
+        reader.tensor(base + ".w1.weight", row->w1, "U8", ExpertDim, Latent / 2, device);
+        reader.tensor(base + ".w2.weight", row->w2, "U8", Latent, ExpertDim / 2, device);
+        reader.tensor(base + ".w1.weight_scale", row->s1, "U8", ExpertDim, Latent / 32, device);
+        reader.tensor(base + ".w2.weight_scale", row->s2, "U8", Latent, ExpertDim / 32, device);
+    }
+
+    // Reader threads have finished writing the final host ranges. Some
+    // drivers accept registration but cannot map every segment contiguously.
+    // Release the failed mapping before retrying just its cold rows.
+    void pinExperts() {
+        for (auto &[layer, records, prefix, order] : pending) {
+            if (records->Register() != cudaSuccess) {
+                check(records->Allocate((Experts - layer->residentSlots) * ExpertBytes));
+                auto *host = static_cast<Expert *>(records->Host());
+                for (int i = layer->residentSlots; i < Experts; ++i) {
+                    int key = order.empty() ? i : order[i - layer->residentSlots];
+                    readExpert(prefix + std::to_string(key), host + (i - layer->residentSlots), -1);
+                }
+            }
+            layer->backing = static_cast<Expert *>(records->Device());
+        }
+        pending.clear();
     }
 
 public:
@@ -115,9 +148,17 @@ public:
     void experts(Layer &l, int layer, bool hybrid, const int *order = nullptr, Expert *host = nullptr) {
         std::string p = layer < 0 ? "mtp_layers.0.experts." : "layers." + std::to_string(layer) + ".experts.";
         if (hybrid) {
-            auto &records = gpu.host((Experts - l.residentSlots) * ExpertBytes);
+            // The main layer array is stable through finish(). Let the
+            // readers fault in cold pages as they populate them, then pin
+            // them once. Draft and shared records retain their eager maps.
+            size_t bytes = (Experts - l.residentSlots) * ExpertBytes;
+            auto &records = gpu.host(bytes, -1, 0, layer >= 0 && deferExperts);
             host = static_cast<Expert *>(records.Host());
             l.backing = static_cast<Expert *>(records.Device());
+            if (!l.backing) {
+                pending.push_back({&l, &records, p, {}});
+                if (order) pending.back().order.assign(order + l.residentSlots, order + Experts);
+            }
         }
         for (int i = 0; i < Experts; ++i) {
             auto base = p + std::to_string(order ? order[i] : i);
@@ -129,10 +170,7 @@ public:
                 if (slot < 0) device = peer;
                 row = slot < 0 ? l.peerRecords + ~slot : l.records + slot;
             } else if (!cold) row = &l.expert(i);
-            reader.tensor(base + ".w1.weight", row->w1, "U8", ExpertDim, Latent / 2, device);
-            reader.tensor(base + ".w2.weight", row->w2, "U8", Latent, ExpertDim / 2, device);
-            reader.tensor(base + ".w1.weight_scale", row->s1, "U8", ExpertDim, Latent / 32, device);
-            reader.tensor(base + ".w2.weight_scale", row->s2, "U8", Latent, ExpertDim / 32, device);
+            readExpert(base, row, device);
         }
     }
 
@@ -149,6 +187,10 @@ public:
             auto &[name, rows, cols] = scales[i];
             auto &op = conversions[i];
             copy(name, all[op.part == 1] + op.offset, "F32", rows, cols, false, op.part);
+        }
+        if (!pending.empty()) {
+            flush();
+            pinExperts();
         }
         if (keepReader) flush();
         else reader.finish(readers);
@@ -209,8 +251,8 @@ public:
     }
 #endif
 
-    Checkpoint(Storage &gpu, const std::string &dir, int other, int threads)
-        : gpu(gpu), reader(dir), readers(threads), peer(other) {
+    Checkpoint(Storage &gpu, const std::string &dir, int other, int threads, bool defer)
+        : gpu(gpu), reader(dir), readers(threads), deferExperts(defer), peer(other) {
         check(cudaGetDevice(&primary));
     }
 
