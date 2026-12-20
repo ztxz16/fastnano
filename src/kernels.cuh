@@ -42,10 +42,37 @@ struct RecentKV {
     __device__ BF *row(int pos) const { return data + size_t(pos % rows) * 2 * Head; }
 };
 
+// The consolidated BF16 weights have a narrow exponent distribution.
+// A warp reads 256 values per iteration. Store the sign and all seven
+// mantissa bits, plus the exponent relative to a common base. A single
+// outlier makes the entire block raw BF16, including zeros and subnormals.
+struct PackedRows {
+    static constexpr unsigned MinExponent = 108; // Biased exponents 108..123.
+    static constexpr int Blocks = Hidden / 256;
+    static_assert(Hidden % 256 == 0 && Blocks <= 32);
+    struct Row {
+        unsigned raw, offset; // Mask and starting offset in 128-byte units.
+        __device__ unsigned start(int block) const {
+            return 32 * (offset + 3 * block + __popc(raw & ((1u << block) - 1)));
+        }
+        // A packed block takes three units, a raw block takes four.
+        unsigned place(unsigned units) {
+            offset = units;
+            for (unsigned mask = raw; mask; mask &= mask - 1) ++units;
+            return units + 3 * Blocks;
+        }
+    };
+    const BF *plain = nullptr;
+    const Row *rows = nullptr;
+    const unsigned *data = nullptr;
+};
+
 struct Layer {
+    PackedRows packedProject{}, packedKeys{};
     RecentKV recent{};
     bool draft = false;
     unsigned char *out8 = nullptr, *up8 = nullptr, *down8 = nullptr;
+    unsigned char *peerUp8 = nullptr, *peerDown8 = nullptr;
     Connection mixer, shortcut, ffn;
     BF *peerKeys = nullptr, *peerUp = nullptr, *peerDown = nullptr;
     BF *project, *output, *filter, *aLog, *bias, *oNorm;
@@ -61,6 +88,9 @@ struct Layer {
     BF *history, *kv;
     BF *cold, *index;
     int hot, kvStride;
+    bool hasFFN() const { return up || up8; }
+    bool splitFFN() const { return peerUp || peerUp8; }
+    bool splitGDP() const { return peerKeys || packedKeys.data; }
     __device__ BF *kvRow(int pos) const {
         return pos < hot ? kv - size_t(pos) * kvStride : cold + size_t(pos - hot) * 2 * Head;
     }
@@ -292,6 +322,101 @@ __global__ void PackDense(const BF *input, unsigned char *out, int rows, int col
     }
 }
 
+#if FASTNANO_SM7X == 75
+// E4M3 and half have the same denormal transition after a shift of
+// eight exponents. Expand two values together, including signed zeros.
+__device__ inline float2 expandPair(unsigned q, unsigned scale) {
+    unsigned u = (q & 255) | ((q & 0xff00) << 8);
+    u = ((u & 0x007f007fu) << 7) | ((u & 0x00800080u) << 8);
+    float2 v = __half22float2(__half2(__half2_raw{(unsigned short)u, (unsigned short)(u >> 16)}));
+    float factor = __uint_as_float((scale + 8) << 23);
+    return make_float2(v.x * factor, v.y * factor);
+}
+
+template<bool Check = false>
+__global__ void ExpandDense(const unsigned char *packed, BF *dst, int rows, int cols, int first, int count,
+                            int *bad = nullptr) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count * cols / 8) return;
+    int pos = first * cols / 8 + i;
+    uint2 q = reinterpret_cast<const uint2 *>(packed)[pos];
+    int scale = packed[rows * cols + scaleIndex(pos * 8 / cols, pos * 8 % cols, cols)];
+    Vec8 a;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 v = expandPair((j < 2 ? q.x : q.y) >> (16 * (j % 2)), scale);
+        a.a[j * 2] = BF(v.x);
+        a.a[j * 2 + 1] = BF(v.y);
+        if constexpr (Check) {
+            BF *p = dst + 8 * i + 2 * j;
+            if (scale >= 247 || __float_as_uint(float(p[0])) != __float_as_uint(v.x) ||
+                __float_as_uint(float(p[1])) != __float_as_uint(v.y)) atomicExch(bad, 1);
+        }
+    }
+    if constexpr (!Check) reinterpret_cast<Vec8 *>(dst)[i] = a;
+}
+#endif
+
+__device__ inline float vocabValue(unsigned code) {
+    unsigned magnitude = (code & 0x7ff) + (PackedRows::MinExponent << 7);
+    return __uint_as_float(((code & 0x800) << 20) | (magnitude << 16));
+}
+
+__device__ inline void unpackBlock(PackedRows head, PackedRows::Row meta, int b, int lane, float *weight) {
+    const unsigned *src = head.data + meta.start(b);
+    if (meta.raw & (1u << b)) {
+        Vec8 raw = reinterpret_cast<const Vec8 *>(src)[lane];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) weight[k] = float(raw.a[k]);
+    } else {
+        uint2 low = reinterpret_cast<const uint2 *>(src)[lane];
+        unsigned high = src[64 + lane];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            unsigned lo = i ? low.y : low.x, hi = high >> (16 * i);
+            weight[4 * i] = vocabValue(lo);
+            weight[4 * i + 1] = vocabValue(lo >> 12);
+            weight[4 * i + 2] = vocabValue((lo >> 24) | (hi << 8));
+            weight[4 * i + 3] = vocabValue(hi >> 4);
+        }
+    }
+}
+
+#if FASTNANO_SM7X == 75
+__global__ void ExpandRows(PackedRows packed, int first, BF *dst) {
+    int b = threadIdx.x / 32, lane = threadIdx.x & 31;
+    float v[8];
+    unpackBlock(packed, packed.rows[first + blockIdx.x], b, lane, v);
+    Vec8 a;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) a.a[i] = BF(v[i]);
+    reinterpret_cast<Vec8 *>(dst + blockIdx.x * Hidden)[threadIdx.x] = a;
+}
+#endif
+
+template<int N, class T>
+__device__ inline void packedDot(const BF *input, PackedRows head, int row, T *out, int stride) {
+    int lane = threadIdx.x & 31;
+    auto meta = head.rows[row];
+    float sum[N] = {};
+    #pragma unroll 4
+    for (int b = 0; b < PackedRows::Blocks; ++b) {
+        float weight[8];
+        unpackBlock(head, meta, b, lane, weight);
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            Vec8 x = reinterpret_cast<const Vec8 *>(input + j * Hidden)[b * 32 + lane];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sum[j] = fmaf(weight[k], float(x.a[k]), sum[j]);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        float result = warpSum(sum[j]);
+        if (!lane) out[j * stride] = T(result);
+    }
+}
+
 template<int Dim>
 __device__ inline float dot(const BF *weight, const BF *input) {
     float sum = 0;
@@ -313,9 +438,9 @@ __device__ inline BF convolve4(const BF *f, float a, float b, float c, float d) 
 }
 
 template<bool IsGDP>
-__global__ void Project(Work w, Layer l) {
+__global__ void Project(Work w, Layer l, int first = 0) {
     constexpr int rows = IsGDP ? GDP : Sparse;
-    int row = rowId();
+    int row = first + rowId();
     if (row >= rows) {
         row -= rows;
         if (!l.gateDown || row >= Experts + Latent) return;
@@ -330,7 +455,13 @@ __global__ void Project(Work w, Layer l) {
     if (!IsGDP && row >= QKV) {
         input = row < QKV + 4 * Index ? w.indexQ : w.shortcut + Hidden;
     }
-    float x = rounded(dot<Hidden>(l.project + row * Hidden, input));
+    float value = 0.f;
+#if FASTNANO_SM7X == 75
+    if (IsGDP && l.packedProject.data) packedDot<1>(input, l.packedProject, row, &value, 1);
+    else
+#endif
+        value = dot<Hidden>(l.project + row * Hidden, input);
+    float x = rounded(value);
     if (!(threadIdx.x & 31)) {
         if (IsGDP && row < Conv) {
             BF *h = l.history + row * 3;

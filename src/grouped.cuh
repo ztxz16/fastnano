@@ -22,42 +22,102 @@ __device__ inline void appendJobs(Job *jobs, int *total, int expert, int first, 
         jobs[j++] = {expert, min(TensorGroup, count - i), first + i};
 }
 
-// Hybrid tiles are limited by distinct experts, not by token count.
-// Put hits first so no miss can evict a hit that has not run yet.
-__global__ void SortRoutes(Work w, int n, const int *keyToSlot, unsigned long long *hits = nullptr) {
-    __shared__ int offsets[Experts], rows, total, resident, cold;
+// Keep each expert's tokens contiguous in both projections. Consume or
+// protect hits before admitting misses so later tiles never lose their hits.
+// All writes still use the original token and rank, including split batches.
+// Compact mode emits one key per bucket for the LRU, rather than one key
+// per route. The permutation still spans every token and top-k position.
+template<bool Compact = false>
+__global__ void SortRoutes(Work w, int n, const int *keyToSlot, unsigned long long *hitCount = nullptr,
+                           unsigned long long *age = nullptr, int wave = 0, int keep = 0) {
+    __shared__ int offsets[Experts], hits, misses, total;
+    __shared__ int last[Compact ? Experts : 1];
     int e = threadIdx.x;
     offsets[e] = 0;
-    if (!e) rows = total = resident = cold = 0;
+    if constexpr (Compact) last[e] = -1;
+    if (!e) hits = misses = total = 0;
     __syncthreads();
-    for (int i = e; i < n; i += Experts) atomicAdd(offsets + w.routes[i], 1);
+    for (int i = e; i < n; i += Experts) {
+        int id = w.routes[i];
+        atomicAdd(offsets + id, 1);
+        if constexpr (Compact) atomicMax(last + id, i);
+    }
     __syncthreads();
     bool hit = !keyToSlot || keyToSlot[e] >= 0;
     int count = offsets[e];
-    int at = count ? atomicAdd(&rows, count) : 0;
-    int id = keyToSlot && count ? atomicAdd(hit ? &resident : &cold, 1) : 0;
-    __syncthreads();
-    offsets[e] = at;
-    if (keyToSlot) {
-        if (count) {
-            id += hit ? 0 : resident;
-            w.sorted[id] = e;
-            w.sorted[Experts + id] = at;
-            w.sorted[2 * Experts + id] = count;
+    if constexpr (Compact) {
+        // Defer hits in the last wave to keep the suffix hot for decode.
+        // The regular LRU hit restores their age when that wave runs.
+        if (!keep && age && hit && count && last[e] >= n - wave) {
+            age[keyToSlot[e]] = ~0ull;
+            hit = false;
         }
-        // Negative keys are ignored by the LRU. Its counters cover the
-        // first route of each expert, so account for repeated hits here.
-        if (e >= resident + cold) w.sorted[e] = -1;
-        if (!e && hits) *hits += n - resident - cold;
-    } else if (count) appendJobs(w.jobs, &total, e, at, count);
+        if (hit) last[e] = -1;
+        else if (keep && count) last[e] += (last[e] >= n - 2 * Selected ? MaxPrefill + 1 : count) * n;
+    }
+    int at = count ? atomicAdd(hit ? &hits : &misses, Compact || keyToSlot ? 1 : count) : 0;
+    int start = keyToSlot && count ? atomicAdd(&total, count) : 0;
     __syncthreads();
-    if (!keyToSlot && !e) *w.numJobs = total;
+    if (!hit) at += hits;
+    offsets[e] = keyToSlot ? start : at;
+    if (!Compact && !keyToSlot && count) appendJobs(w.jobs, &total, e, at, count);
+    __syncthreads();
+    if (!Compact && !keyToSlot && !e) *w.numJobs = total;
     for (int i = e; i < n; i += Experts) {
         int id = w.routes[i];
         int j = atomicAdd(offsets + id, 1);
         w.order[j] = i;
     }
+    if constexpr (Compact) {
+        // Reuse routes only after the last scatter has read its input.
+        __syncthreads();
+        // Last-use positions give every deferred key a unique rank.
+        if (!hit && count) {
+            at = hits;
+            for (int i = 0; i < Experts; ++i)
+                at += last[i] >= 0 && last[i] < last[e];
+        }
+        if (count) {
+            // The first hits cover the first transfer. Weave subsequent
+            // hits through temporary misses, leaving real evictions last.
+            int transient = keep ? max(0, misses - keep) : 0;
+            bool staged = !hit && at < hits + transient;
+            if (transient && hits > wave && at >= wave && (hit || staged)) {
+                int rest = hits - wave, span = rest + transient;
+                at = wave + (hit ? (at - wave) * span / rest : ((at - hits + 1) * span - 1) / transient);
+            }
+            w.routes[at] = e + (staged ? Experts : 0);
+            w.sorted[at] = start;
+            w.sorted[Experts + at] = count;
+        }
+        if (e >= hits + misses) w.routes[e] = -1;
+        // The LRU itself accounts for the first access to every key.
+        if (!e && hitCount) *hitCount += n - hits - misses;
+    } else if (keyToSlot) {
+        if (count) {
+            w.sorted[at] = e;
+            w.sorted[Experts + at] = start;
+            w.sorted[2 * Experts + at] = count;
+        }
+        if (e >= hits + misses) w.sorted[e] = -1;
+        if (!e && hitCount) *hitCount += n - hits - misses;
+    }
 }
+
+#if FASTNANO_SM7X == 75
+// plan() rewrites each key to its GPU slot. Both projections consume the
+// same jobs, including the tail of an expert with more than 32 routes.
+__global__ void ExpertJobs(Work w, int first, int n) {
+    __shared__ int total;
+    if (!threadIdx.x) total = 0;
+    __syncthreads();
+    int i = first + threadIdx.x;
+    if (threadIdx.x < n && w.routes[i] >= 0)
+        appendJobs(w.jobs, &total, w.routes[i], w.sorted[i], w.sorted[Experts + i]);
+    __syncthreads();
+    if (!threadIdx.x) *w.numJobs = total;
+}
+#endif
 
 // The LRU replaced the first plane of keys with physical slot IDs.
 __global__ void GroupRoutes(const int *tile, int n, Job *jobs, int *numJobs) {
@@ -220,6 +280,7 @@ __global__ void IndexTiny(Work w, bool keepInexact = false) {
                 }
                 continue;
             }
+            if (!__any_sync(0xffffffff, mask != 0)) continue;
             int num = __popc(mask);
             int prefix = num;
 #pragma unroll
@@ -510,10 +571,12 @@ __device__ __forceinline__ void expertTile75(Work w, const Expert &rec, const Jo
 #endif
 
 template<bool Up>
-__global__ void TensorExpert(Work w, Layer l) {
+__global__ void TensorExpert(Work w, Layer l, const Expert *stage = nullptr) {
     if (blockIdx.y >= *w.numJobs) return;
     const auto &job = w.jobs[blockIdx.y];
-    const auto &rec = l.expert(job.expert);
+    // A TP rank addresses borrowed KV slots after its entire permanent
+    // pool. Only the single-device staging path tags temporary IDs.
+    const auto &rec = stage && job.expert >= Experts ? stage[job.expert - Experts] : l.expert(job.expert);
 #if __CUDA_ARCH__ == 700
     // Volta has neither BF16 MMA nor Turing's m16n8k8. Reuse a weight
     // group across four routed tokens with the decode FP32 reduction.

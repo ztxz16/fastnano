@@ -10,6 +10,23 @@
 
 namespace fastnano {
 
+// After the victims have finished, the sorted route table is immutable.
+// A rank can build its own hit and miss lists without waiting on its peer.
+__global__ void EmitJobs(Work w, int phase, Placement placement = {}, bool peer = false) {
+    int i = threadIdx.x;
+    __shared__ int total;
+    if (!i) total = 0;
+    __syncthreads();
+    int slot = w.sorted[2 * Experts + i] - phase * Experts;
+    if ((unsigned)slot < Experts && w.sorted[Experts + i]) {
+        int id = placement.total ? placement.locate(slot) : slot;
+        if ((id < 0) == peer)
+            appendJobs(w.jobs, &total, peer ? ~id : id, w.sorted[i], w.sorted[Experts + i]);
+    }
+    __syncthreads();
+    if (!i) *w.numJobs = total;
+}
+
 // Compact jobs on each rank without duplicating the permutation. Decode
 // uses individual routes and preserves their original top-10 ordering.
 __global__ void PlaceJobs(Work w, Placement placement, bool peer, const Job *input, const int *length) {
@@ -96,9 +113,11 @@ template <int N, bool Peer>
 __global__ void ProjectGDP(Work w, Layer l) {
     int row = rowId();
     if constexpr (Peer) {
+        if (l.packedKeys.data) return packedDot<N>(w.input, l.packedKeys, row, w.projected + row, Keys);
         dotRows<N, Hidden>(l.peerKeys + row * Hidden, w.input, Hidden, w.projected + row, Keys);
     } else if (row < GDP - Keys) {
         int out = row < Q ? row : row + Keys;
+        if (l.packedProject.data) return packedDot<N>(w.input, l.packedProject, row, w.projected + out, GDP);
         dotRows<N, Hidden>(l.project + row * Hidden, w.input, Hidden, w.projected + out, GDP);
     } else {
         row -= GDP - Keys;
@@ -123,11 +142,11 @@ template <int N, int Dim, bool Up, bool Peer>
 __global__ void SplitFFN(Work w, Layer l, const BF *input) {
     int r = rowId();
     if constexpr (Up) {
-        auto weight = Peer ? l.peerUp : l.up;
-        dotRows<N, Hidden>(weight + r * Hidden, input, Hidden, w.sharedUp + (Peer ? Dim / 2 : 0) + r, DenseDim);
+        denseDot<N, Hidden>(Peer ? l.peerUp : l.up, Peer ? l.peerUp8 : l.up8, r, Dim / 2,
+                            input, Hidden, w.sharedUp + (Peer ? Dim / 2 : 0), DenseDim);
     } else if (r < Hidden / 2) {
-        auto weight = Peer ? l.peerDown : l.down;
-        dotRows<N, Dim>(weight + r * Dim, input, Peer ? Dim : DenseDim, w.update + (Peer ? Hidden / 2 : 0) + r, Hidden);
+        denseDot<N, Dim>(Peer ? l.peerDown : l.down, Peer ? l.peerDown8 : l.down8, r, Hidden / 2,
+                         input, Peer ? Dim : DenseDim, w.update + (Peer ? Hidden / 2 : 0), Hidden);
     } else if constexpr (!Peer) {
         r -= Hidden / 2;
         dotRows<N, Latent>(l.raise + r * Latent, w.latent, Latent, w.extra + r, Hidden);
@@ -153,10 +172,12 @@ struct TensorParallel {
     cudaEvent_t ready = nullptr, done = nullptr;
     VocabHead head{};
     bool splitDense = false;
+    bool compact = false;
     Job *localJobs = nullptr, *peerJobs = nullptr;
     int *localCount = nullptr, *peerCount = nullptr;
 #if FASTNANO_SM7X == 75
     MatrixEngine *ownerGemm = nullptr;
+    BF *ownerScratch = nullptr;
     MatrixEngine peerGemm;
 #endif
     struct TransferLane {
@@ -292,7 +313,7 @@ struct TensorParallel {
         // Decode receives route IDs, Prefill receives a permutation.
         work.routes = work.order = other.template make<int>(routes);
         work.jobs = other.template make<Job>(maxJobs(routes));
-        work.expertUp = other.template make<BF>(routes * ExpertDim);
+        work.expertUp = other.template make<BF>((compact ? std::max(chunk, 1024) : chunk) * Selected * ExpertDim);
         // The peer produces either expert rows or vocabulary logits.
         // Both can write the return plane directly, including during capture.
         work.expertDown = nccl ? send[1] : other.template make<BF>(routes * Latent);
@@ -449,7 +470,15 @@ struct TensorParallel {
                                            width / 8, stride / 8);
     }
 
-    // The peer's routed intermediate is dead during the mixer and shared FFN.
+    // In the mixer and shared FFN the previous routed tile is finished.
+    // Peer inputs occupy the front of the same buffer. Keep a full shard
+    // behind them, also for short spans and the last tile of a packed batch.
+    template<int K, int Width>
+    BF *peerScratch(int n) const {
+        static_assert(1024 * Selected * ExpertDim >= (1024 + Width) * K);
+        return work.expertUp + n * K;
+    }
+
     template <int K, int Width>
     void peerTile(int n, const BF *x, int pitch, const BF *matrix, BF *out, int ld) {
         static_assert(K <= Selected * ExpertDim);
@@ -468,9 +497,19 @@ struct TensorParallel {
             peerGemm.prepare(n, Keys, Hidden);
             return;
         }
-        fork(s, [&] { peerTile<Hidden, Keys>(n, input, Hidden, l.peerKeys, out + Q, GDP); });
-        ownerGemm->multiply(n, Q, Hidden, l.project, input, out, Hidden, GDP);
-        ownerGemm->multiply(n, GDP - Q - Keys, Hidden, l.project + Q * Hidden, input,
+        auto project = [](PackedRows packed, BF *plain, BF *scratch, int rows, cudaStream_t stream) {
+            if (!packed.data) return plain;
+            ExpandRows<<<rows, PackedRows::Blocks * 32, 0, stream>>>(packed, 0, scratch);
+            return scratch;
+        };
+        static_assert((GDP - Keys) * Hidden <= 1024 * Selected * ExpertDim);
+        fork(s, [&] {
+            BF *keys = project(l.packedKeys, l.peerKeys, peerScratch<Hidden, Keys>(n), Keys, stream);
+            peerTile<Hidden, Keys>(n, input, Hidden, keys, out + Q, GDP);
+        });
+        auto weight = project(l.packedProject, l.project, ownerScratch, GDP - Keys, s);
+        ownerGemm->multiply(n, Q, Hidden, weight, input, out, Hidden, GDP);
+        ownerGemm->multiply(n, GDP - Q - Keys, Hidden, weight + Q * Hidden, input,
                             out + Q + Keys, Hidden, GDP);
         join(s);
     }
@@ -508,8 +547,18 @@ struct TensorParallel {
             constexpr int k = Up ? Hidden : Dim, rows = (Up ? Dim : Hidden) / 2;
             constexpr int pitch = Up ? Hidden : DenseDim, ld = Up ? DenseDim : Hidden;
             BF *x = Up ? w.input : w.sharedUp, *y = Up ? w.sharedUp : w.update;
-            fork(s, [&] { peerTile<k, rows>(j, x, pitch, Up ? l.peerUp : l.peerDown, y + rows, ld); });
-            ownerGemm->multiply(j, rows, k, Up ? l.up : l.down, x, y, pitch, ld);
+            auto weight = [](BF *plain, const unsigned char *packed, BF *scratch, cudaStream_t stream) {
+                if (!packed) return plain;
+                ExpandDense<<<rows * k / (8 * 256), 256, 0, stream>>>(packed, scratch, rows, k, 0, rows);
+                return scratch;
+            };
+            fork(s, [&] {
+                auto matrix = weight(Up ? l.peerUp : l.peerDown, Up ? l.peerUp8 : l.peerDown8,
+                                     peerScratch<k, rows>(j), stream);
+                peerTile<k, rows>(j, x, pitch, matrix, y + rows, ld);
+            });
+            auto matrix = weight(Up ? l.up : l.down, Up ? l.up8 : l.down8, ownerScratch, s);
+            ownerGemm->multiply(j, rows, k, matrix, x, y, pitch, ld);
             if constexpr (!Up && Dim == ExpertDim)
                 ownerGemm->multiply(j, Hidden, Latent, l.raise, w.latent, w.extra, Latent, Hidden);
             join(s);
@@ -566,7 +615,7 @@ struct TensorParallel {
     }
 
     template<bool Peer, bool Grouped>
-    void owned(Work w, Layer l, int n, int jobs, bool first, cudaStream_t s) {
+    void owned(Work w, Layer l, int n, int jobs, bool first, cudaStream_t s, int phase = 0) {
         const auto *records = Peer ? l.peerRecords : l.records;
         Work row = Peer ? work : w;
         if constexpr (Grouped) {
@@ -579,8 +628,13 @@ struct TensorParallel {
                 row.numJobs = localCount;
                 if (splitDense) row.corrections = reinterpret_cast<short *>(row.sharedUp);
             }
-            PlaceJobs<<<1, Experts, 0, s>>>(row, l.placement, Peer, Peer && nccl ? peerJobs : w.jobs,
-                                                Peer && nccl ? peerCount : w.numJobs);
+            if (phase) {
+                row.sorted = w.sorted;
+                EmitJobs<<<1, Experts, 0, s>>>(row, phase, l.placement, Peer);
+            } else {
+                PlaceJobs<<<1, Experts, 0, s>>>(row, l.placement, Peer, Peer && nccl ? peerJobs : w.jobs,
+                                              Peer && nccl ? peerCount : w.numJobs);
+            }
             if (Peer) l.records = l.peerRecords;
             tensorExperts<false>(row, l, n, jobs, s);
             if (Peer && !nccl) ReturnExperts<<<dim3(1, jobs, TensorGroup), Latent / 8, 0, s>>>(row, w.expertDown);

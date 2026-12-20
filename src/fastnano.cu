@@ -180,6 +180,7 @@ struct ForwardPass {
     const PrefillBatch *packed = nullptr;
     size_t first = 0, stop = SIZE_MAX;
     bool draftPrefilled = false;
+    int checkpointRows = 0;
 };
 
 struct WorkspaceSize {
@@ -195,6 +196,7 @@ class Engine {
     int rank = 0;
     int depth = 0;
     Draft draft{};
+    Cache draftCache;
     Sampler sampler;
     AdaptiveDraftWindow windows[2][4];
     BatchCost costs[2][4];
@@ -256,7 +258,7 @@ class Engine {
     }
 
     // All possible products of 1-4 lanes and 1-4 verification rows.
-    // Limit vocabulary tiles to what the peer exchange buffer holds.
+    // Bound vocabulary tiles by both the packed kernels and peer staging.
     template<class Fn>
     void tiles(int n, Fn fn, int limit = 0) {
         if (!limit) limit = n;
@@ -278,17 +280,28 @@ class Engine {
         }
     }
 
+    // Give a sibling PCIe fill a scheduling point before the large
+    // projection occupies every SM during graph replay.
+    template<class Launch>
+    static void projectGrid(int blocks, bool overlap, Launch launch) {
+        int lead = overlap && blocks > 128 ? 128 : 0;
+        if (lead) launch(lead, 0);
+        launch(blocks - lead, lead * Warps);
+    }
+
     template<bool ShortcutOnly = false>
-    void project(Layer l, int n, cudaStream_t s) {
+    void project(Layer l, int n, cudaStream_t s, bool overlap = false) {
         int width = ShortcutOnly ? 0 : (l.state ? GDP : Sparse);
         int blocks = (width + (l.gateDown ? Experts + Latent : 0)) / Warps;
         tiles(n, [&](Work row, auto count) {
 #if FASTNANO_SM7X == 75
             if constexpr (!ShortcutOnly) {
-                if (l.peerKeys) return tp->project<count>(row, l, s);
+                if (l.splitGDP()) return tp->project<count>(row, l, s);
             }
 #endif
-            BatchProject<count, ShortcutOnly><<<blocks, Threads, 0, s>>>(row, l);
+            projectGrid(blocks, overlap, [&](int grid, int first) {
+                BatchProject<count, ShortcutOnly><<<grid, Threads, 0, s>>>(row, l, first);
+            });
         });
     }
 
@@ -317,7 +330,7 @@ class Engine {
             };
             if (split) tp->vocabulary(row, head, count, s, launch);
             else launch(row, head, s, Vocab);
-        }, split ? (tp->splitDense ? 8 : 4) : 0);
+        }, split && !tp->splitDense ? 4 : (split || head.data ? 8 : 0));
     }
 
     // Each time step interleaves the lanes. Copy only this lane's rows.
@@ -440,35 +453,39 @@ class Engine {
         savedBytes += bytes;
     }
 
+    void transferState(unsigned char *&p, void *live, size_t bytes, bool save) {
+        check(cudaMemcpyAsync(save ? p : live, save ? live : p, bytes,
+                              cudaMemcpyDeviceToDevice, stream.handle));
+        p += bytes;
+    }
+
+    void checkpointLayer(unsigned char *&p, const Layer &l, bool save) {
+        if (!l.state) return;
+        transferState(p, l.state, StateBytes, save);
+        transferState(p, l.history, HistoryBytes, save);
+    }
+
     void checkpoint(bool save) {
         auto *p = sequence().snapshot;
-        auto transfer = [&](void *live, size_t bytes) {
-            check(cudaMemcpyAsync(save ? p : live, save ? live : p, bytes,
-                                  cudaMemcpyDeviceToDevice, stream.handle));
-            p += bytes;
-        };
-        transfer(w.position, sizeof(int));
-        for (const auto &l : sequence().layers) {
-            if (!l.state) continue;
-            transfer(l.state, StateBytes);
-            transfer(l.history, HistoryBytes);
-        }
+        transferState(p, w.position, sizeof(int), save);
+        for (const auto &l : sequence().layers) checkpointLayer(p, l, save);
     }
     static constexpr int Threads = 128, Warps = Threads / 32;
 
     template<int Dim>
-    void ffn(Layer l, cudaStream_t s, int n) {
+    void ffn(Layer l, cudaStream_t s, int n, bool routed = false) {
 #if FASTNANO_SM7X == 75
-        if (l.peerUp) return tiles(n, [&](Work row, auto count) {
+        if (l.splitFFN()) return tiles(n, [&](Work row, auto count) {
             tp->decodeFFN<Dim, count>(row, l, s);
         });
 #endif
         constexpr bool moe = Dim == ExpertDim;
         tiles(n, [&](Work row, auto count) {
-            int rows = Dim + (moe && !l.placement.total ? count * Selected * Latent : 0);
+            int rows = Dim + (moe && !routed && !l.placement.total ? count * Selected * Latent : 0);
             SharedAndDown<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
         });
         if (l.placement.total && !tp->nccl) tp->waitExperts(s);
+        if (routed) blas.side.join(s);
         PrepareDown<false><<<dim3(Dim / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
         constexpr int size = (moe ? 2 : 1) * Hidden / Warps;
         tiles(n, [&](Work row, auto count) {
@@ -552,12 +569,17 @@ class Engine {
     }
 
     void body(int n, int end, ForwardPass pass = {}) {
-        auto [trace, withHead, lanes, packed, first, stop, draftPrefilled] = pass;
+        auto [trace, withHead, lanes, packed, first, stop, draftPrefilled, split] = pass;
         const bool batched = !lanes.empty();
         dim3 rows(1, 1, n);
         cudaStream_t s = stream.handle;
         Connection prev = previous;
         const auto &layers = sequence().layers;
+        auto *snapshot = sequence().snapshot;
+        if (split) {
+            DraftPosition<<<1, 1, 0, s>>>(reinterpret_cast<int *>(snapshot), end - n + split);
+            snapshot += sizeof(int);
+        }
         int stateIndex = 0;
         int batch = batched ? int(lanes.size()) : 1;
         int width = n / batch;
@@ -573,7 +595,7 @@ class Engine {
         if (rank == 2) PipelineBoundary<false><<<dim3(Boundary / 256, n), 256, 0, s>>>(w, wire);
         if (first) {
             const auto &l = layers[first - 1];
-            prev = l.up ? l.ffn : l.mixer;
+            prev = l.hasFFN() ? l.ffn : l.mixer;
             extra = l.gateDown != nullptr;
             preserve(false);
         }
@@ -610,18 +632,37 @@ class Engine {
                 Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
             const bool fill = l.backing && active < Experts;
             const bool asyncExperts = l.placement.total && !tp->nccl && (batched || n == 1);
+            int usable = Experts;
+            if (fill) {
+                usable = caches[i].view.slots;
+                if (!blas.streamExperts() || liveSpan) usable = std::min(slots, usable);
+            }
+            const bool localFill = fill && blas.streamExperts() && (batched || n == 1);
+            bool routed = false;
             Layer mixer = l;
-            if (asyncExperts) {
+            if (asyncExperts || localFill) {
                 project<true>(l, n, s);
                 Router<<<n, Experts, 0, s>>>(w, l);
-                caches[i].startDecode(w, l, n, fill, s);
+                if (localFill) {
+                    // Only PrepareDown consumes routed outputs. Let the mixer,
+                    // output projection and shared up run during PCIe traffic.
+                    caches[i].plan(l, w.routes, Selected * n, s);
+                    blas.side.fork(s, [&](cudaStream_t stream) {
+                        caches[i].fill(l, dim3(6), stream);
+                        Placement local{0, 0, 0, l.expertStride};
+                        LocalExpert<true, false><<<dim3(ExpertDim / Warps, n * Selected), Threads, 0, stream>>>(
+                            w, l.records, local);
+                        LocalExpert<false, false><<<dim3(Latent / Warps, n * Selected), Threads, 0, stream>>>(
+                            w, l.records, local);
+                    });
+                } else caches[i].startDecode(w, l, n, fill, s);
                 mixer.gateDown = nullptr;
                 mixer.routerBias = nullptr;
             }
             int routes = mixer.gateDown ? Experts + Latent : 0;
-            int outRows = Hidden + (moe && !tp ? Selected * ExpertDim : 0);
+            int outRows = Hidden + (moe && !tp && !localFill ? Selected * ExpertDim : 0);
             if (batched) {
-                project(mixer, n, s);
+                project(mixer, n, s, localFill);
                 if (l.state) {
                     DecodeState lanesState{};
                     lanesState.pitch = Recurrent * depth;
@@ -654,15 +695,47 @@ class Engine {
                     for (int j = 0; j < batch; ++j) {
                         int id = lanes[j];
                         Layer lane = sequences[id].layers[i];
-                        if (asyncExperts) lane.routerBias = nullptr;
+                        if (asyncExperts || localFill) lane.routerBias = nullptr;
                         sparseAttention(laneWork(id, j * width), lane, width, end, s);
                     }
                 }
-                if (fill && !asyncExperts) caches[i].ensure(l, w.routes, Selected * n, s);
-                if (l.state) output<Heads * V>(l, n, s);
-                else output<Queries>(l, n, s);
+                if (fill && !asyncExperts && !localFill) caches[i].ensure(l, w.routes, Selected * n, s);
+                if (l.state) output<Heads * V>(localFill ? mixer : l, n, s);
+                else output<Queries>(localFill ? mixer : l, n, s);
             } else if (n > 1) {
-                if (moe && caches[i].canPipeline(l, n)) {
+#if FASTNANO_SM7X == 75
+                if (fill && blas.streamExperts() && !packed) {
+                    size_t space = size_t(blas.capacity - n) * Selected * ExpertDim * sizeof(BF);
+                    size_t need = l.state ? size_t(n) * Heads * sizeof(GdpInputs) :
+                                  size_t(ProjectionRows) * Top * 2 * Head * sizeof(BF);
+                    if (space >= need || (l.state && blas.capacity == MaxPrefill)) {
+                        if (split) {
+                            prefillShortcut(blas, w, l, split, s, nullptr);
+                            prefillShortcut(blas, w.row(split), l, n - split, s, nullptr);
+                        } else prefillShortcut(blas, w, l, n, s, nullptr);
+                        Router<<<n, Experts, 0, s>>>(w, l);
+                        blas.experts.fork(s, [&](cudaStream_t stream) {
+                            streamedExperts(blas, w, l, n, stream, caches[i], usable, true);
+                        });
+                        mixer.gateDown = nullptr;
+                        mixer.routerBias = nullptr;
+                        routed = true;
+                    }
+                }
+#endif
+                if (split) {
+                    // Save each recurrent layer before its tail runs. Only the
+                    // expert pass crosses the boundary, so the projections
+                    // keep their original shapes and the same prefix is reusable.
+                    prefillMixer(blas, w, mixer, split, end - n + split, s, nullptr, 0, nullptr, routed ? n : 0);
+                    checkpointLayer(snapshot, l, true);
+                    Work tail = w.row(split);
+                    tail.position = reinterpret_cast<int *>(sequence().snapshot);
+                    tail.expertUp = w.expertUp;
+                    tail.sharedUp = w.sharedUp;
+                    tail.projected = w.projected;
+                    prefillMixer(blas, tail, mixer, n - split, end, s, nullptr, 0, nullptr, routed ? n : 0);
+                } else if (moe && caches[i].canPipeline(l, n)) {
                     // Routing uses only the pre-mixer shortcut. Run the peer's
                     // resident experts alongside the mixer, even on pinned layers.
                     prefillShortcut(blas, w, l, n, s, packed);
@@ -672,37 +745,38 @@ class Engine {
                     caches[i].pipeline(w, l, n, s, [&] {
                         prefillMixer(blas, w, mixer, n, end, s, packed, int(i), tp.get());
                     });
-                } else prefillMixer(blas, w, l, n, end, s, packed, int(i), tp.get());
+                } else prefillMixer(blas, w, mixer, n, end, s, packed, int(i), tp.get(), routed ? n : 0);
             } else if (l.state) {
 #if FASTNANO_SM7X == 75
-                if (l.peerKeys) {
+                if (l.splitGDP()) {
                     tp->project<1>(w, mixer, s);
                     DecodeState state{};
                     state.history[0] = l.history;
                     Convolve<<<(Conv + 255) / 256, 256, 0, s>>>(w, l, 1, state, nullptr);
                 } else
 #endif
-                    Project<true><<<(GDP + routes) / Warps, Threads, 0, s>>>(w, mixer);
+                projectGrid((GDP + routes) / Warps, localFill, [&](int grid, int first) {
+                    Project<true><<<grid, Threads, 0, s>>>(w, mixer, first);
+                });
                 DeltaProduct<false><<<Heads + int(routes != 0), Experts, 0, s>>>(w, l, 1);
-                if (fill && !asyncExperts) caches[i].ensure(l, w.routes, Selected, s);
+                if (fill && !asyncExperts && !localFill) caches[i].ensure(l, w.routes, Selected, s);
                 OutputAndExperts<Heads * V><<<outRows / Warps, Threads, 0, s>>>(w, l);
             } else {
                 Project<false><<<(Sparse + routes) / Warps, Threads, 0, s>>>(w, l);
                 sparseAttention(w, mixer, 1, end, s);
-                if (fill && !asyncExperts) caches[i].ensure(l, w.routes, Selected, s);
+                if (fill && !asyncExperts && !localFill) caches[i].ensure(l, w.routes, Selected, s);
                 OutputAndExperts<Queries><<<outRows / Warps, Threads, 0, s>>>(w, l);
             }
             if (tp && moe && !asyncExperts && (n == 1 || batched))
                 tp->experts<false>(w, l, n, Selected * n, s);
-            if (l.up) {
+            if (l.hasFFN()) {
                 WideRead<false, true, false><<<rows, 768, 0, s>>>(w, l.mixer, l.ffn, {}, nullptr, nullptr, nullptr, false);
                 if (n > 1 && !batched)
-                    prefillFFN(blas, w, l, n, s, caches[i], fill ? std::min(slots, caches[i].view.slots) : Experts,
-                               tp.get(), packed);
-                else if (moe) ffn<ExpertDim>(l, s, n);
+                    prefillFFN(blas, w, l, n, s, caches[i], usable, tp.get(), packed, split, routed);
+                else if (moe) ffn<ExpertDim>(l, s, n, localFill);
                 else ffn<DenseDim>(l, s, n);
             }
-            prev = l.up ? l.ffn : l.mixer;
+            prev = l.hasFFN() ? l.ffn : l.mixer;
             extra = moe;
         }
         if (rank == 1) {
@@ -749,7 +823,10 @@ class Engine {
                                       Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
                 if (n > 1) draftPrefill(n - 1, w.input, 1);
             }
-        } else if (depth) draftPrefill(n, w.input);
+        } else if (depth) {
+            if (split) draftPrefill(split, w.input, n - split);
+            draftPrefill(n - split, w.input + split * Hidden);
+        }
         check(cudaGetLastError());
     }
 
@@ -845,15 +922,23 @@ public:
                 std::clamp(capacity / ProjectionRows * ProjectionRows, ProjectionRows, kv.prefillTokens);
         if (tp) tp->init(ckpt, budget, gpu);
         if (rank != 1) {
-            head = tp ? ckpt.vocabShard(gpu, 0, prop) : VocabHead{ckpt.bf("output.weight", Vocab, Hidden)};
+            head = ckpt.vocabShard(gpu, tp ? 0 : -1, prop);
             final = {ckpt.bf("wide_residual_readout.read_logit", Streams), ckpt.bf("norm.weight", Hidden)};
         }
-        if (depth) draft.load(ckpt, gpu, capacity, batch, depth);
         // A stage which cannot fit even its experts will stream them.
         // Leave the embedding mapped in this case, just like split TP.
         const auto stagePattern = rank == 1 ? Pattern.substr(0, 36) :
                                   rank == 2 ? Pattern.substr(36) : Pattern;
         size_t expertBytes = std::count(stagePattern.begin(), stagePattern.end(), 'E') * Experts * ExpertBytes;
+        if (depth) {
+            int draftSlots = Experts;
+#if FASTNANO_SM7X == 75
+            if (!tp && replicaFd < 0 && kv.slots == Experts && expertBytes >= freeBytes)
+                draftSlots = Experts / 4;
+#endif
+            draft.load(ckpt, gpu, capacity, batch, depth, draftSlots);
+            if (draftSlots < Experts) draftCache.init(gpu, draftSlots, stats, draftSlots, nullptr);
+        }
         size_t limitBytes = budget ? std::min(budget, freeBytes) : freeBytes;
         if (rank != 2) embedding = ckpt.embedding(replicaFd < 0 && expertBytes >= limitBytes);
         if (rank == 2) previous = ckpt.boundary(34);
@@ -868,6 +953,13 @@ public:
             moeLayers += layers.back().gateDown != nullptr;
             recurrent += layers.back().state != nullptr;
         }
+#if FASTNANO_SM7X == 75
+        const bool compact = !rank && replicaFd < 0 && kv.slots == Experts && chunk >= 1024 &&
+                             expertBytes >= freeBytes && (!tp || tp->splitDense);
+        const bool packedProject = compact && !tp && chunk == MaxPrefill;
+        if (tp) tp->compact = compact;
+        if (compact) ckpt.compact(layers, chunk);
+#endif
         require(!depth || recurrent == Recurrent, "invalid recurrent layer count");
         snapshotBytes = sizeof(int) + recurrent * (HistoryBytes + StateBytes);
         check(cudaStreamSynchronize(nullptr));
@@ -920,6 +1012,7 @@ public:
         // dense weights and a driver reserve before admitting extra spans.
         BF *scratch = nullptr;
         auto buffers = [&](auto &storage, Work &w, int workspace) {
+            static_assert(ProjectionRows * Selected >= Experts);
             int maxRoutes = workspace * Selected;
             if (rank) wire = storage.template make<BF>(workspace * Boundary);
             w.jobs = storage.template make<Job>(maxJobs(maxRoutes));
@@ -938,9 +1031,19 @@ public:
             w.update = storage.template make<BF>(workspace * Hidden);
             w.extra = storage.template make<BF>(workspace * Hidden);
             w.latent = storage.template make<BF>(workspace * Latent);
-            w.expertUp = storage.template make<BF>(workspace * Selected * ExpertDim);
+            int expertRows = workspace;
+#if FASTNANO_SM7X == 75
+            // A tight budget can shorten the chunk after compacting weights.
+            // Size both the estimate and allocation for a complete expansion.
+            if (compact) expertRows = std::max(expertRows, 1024);
+#endif
+            w.expertUp = storage.template make<BF>(expertRows * Selected * ExpertDim);
             w.expertDown = storage.template make<BF>(workspace * Selected * Latent);
-            w.sharedUp = storage.template make<BF>(workspace * DenseDim);
+            int sharedRows = workspace;
+#if FASTNANO_SM7X == 75
+            if (packedProject) sharedRows = MaxPrefill;
+#endif
+            w.sharedUp = storage.template make<BF>(sharedRows * DenseDim);
             w.router = storage.template make<float>(workspace * Experts);
             w.weights = storage.template make<float>(workspace * Selected);
             w.parts = storage.template make<float>(std::max(ProjectionRows * AttnHeads * Splits * (Head + 2), workspace * Heads * V));
@@ -1050,7 +1153,7 @@ public:
         // repairs only touch the first DecodeRows rows.
         static_assert(Boundary <= Selected * ExpertDim && 2 * DecodeRows <= MaxPrefill);
         if (!rank && batch > 1 && chunk >= 1024) paused = w.expertUp + DecodeRows * Selected * ExpertDim;
-        if (tp && hot < capacity && chunk >= 512) {
+        if ((tp || (prop.major == 7 && !rank && budget)) && hot < capacity && chunk >= 512) {
             static_assert((Streams + 2) * Hidden <= Selected * ExpertDim);
             constexpr int first = 2 * DecodeRows * Selected * ExpertDim;
             int available = (workspace * Selected * ExpertDim - first) / (2 * Head);
@@ -1070,7 +1173,10 @@ public:
         blas.chunk = chunk;
         if (scratch) blas.overlap(scratch);
 #if FASTNANO_SM7X == 75
-        if (tp) tp->ownerGemm = &blas.engine;
+        if (tp) {
+            tp->ownerGemm = &blas.engine;
+            tp->ownerScratch = w.expertUp;
+        }
 #endif
         require(!depth || slots >= Selected * (depth + 1), "insufficient expert slots for MTP");
         // Replicas can keep entire layers private in VRAM. Use at most
@@ -1108,15 +1214,26 @@ public:
         }
         poolEnd = reinterpret_cast<BF *>(pool + poolBytes);
         if (maxSlots > slots) liveSpan = gpu.make<int>(1);
+#if FASTNANO_SM7X == 75
+        if (!rank && !tp && slots < Experts) blas.overlap(nullptr);
+#endif
         caches.resize(layers.size());
         // Early routers show the least locality. Spend a bounded part of the
         // existing pool on complete layers and distribute the remainder evenly.
         // Keep explicit slot caps and the interleaved elastic layout intact.
+        int early = (int(moeLayers) + 4) / 5;
         int pinned = 0;
         if (tp && !liveSpan && kv.slots == Experts && slots > Experts / 2 && slots < Experts)
-            pinned = std::min(int(moeLayers) / 8,
+            pinned = std::min(tp->compact ? early : int(moeLayers) / 8,
                               int(moeLayers) * (slots - Experts / 2) / (Experts / 2));
         int rest = int(moeLayers) - pinned, remaining = slots * int(moeLayers) - pinned * Experts;
+        // In a small fixed pool the early, less local routers benefit
+        // most from an extra slot. Move at most one sixth of each later
+        // layer's slots and keep every supported verification width.
+        int floor = Selected * (depth + 1) * std::min(4, batch);
+        int loan = 0;
+        if (blas.streamExperts() && !shared && !liveSpan && kv.slots == Experts && slots > floor)
+            loan = std::min({slots / 6, slots - floor, (Experts - slots) * early / (rest - early)});
         // Gate rows are BF16 and need no scale conversion. Finish their
         // queued reads before choosing the initial location of each expert.
         const bool seed = tp && maxSlots < Experts && slots >= Experts / 2;
@@ -1133,6 +1250,10 @@ public:
             if (!l.gateDown) continue;
             int layerSlots = moeIndex < pinned + privateLayers ? Experts :
                              remaining / rest + int(moeIndex - pinned < remaining % rest);
+            if (loan) {
+                int extra = (rest - early) * loan;
+                layerSlots += moeIndex < early ? extra / early + int(moeIndex < extra % early) : -loan;
+            }
             if (tp) {
                 // Round cumulative offsets so no per-layer padding can
                 // consume KV or exceed the original sharded memory plan.
@@ -1146,7 +1267,11 @@ public:
                 offset += layerSlots;
             } else {
                 l.records = reinterpret_cast<Expert *>(pool);
-                if (moeIndex < privateLayers) {
+                if (loan) {
+                    l.expertStride = 1;
+                    l.records += offset;
+                    offset += layerSlots;
+                } else if (moeIndex < privateLayers) {
                     l.expertStride = 1;
                     l.records += moeIndex * Experts;
                 } else {
@@ -1177,12 +1302,13 @@ public:
             caches[i].transport = tp.get();
             if (l.backing) {
                 if (sorted) check(cudaMemcpy(w.order, order, sizeof(order), cudaMemcpyHostToDevice));
-                caches[i].init(gpu, pinned ? layerSlots : maxSlots, stats, l.residentSlots,
+                caches[i].init(gpu, pinned || loan ? layerSlots : maxSlots, stats, l.residentSlots,
                                sorted ? w.order : nullptr);
                 caches[i].view.liveSlots = liveSpan;
             }
         }
         ckpt.finish();
+        if (loan) slots = maxSlots = slots - loan;
         replicas.publish();
         if (prop.major == 12 && !budget && slots == Experts && chunk >= 128)
             blas.prepareDense(gpu, layers, chunk);
@@ -1247,15 +1373,22 @@ public:
         sequence().length = 0;
         if (liveSpan) {
             auto &prefix = sequence().prefix;
-            // A host copy can be evicted by the very next prompt. Drop the
-            // lane copy only if returning a complete expert slot needs it.
-            // Space above the maximum loan is safe even at full expansion.
+            // Keep short device prefixes if a full round of equally long
+            // snapshots cannot fit in the host LRU. Retaining them costs
+            // at most one column of experts. Never block full residency.
             int rows = prefix.empty() ? 0 : int(prefix.size()) - (depth != 0);
-            size_t spare = size_t(std::max(0, hot - rows)) * kvBytes * sequences.size();
-            if (rows && spare < size_t(maxSlots - slots) * slotBytes &&
-                std::any_of(saved.begin(), saved.end(), [&](const PrefixRecord &rec) { return rec.ids == prefix; })) {
-                prefix.clear();
-                rows = 0;
+            size_t rowBytes = kvBytes * sequences.size();
+            size_t spare = size_t(std::max(0, hot - rows)) * rowBytes;
+            if (rows && spare < size_t(maxSlots - slots) * slotBytes) {
+                for (const auto &rec : saved) if (rec.ids == prefix) {
+                    bool fits = size_t(prefixRecords) >= sequences.size() &&
+                                rec.bytes <= prefixBudget / sequences.size();
+                    if (fits || maxSlots == Experts || size_t(rows) * rowBytes > slotBytes) {
+                        prefix.clear();
+                        rows = 0;
+                    }
+                    break;
+                }
             }
             reserveContext(rows);
             check(cudaStreamSynchronize(stream.handle));
@@ -1313,7 +1446,16 @@ public:
             DraftCachePosition<<<1, 1, 0, s>>>(draft.position + j, sequences[id].position, 1 - step);
             group.spans[j] = {draft.position + j, layer.index, layer.kv};
         }
+        if (l.backing) {
+            Router<<<batch, Experts, 0, s>>>(w, l);
+            blas.side.fork(s, [&](cudaStream_t stream) {
+                draftCache.plan(l, w.routes, Selected * batch, stream);
+                draftCache.fill(l, dim3(6), stream);
+            });
+            l.routerBias = nullptr;
+        }
         sparseAttention(w, l, batch, maxEnd, s, false, group);
+        if (l.backing) blas.side.join(s);
         output<Queries>(l, batch, s);
         DraftNorm<1><<<rows, 768, 0, s>>>(w, l, l.ffn.norm);
         ffn<ExpertDim>(l, s, batch);
@@ -1651,6 +1793,13 @@ public:
             // Snapshot on the same 64-row boundary, and preserve single-row
             // tails that use the fused decode projections instead of cuBLAS.
             int untilSave = saveAt - (count - 1 - remaining);
+            // A streamed expert can serve both sides of the checkpoint
+            // without being fetched twice. Keep single-row tails on decode.
+            if (blas.streamExperts() && !residuals && n == remaining &&
+                untilSave > 1 && n - untilSave > 1) {
+                body(n, end - 1, {.withHead = false, .checkpointRows = untilSave});
+                break;
+            }
             if (untilSave > 0) n = std::min(n, untilSave);
             if (n > 1 && n % ProjectionRows == 1) --n;
             int last = end - remaining + n - 1;
@@ -1732,7 +1881,9 @@ public:
         if (pausedLane == -1) {
             require(!seq.length, "expected idle lane");
             auto hit = lookup(seq, p.ids, p.count);
-            if (!paused || limit - hit.rows < 1024) {
+            bool canYield = paused ? limit - hit.rows >= 1024 :
+                            !rank && sequences.size() == 1 && limit - hit.rows > chunk;
+            if (!canYield) {
                 startOne(p, lane);
                 return true;
             }
@@ -1740,13 +1891,28 @@ public:
             if (p.sampling.temperature) (void)SamplingRows(&p.sampling, 1);
             reserveContext(p.count);
             restore(hit);
-            pausedDone = p.reused = hit.rows;
+            pausedDone = hit.rows;
             seq.length = -p.count; // reserved and not yet decodable
             p.lane = pausedLane = lane;
             nextLayer = 0;
             check(cudaMemcpyAsync(w.tokens, p.ids, p.count * sizeof(int), cudaMemcpyHostToDevice, s));
         }
         require(pausedLane == lane && seq.length == -p.count, "resume the same prompt");
+        // The server reconstructs Prompt on each poll, including the last one.
+        p.reused = seq.reused;
+        // A single lane has no spill area for partial layers. Yield only at
+        // full chunk boundaries, then use the normal joint checkpoint + tail.
+        if (!paused) {
+            if (limit - pausedDone > chunk) {
+                execute(chunk, pausedDone + chunk, false);
+                pausedDone += chunk;
+                check(cudaStreamSynchronize(s));
+                return false;
+            }
+            p.token = finishPrompt(p.ids, p.count, p.count, pausedDone, save, sample(p));
+            pausedLane = -1;
+            return true;
+        }
         // Preserve the same projection cuts and final token as finishPrompt.
         int n = std::min(chunk, limit - pausedDone);
         const bool whole = !save && p.count <= chunk;
@@ -1974,7 +2140,7 @@ public:
             for(size_t i=0;i<layers.size();++i) {
                 const auto &l=layers[i];
                 prefillMixer(blas,w,l,n,n,stream.handle,nullptr,0,tp.get());
-                if(l.up) prefillFFN(blas,w,l,n,stream.handle,caches[i],slots,tp.get());
+                if(l.hasFFN()) prefillFFN(blas,w,l,n,stream.handle,caches[i],slots,tp.get());
             }
             if(depth && n <= chunk) draftPrefill(n,w.input);
             if (n==blas.capacity) break;
@@ -2032,15 +2198,17 @@ public:
                     if (capacity > PeerSelectionMin)
                         sparseAttention(w, l, 512, PeerSelectionMin + 1, s, true, {}, tp.get());
                     if (capacity > SplitIndexRows)
+                        sparseAttention(w, l, 512, SplitIndexRows + 1, s, true, {}, tp.get());
+                    if (capacity >= 2 * SplitIndexRows)
                         sparseAttention(w, l, chunk, capacity, s, true, {}, tp.get());
-                    // A smaller prefill can need rolling KV even when a full
-                    // chunk could stage the entire cold prefix contiguously.
-                    if (l.cold) {
-                        StageSelected<<<1, 256, 0, s>>>(w, l, 0, 1, Top, nullptr);
-                        ResolveSelected<<<1, 256, 0, s>>>(w.indices, 1, hot, Top, nullptr);
-                    }
                     break;
                 }
+            }
+            // Short appends can need rolling KV even when a full chunk
+            // stages the whole cold prefix contiguously.
+            if (hot < capacity && (blas.streamExperts() || (tp && tp->splitDense))) {
+                StageSelected<<<1, 256, 0, s>>>(w, sequence().layers.front(), 0, 1, Top, nullptr);
+                ResolveSelected<<<1, 256, 0, s>>>(w.indices, 1, hot, Top, nullptr);
             }
 #endif
             // Bind the large projection and the P2P partition/emit kernels.

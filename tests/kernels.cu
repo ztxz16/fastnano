@@ -102,11 +102,16 @@ static void testParallelSelection() {
     pos[1] = capacity - width;
     for (int i = 0; i < 2; ++i) batch.spans[i].position = pos + i;
     std::mt19937 rng(72);
-    for (unsigned mask : {0u, 255u, 0xffffffffu}) {
+    for (unsigned mask : {0u, 255u, 0xffff0000u, 0xffffffffu}) {
         std::fill_n(w.indices, rows * Top, -1);
         for (int i = 0; i < rows * capacity; ++i) w.scores[i] = rng() & mask;
         selectTiles(w, capacity, nullptr, 0, rows, batch);
         check(cudaDeviceSynchronize());
+        std::vector<int> selected(w.indices, w.indices + rows * Top);
+        std::fill_n(w.indices, rows * Top, -1);
+        selectTiles<true>(w, capacity, nullptr, 0, rows, batch);
+        check(cudaDeviceSynchronize());
+        expect(std::equal(selected.begin(), selected.end(), w.indices), "compacted top-k with ties");
         for (int i = 0; i < rows; ++i) {
             int n = pos[i / width] + i % width + 1;
             const auto *keys = w.scores + size_t(i) * capacity;
@@ -205,6 +210,21 @@ static void testDensePack() {
         q.__x = packed[i];
         expect(std::ldexp(float(q), packed[rows * cols + pos] - 127) == float(x[i]), "MXFP8 round trip");
     }
+#if FASTNANO_SM7X == 75
+    auto *bad = b.make<int>(1);
+    *bad = 0;
+    constexpr int blocks = (rows * cols / 8 + 255) / 256;
+    ExpandDense<true><<<blocks, 256>>>(packed, x, rows, cols, 0, rows, bad);
+    auto *slice = b.make<BF>((rows - 97) * cols);
+    ExpandDense<<<blocks, 256>>>(packed, slice, rows, cols, 97, rows - 97);
+    check(cudaDeviceSynchronize());
+    expect(!*bad && std::equal(slice, slice + (rows - 97) * cols, x + 97 * cols),
+           "lossless dense slice");
+    x[0] = BF(1.f);
+    ExpandDense<true><<<blocks, 256>>>(packed, x, rows, cols, 0, rows, bad);
+    check(cudaDeviceSynchronize());
+    expect(*bad, "reject inexact dense packing");
+#endif
 }
 
 static void testPrefillAttention() {
@@ -338,6 +358,17 @@ static void testIndexBatch() {
     std::vector<int> ref(w.indices, w.indices + (first + span) * Top);
     run(span);
     expect(std::equal(ref.begin(), ref.end(), w.indices), "wide sparse index selection");
+#if FASTNANO_SM7X == 75
+    BF *packed = b.make<BF>(capacity * Index);
+    for (int r = 0; r < capacity; ++r)
+        for (int i = 0; i < Index; ++i)
+            packed[r * Index + i % 8 * 16 + i % 32 / 8 * 4 + i / 32] = keys[r * Index + i];
+    check(cudaMemset(w.indices, 0xff, (first + span) * Top * sizeof(int)));
+    TiledIndex<1, GDP, true, 4><<<dim3(span, 256), 96>>>(w, packed, first, span);
+    SelectPositions<<<dim3(1, 1, span), 256>>>(w, first);
+    check(cudaDeviceSynchronize());
+    expect(std::equal(ref.begin(), ref.end(), w.indices), "four-lane sparse index selection");
+#endif
 }
 
 static void testRouterAndCache() {
@@ -499,6 +530,92 @@ static void testHybridRoutes() {
     expect(*view.missCount == unique - slots && *view.hitCount + *view.missCount == rows,
            "hybrid duplicate and padding accounting");
 }
+#if FASTNANO_SM7X == 75
+__global__ void resolveWave(fastnano::cuda::ExpertCacheView v, int *routes, int count, int *out) {
+    fastnano::cuda::expert_cache_detail::LruEnsureBlock<256, Experts>(
+        v, routes, count, out, out + Experts, out + 2 * Experts);
+}
+
+static void testExpertWaves() {
+    Buffers b;
+    Work w{};
+    constexpr int rows = MaxPrefill * Selected;
+    w.routes = b.make<int>(rows);
+    w.order = b.make<int>(rows);
+    w.sorted = b.make<int>(2 * Experts);
+    w.jobs = b.make<Job>(maxJobs(rows));
+    w.numJobs = b.make<int>(1);
+    auto *keys = b.make<int>(Experts), *slots = b.make<int>(Experts);
+    auto *age = b.make<unsigned long long>(Experts + 1);
+    auto *stats = b.make<unsigned long long>(2);
+    auto *out = b.make<int>(2 * Experts + 1);
+    for (int active : {Selected, 109}) {
+        for (int n : {2 * Selected, rows}) {
+            std::fill_n(keys, Experts, -1);
+            std::fill_n(slots, Experts, -1);
+            std::fill_n(age, Experts + 1, 0);
+            std::fill_n(stats, 2, 0);
+            for (int i = 0; i < active; ++i) keys[i] = slots[i] = i;
+            fastnano::cuda::ExpertCacheView v{keys, slots, age, age + Experts, stats, stats + 1, active};
+            std::vector<int> ids(n), seen(n);
+            for (int i = 0; i < n; ++i) w.routes[i] = ids[i] = i < Experts ? i : i % Selected;
+            const int wave = active / 3;
+            SortRoutes<true><<<1, Experts>>>(w, n, keys, stats, age, wave);
+            std::vector<std::pair<int, int>> previous;
+            for (int first = 0; first < std::min(n, Experts); first += wave) {
+                int count = std::min(wave, std::min(n, Experts) - first);
+                resolveWave<<<1, 256>>>(v, w.routes + first, count, out);
+                ExpertJobs<<<1, Experts>>>(w, first, count);
+                check(cudaDeviceSynchronize());
+                for (auto [slot, key] : previous) expect(slots[slot] == key, "evicted in-flight expert");
+                previous.clear();
+                expect(*w.numJobs <= maxJobs(n, count), "wave job bound");
+                for (int j = 0; j < *w.numJobs; ++j) {
+                    auto job = w.jobs[j];
+                    for (int i = 0; i < job.count; ++i) {
+                        int row = w.order[job.first + i];
+                        expect(!seen[row]++ && slots[job.expert] == ids[row], "expert wave permutation");
+                    }
+                    previous.emplace_back(job.expert, slots[job.expert]);
+                }
+            }
+            expect(std::count(seen.begin(), seen.end(), 1) == n, "missing expert routes");
+            for (int i = n - std::min(n, wave); i < n; ++i)
+                expect(keys[ids[i]] >= 0, "suffix expert lost");
+            for (int i = 0; i < active; ++i)
+                expect(age[i] <= *v.step, "suffix expert still protected");
+            expect(stats[0] + stats[1] == n && stats[1] == std::max(0, std::min(n, Experts) - active),
+                   "expert wave accounting");
+            // Temporary slots can serve early misses without evicting hits.
+            // In particular, keep all the experts from the final token.
+            for (int hits : {0, wave, active}) {
+                for (int i = 0; i < Experts; ++i) keys[i] = i < hits ? i : -1;
+                for (int i = 0; i < n; ++i) w.routes[i] = ids[i] = i % Experts;
+                SortRoutes<true><<<1, Experts>>>(w, n, keys, nullptr, nullptr, wave, wave);
+                check(cudaDeviceSynchronize());
+                std::fill(seen.begin(), seen.end(), 0);
+                int transient = 0, count = std::min(n, Experts);
+                for (int i = 0; i < count; ++i) {
+                    int id = w.routes[i];
+                    expect(id >= 0 && id < 2 * Experts, "invalid staged route");
+                    if (id >= Experts) {
+                        ++transient;
+                        expect(id - Experts >= hits, "staged a resident expert");
+                    }
+                    for (int j = 0; j < w.sorted[Experts + i]; ++j) {
+                        int row = w.order[w.sorted[i] + j];
+                        expect(row >= 0 && row < n && !seen[row]++ && ids[row] == id % Experts,
+                               "staged expert permutation");
+                        if (row >= n - std::min(wave, Selected)) expect(id < Experts, "staged suffix");
+                    }
+                }
+                expect(transient == std::max(0, count - hits - wave) &&
+                       std::count(seen.begin(), seen.end(), 1) == n, "staged expert count");
+            }
+        }
+    }
+}
+#endif
 
 static void testJobCapacity() {
     // The worst case puts one row on every expert and all extras on one.
@@ -715,6 +832,12 @@ static void testVocabulary() {
     packed.logits = b.make<float>(stride * 4);
     for (int i = 0; i < 4 * Hidden; ++i) ref.input[i] = BF(float(i % 109 - 54) / 32);
     PackVocab<<<rows, VocabHead::Blocks * 32>>>(bits, layout, data);
+#if FASTNANO_SM7X == 75
+    auto *restored = b.make<unsigned short>(rows * Hidden);
+    ExpandRows<<<rows, VocabHead::Blocks * 32>>>({nullptr, layout, data}, 0, reinterpret_cast<BF *>(restored));
+    check(cudaDeviceSynchronize());
+    expect(std::equal(bits, bits + rows * Hidden, restored), "lossless projection including signed zeros");
+#endif
     auto compare = [&]<int N>() {
         BatchVocabulary<N><<<1, rows * 32>>>(ref, reinterpret_cast<BF *>(bits), stride);
         PackedVocabulary<N><<<1, rows * 32>>>(packed, {nullptr, layout, data}, stride);
@@ -778,6 +901,9 @@ int main() try {
     testParallelSelection();
 #ifdef FASTNANO_SM7X
     testPackedIndex();
+#endif
+#if FASTNANO_SM7X == 75
+    testExpertWaves();
 #endif
     testDensePack();
     testCandidates();

@@ -68,9 +68,30 @@ public:
         return static_cast<BF *>(buf.Device());
     }
 
+    PackedRows packRows(Storage &owner, Storage &tmp, const unsigned short *input, int rows) {
+        auto masks = tmp.make<PackedRows::Row>(rows);
+        InspectVocab<<<rows, 256>>>(input, masks);
+        check(cudaGetLastError());
+        std::vector<PackedRows::Row> layout(rows);
+        const size_t bytes = rows * sizeof(PackedRows::Row);
+        check(cudaMemcpy(layout.data(), masks, bytes, cudaMemcpyDeviceToHost));
+        unsigned units = 0;
+        for (auto &row : layout) units = row.place(units);
+        if (size_t(units) * 128 + bytes < size_t(rows) * Hidden * sizeof(BF)) {
+            auto index = owner.make<PackedRows::Row>(rows);
+            auto data = owner.make<unsigned>(units * 32);
+            check(cudaMemcpy(index, layout.data(), bytes, cudaMemcpyHostToDevice));
+            PackVocab<<<rows, PackedRows::Blocks * 32>>>(input, index, data);
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(nullptr));
+            return {nullptr, index, data};
+        }
+        return {};
+    }
+
     VocabHead vocabShard(Storage &owner, int rank, const cudaDeviceProp &prop) {
-        constexpr int rows = Vocab / 2;
-        constexpr size_t elements = size_t(rows) * Hidden;
+        const int rows = rank < 0 ? Vocab : Vocab / 2;
+        const size_t elements = size_t(rows) * Hidden;
         if (prop.major == 7 && prop.minor == 5) {
             // Load before allocating the expert pool. Only the final
             // representation is charged to the persistent memory budget.
@@ -78,23 +99,8 @@ public:
             auto input = tmp.make<unsigned short>(elements);
             copy("output.weight", input, "BF16", Vocab, Hidden, false, rank);
             reader.flush(readers);
-            auto masks = tmp.make<VocabHead::Row>(rows);
-            InspectVocab<<<rows, 256>>>(input, masks);
-            check(cudaGetLastError());
-            std::vector<VocabHead::Row> layout(rows);
-            constexpr size_t bytes = rows * sizeof(VocabHead::Row);
-            check(cudaMemcpy(layout.data(), masks, bytes, cudaMemcpyDeviceToHost));
-            unsigned units = 0;
-            for (auto &row : layout) units = row.place(units);
-            if (size_t(units) * 128 + bytes < elements * sizeof(BF)) {
-                auto index = owner.make<VocabHead::Row>(rows);
-                auto data = owner.make<unsigned>(units * 32);
-                check(cudaMemcpy(index, layout.data(), bytes, cudaMemcpyHostToDevice));
-                PackVocab<<<rows, VocabHead::Blocks * 32>>>(input, index, data);
-                check(cudaGetLastError());
-                check(cudaStreamSynchronize(nullptr));
-                return {nullptr, index, data};
-            }
+            auto packed = packRows(owner, tmp, input, rows);
+            if (packed.data) return packed;
         }
         auto out = owner.make<BF>(elements);
         copy("output.weight", out, "BF16", Vocab, Hidden, false, rank);
@@ -132,7 +138,7 @@ public:
 
     void flush() { reader.flush(readers); }
 
-    void finish() {
+    void finish(bool keepReader = false) {
         Storage scratch[2];
         float *all[2]{};
         for (int r = 0; r < 2; ++r) if (scaleCount[r]) {
@@ -144,7 +150,8 @@ public:
             auto &op = conversions[i];
             copy(name, all[op.part == 1] + op.offset, "F32", rows, cols, false, op.part);
         }
-        reader.finish(readers);
+        if (keepReader) flush();
+        else reader.finish(readers);
         for (int r = 0; r < 2; ++r) if (scaleCount[r]) {
             DeviceGuard guard(r ? peer : primary);
             for (auto &op : conversions) if ((op.part == 1) == r)
@@ -152,8 +159,55 @@ public:
             check(cudaGetLastError());
             check(cudaStreamSynchronize(nullptr));
             scratch[r].clear();
+            scaleCount[r] = 0;
+        }
+        conversions.clear();
+        scales.clear();
+    }
+
+#if FASTNANO_SM7X == 75
+    void compactRank(std::vector<Layer> &layers, Storage &owner, bool remote, bool projects) {
+        Storage scratch;
+        int *bad = scratch.make<int>(1);
+        auto pack = [&](BF *&src, unsigned char *&dst, int rows, int cols) {
+            const size_t bytes = packedBytes(rows, cols);
+            dst = owner.make<unsigned char>(bytes);
+            check(cudaMemset(bad, 0, sizeof(int)));
+            int blocks = rows * cols / (8 * 256);
+            PackDense<<<blocks, 256>>>(src, dst, rows, cols);
+            ExpandDense<true><<<blocks, 256>>>(dst, src, rows, cols, 0, rows, bad);
+            int failed;
+            check(cudaMemcpy(&failed, bad, sizeof(int), cudaMemcpyDeviceToHost));
+            if (failed) owner.release(dst, bytes);
+            else owner.release(src, size_t(rows) * cols);
+        };
+        for (auto &l : layers) {
+            if (l.state && projects) {
+                Storage tmp;
+                auto &matrix = remote ? l.peerKeys : l.project;
+                auto &packed = remote ? l.packedKeys : l.packedProject;
+                int rows = remote ? Keys : densePeer ? GDP - Keys : GDP;
+                packed = packRows(owner, tmp, reinterpret_cast<unsigned short *>(matrix), rows);
+                if (packed.data) owner.release(matrix, rows * Hidden);
+            }
+            auto &up = remote ? l.peerUp : l.up;
+            if (!up) continue;
+            int d = l.gateDown ? ExpertDim : DenseDim;
+            int parts = densePeer ? 2 : 1;
+            pack(up, remote ? l.peerUp8 : l.up8, d / parts, Hidden);
+            pack(remote ? l.peerDown : l.down, remote ? l.peerDown8 : l.down8, Hidden / parts, d);
         }
     }
+
+    void compact(std::vector<Layer> &layers, int workspace) {
+        finish(true);
+        compactRank(layers, gpu, false, densePeer || workspace == MaxPrefill);
+        if (densePeer) {
+            DeviceGuard guard(peer);
+            compactRank(layers, *densePeer, true, true);
+        }
+    }
+#endif
 
     Checkpoint(Storage &gpu, const std::string &dir, int other, int threads)
         : gpu(gpu), reader(dir), readers(threads), peer(other) {

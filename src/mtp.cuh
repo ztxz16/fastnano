@@ -24,12 +24,13 @@ struct Draft {
     float *states;
     BF *histories;
 
-    void load(Checkpoint &ckpt, Storage &gpu, int capacity, int batch, int depth) {
+    void load(Checkpoint &ckpt, Storage &gpu, int capacity, int batch, int depth, int slots) {
         layer = ckpt.load(-1, capacity, capacity, 0, batch);
         layer.draft = true;
-        layer.records = gpu.make<Expert>(Experts);
+        layer.records = gpu.make<Expert>(slots);
         layer.expertStride = 1;
-        ckpt.experts(layer, -1, false);
+        if (slots < Experts) layer.residentSlots = slots;
+        ckpt.experts(layer, -1, slots < Experts);
         embeddingNorm = ckpt.bf("mtp_norm_e.weight", Hidden);
         hiddenNorm = ckpt.bf("mtp_norm_h.weight", Hidden);
         norm = ckpt.bf("mtp_norm.weight", Hidden);

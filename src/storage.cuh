@@ -60,10 +60,20 @@ struct Storage {
     }
 
     Storage() = default;
+    template<class T>
+    void release(T *&ptr, size_t count) {
+        for (auto &p : allocations) if (p == ptr) {
+            check(cudaFree(p));
+            p = ptr = nullptr;
+            bytes -= count * sizeof(T);
+            return;
+        }
+        throw std::runtime_error("unknown device allocation");
+    }
     Storage(const Storage &) = delete;
     Storage &operator=(const Storage &) = delete;
     void clear() {
-        for (auto p : allocations) cudaFree(p);
+        for (auto p : allocations) if (p) cudaFree(p);
         allocations.clear();
         mapped.clear();
     }

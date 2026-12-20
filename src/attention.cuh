@@ -110,10 +110,11 @@ __global__ void IndexScores(Work batch, const BF *cache, int first, const __grid
 // lane bits in registers, then reduce the low bits with shuffles in
 // exactly the same order as IndexScores. Tail keys read the final live
 // row so every lane of a participating warp reaches the same shuffles.
-template <int Tokens, int Pitch = GDP, bool Packed = false>
+template <int Tokens, int Pitch = GDP, bool Packed = false, int Lanes = 8>
 __global__ void TiledIndex(Work batch, const BF *cache, int first, int count,
                            const __grid_constant__ AttentionBatch lanes = {}) {
-    constexpr int Lanes = 8, Width = 32 / Lanes;
+    static_assert(Lanes == 8 || (Lanes == 4 && Tokens == 1 && Packed));
+    constexpr int Width = 32 / Lanes;
     static_assert(Index == 128);
     int token = blockIdx.x * Tokens;
     int last = min(Tokens, count - token);
@@ -140,7 +141,17 @@ __global__ void TiledIndex(Work batch, const BF *cache, int first, int count,
     for (; (key & ~(Width - 1)) < pos + last; key += gridDim.y * blockDim.x / Lanes) {
         float k[Width][4];
         const BF *src = cache + min(key, pos + last - 1) * Index;
-        if constexpr (Packed) {
+        if constexpr (Packed && Lanes == 4) {
+            // Rejoin two halves of the eight-lane layout without changing
+            // the index cache or the order of the original reduction tree.
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int offset = (lane + 4 * (j / 2)) * 16 + j % 2 * 8;
+                Vec8 v = *reinterpret_cast<const Vec8 *>(src + offset);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) k[j / 2 + 4 * (j % 2) + 2 * (i / 4)][i % 4] = float(v.a[i]);
+            }
+        } else if constexpr (Packed) {
 #pragma unroll
             for (int u = 0; u < Width; u += 2) {
                 Vec8 v = *reinterpret_cast<const Vec8 *>(src + lane * Width * 4 + u * 4);
@@ -186,18 +197,73 @@ constexpr int ParallelSelectionMin = 16384;
 // attention scratch. Each block writes its own histogram, then one CTA
 // identifies the next cutoff byte.
 constexpr int RadixBlocks = 64, RangeKeys = 1024, MaxRanges = 1024;
+// Store the position and the low 16 bits relative to the current bucket.
+// A larger high half is an unconditional winner, encoded by the extra bit.
+constexpr unsigned AboveBucket = 1u << 16, CandidateBits = 17;
+static_assert(RangeKeys <= (1u << (32 - CandidateBits)));
 struct Selection {
     unsigned prefix, needed;
     // Compact the ambiguous top-16-bit bucket. At most 32 matches
     // per warp, with an exact rescan for overflow (including ties).
-    int length[RadixBlocks][8];
-    unsigned keys[RadixBlocks][256];
+    union {
+        struct {
+            int length[RadixBlocks][8];
+            unsigned keys[RadixBlocks][256];
+        } bucket;
+        struct {
+            int sizes[MaxRanges];
+            unsigned candidates[MaxRanges][32];
+        } rangesByKey;
+    };
     union {
         int hist[RadixBlocks][256];
         uint2 ranges[MaxRanges];
     };
 };
 static_assert(sizeof(Selection) <= AttnHeads * Splits * (Head + 2) * sizeof(float));
+
+// At the third radix pass we know the high 16 bits of the cutoff. Keep
+// winners and ties in position order for both scans. A full range is
+// always available for exact replay if it overflows the short list.
+template<bool Last>
+__global__ void Refine(Work w, int first, const __grid_constant__ AttentionBatch lanes) {
+    int n = lanes.position(w, first + blockIdx.y) + 1;
+    if (n <= Top) return;
+    auto &work = reinterpret_cast<Selection *>(w.parts)[blockIdx.y];
+    unsigned prefix = work.prefix;
+    __shared__ int hist[256];
+    int id = threadIdx.x, lane = id & 31;
+    hist[id] = 0;
+    __syncthreads();
+    for (int r = rowId(); r * RangeKeys < n; r += RadixBlocks * 8) {
+        int count = Last ? work.rangesByKey.sizes[r] : 0;
+        bool packed = Last && count <= 32;
+        int size = packed ? count : min(n - r * RangeKeys, RangeKeys);
+        unsigned cutoff = packed ? (prefix & (AboveBucket - 1)) : prefix;
+        for (int i = 0; i < size; i += 32) {
+            int j = i + lane;
+            unsigned key = 0;
+            if (j < size)
+                key = packed ? work.rangesByKey.candidates[r][j] & (2 * AboveBucket - 1) :
+                      w.scores[blockIdx.y * w.capacity + r * RangeKeys + j];
+            if constexpr (!Last) {
+                bool winner = j < size && key >= prefix;
+                unsigned group = __ballot_sync(0xffffffff, winner);
+                if (!group) continue;
+                int slot = count + __popc(group & ((1u << lane) - 1));
+                if (winner && slot < 32)
+                    work.rangesByKey.candidates[r][slot] = (j << CandidateBits) | min(key - prefix, AboveBucket);
+                count += __popc(group);
+                if (winner && (key >> 16) == (prefix >> 16)) atomicAdd(hist + ((key >> 8) & 255), 1);
+            } else if (j < size && (key >> 8) == (cutoff >> 8)) {
+                atomicAdd(hist + (key & 255), 1);
+            }
+        }
+        if (!Last && !lane) work.rangesByKey.sizes[r] = count;
+    }
+    __syncthreads();
+    work.hist[blockIdx.x][id] = hist[id];
+}
 
 __global__ void CountDigits(Work w, int shift, int first, const __grid_constant__ AttentionBatch lanes) {
     int row = first + blockIdx.y;
@@ -212,18 +278,18 @@ __global__ void CountDigits(Work w, int shift, int first, const __grid_constant_
     __syncthreads();
     int lane = id & 31;
     int warp = id / 32;
-    int count = shift ? 0 : work.length[blockIdx.x][warp];
+    int count = shift ? 0 : work.bucket.length[blockIdx.x][warp];
     bool packed = !shift && count <= 32;
     int size = packed ? warp * 32 + count : n;
     for (int k = packed ? id : blockIdx.x * 256 + id; k - lane < size; k += RadixBlocks * 256) {
         unsigned key = 0;
-        if (k < size) key = packed ? work.keys[blockIdx.x][id] : w.scores[blockIdx.y * w.capacity + k];
+        if (k < size) key = packed ? work.bucket.keys[blockIdx.x][id] : w.scores[blockIdx.y * w.capacity + k];
         bool match = k < size && (key & mask) == prefix;
         if (shift == 8) {
             unsigned hits = __ballot_sync(0xffffffff, match);
             if (!hits) continue;
             int offset = count + __popc(hits & ((1u << lane) - 1));
-            if (match && offset < 32) work.keys[blockIdx.x][warp * 32 + offset] = key;
+            if (match && offset < 32) work.bucket.keys[blockIdx.x][warp * 32 + offset] = key;
             count += __popc(hits);
         }
         if (match) {
@@ -235,7 +301,7 @@ __global__ void CountDigits(Work w, int shift, int first, const __grid_constant_
             }
         }
     }
-    if (shift == 8 && !lane) work.length[blockIdx.x][warp] = count;
+    if (shift == 8 && !lane) work.bucket.length[blockIdx.x][warp] = count;
     __syncthreads();
     work.hist[blockIdx.x][id] = hist[id];
 }
@@ -267,7 +333,7 @@ __global__ void ChooseDigit(Work w, int shift, int first, const __grid_constant_
 
 // One warp processes a contiguous range, first counting the two kinds
 // of winners and then emitting in stable order, including ties.
-template <bool Emit>
+template <bool Emit, bool Compact = false>
 __global__ void ScanWinners(Work w, int first, const __grid_constant__ AttentionBatch lanes) {
     int row = first + blockIdx.y;
     int n = lanes.position(w, row) + 1;
@@ -282,12 +348,22 @@ __global__ void ScanWinners(Work w, int first, const __grid_constant__ Attention
     uint2 offsets{};
     if constexpr (Emit) offsets = work.ranges[range];
     unsigned lower = (1u << lane) - 1;
+    int size = Compact ? work.rangesByKey.sizes[range] : RangeKeys;
+    bool packed = Compact && size <= 32;
+    int length = packed ? size : min(n - start, RangeKeys);
+    if (packed) prefix &= AboveBucket - 1;
 #pragma unroll 4
-    for (int i = start; i < min(n, start + RangeKeys); i += 32) {
-        int j = i + lane;
-        unsigned key = j < n ? w.scores[blockIdx.y * w.capacity + j] : 0;
+    for (int i = 0; i < length; i += 32) {
+        int j = start + i + lane;
+        bool valid = i + lane < length;
+        unsigned key = 0;
+        if (packed && valid) {
+            unsigned item = work.rangesByKey.candidates[range][lane];
+            key = item & (2 * AboveBucket - 1);
+            j = start + (item >> CandidateBits);
+        } else if (valid) key = w.scores[blockIdx.y * w.capacity + j];
         bool gt = key > prefix;
-        bool eq = j < n && key == prefix;
+        bool eq = valid && key == prefix;
         unsigned higher = __ballot_sync(0xffffffff, gt);
         unsigned equal = __ballot_sync(0xffffffff, eq);
         if constexpr (Emit) {
@@ -334,15 +410,18 @@ __global__ void ScanRanges(Work w, int first, const __grid_constant__ AttentionB
     if (id < ranges) work.ranges[id] = make_uint2(offset[warp].x + sum.x - x.x, offset[warp].y + sum.y - x.y);
 }
 
+template<bool Compact = false>
 inline void selectTiles(Work w, int bound, cudaStream_t s, int first, int rows, AttentionBatch lanes = {}) {
     for (int shift = 24; shift >= 0; shift -= 8) {
-        CountDigits<<<dim3(RadixBlocks, rows), 256, 0, s>>>(w, shift, first, lanes);
+        if (Compact && shift == 8) Refine<false><<<dim3(RadixBlocks, rows), 256, 0, s>>>(w, first, lanes);
+        else if (Compact && !shift) Refine<true><<<dim3(RadixBlocks, rows), 256, 0, s>>>(w, first, lanes);
+        else CountDigits<<<dim3(RadixBlocks, rows), 256, 0, s>>>(w, shift, first, lanes);
         ChooseDigit<<<dim3(1, rows), 256, 0, s>>>(w, shift, first, lanes);
     }
     int blocks = (bound + 8 * RangeKeys - 1) / (8 * RangeKeys);
-    ScanWinners<false><<<dim3(blocks, rows), 256, 0, s>>>(w, first, lanes);
+    ScanWinners<false, Compact><<<dim3(blocks, rows), 256, 0, s>>>(w, first, lanes);
     ScanRanges<<<dim3(1, rows), MaxRanges, 0, s>>>(w, first, lanes);
-    ScanWinners<true><<<dim3(blocks, rows), 256, 0, s>>>(w, first, lanes);
+    ScanWinners<true, Compact><<<dim3(blocks, rows), 256, 0, s>>>(w, first, lanes);
 }
 
 // One radix selection per token, shared by all 16 heads. Resolve ties by

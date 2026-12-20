@@ -29,14 +29,20 @@ __device__ inline void dotRows(const BF *matrix, const BF *x, int stride, T *out
             // its original power of two is exact in FP32.
             uint2 q = *reinterpret_cast<const uint2 *>(packed + row * Dim + i);
             unsigned scale = packed[rows * Dim + scaleIndex(row, i, Dim)];
-            float factor = __uint_as_float(scale << 23);
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 unsigned short pair = (k < 2 ? q.x : q.y) >> ((k % 2) * 16);
+#if FASTNANO_SM7X == 75 && __CUDA_ARCH__ == 750
+                float2 v = expandPair(pair, scale);
+                weight[2 * k] = v.x;
+                weight[2 * k + 1] = v.y;
+#else
+                float factor = __uint_as_float(scale << 23);
                 __half2 h = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
                 float2 v = __half22float2(h);
                 weight[2 * k] = v.x * factor;
                 weight[2 * k + 1] = v.y * factor;
+#endif
             }
         } else {
             Vec8 v = *reinterpret_cast<const Vec8 *>(matrix + i);
@@ -102,8 +108,8 @@ __global__ void SharedAndDown(Work w, Layer l) {
 }
 
 template<int N, bool ShortcutOnly = false>
-__global__ void BatchProject(Work w, Layer l) {
-    int row = rowId();
+__global__ void BatchProject(Work w, Layer l, int first = 0) {
+    int row = first + rowId();
     int rows = ShortcutOnly ? 0 : (l.state ? GDP : Sparse);
     if (row < rows) {
         auto input = w.input;
@@ -112,6 +118,9 @@ __global__ void BatchProject(Work w, Layer l) {
             input = row < QKV + 4 * Index ? w.indexQ : w.shortcut + Hidden;
             if (row >= QKV + 4 * Index) stride *= 2;
         }
+#if FASTNANO_SM7X == 75
+        if (l.packedProject.data) return packedDot<N>(input, l.packedProject, row, w.projected + row, GDP);
+#endif
         dotRows<N, Hidden>(l.project + row * Hidden, input, stride, w.projected + row, GDP);
     } else {
         row -= rows;
@@ -129,30 +138,7 @@ __global__ void BatchVocabulary(Work w, const BF *head, int stride) {
     dotRows<N, Hidden>(head + row * Hidden, w.input, Hidden, w.logits + row, stride);
 }
 
-// The consolidated BF16 vocabulary has a narrow exponent distribution.
-// A warp reads 256 values per iteration. Store the sign and all seven
-// mantissa bits, plus the exponent relative to a common base. A single
-// outlier makes the entire block raw BF16, including zeros and subnormals.
-struct VocabHead {
-    static constexpr unsigned MinExponent = 108; // Biased exponents 108..123.
-    static constexpr int Blocks = Hidden / 256;
-    static_assert(Hidden % 256 == 0 && Blocks <= 32);
-    struct Row {
-        unsigned raw, offset; // Mask and starting offset in 128-byte units.
-        __device__ unsigned start(int block) const {
-            return 32 * (offset + 3 * block + __popc(raw & ((1u << block) - 1)));
-        }
-        // A packed block takes three units, a raw block takes four.
-        unsigned place(unsigned units) {
-            offset = units;
-            for (unsigned mask = raw; mask; mask &= mask - 1) ++units;
-            return units + 3 * Blocks;
-        }
-    };
-    const BF *plain = nullptr;
-    const Row *rows = nullptr;
-    const unsigned *data = nullptr;
-};
+using VocabHead = PackedRows;
 
 __global__ void InspectVocab(const unsigned short *input, VocabHead::Row *layout) {
     __shared__ unsigned mask;
@@ -187,54 +173,10 @@ __global__ void PackVocab(const unsigned short *input, const VocabHead::Row *lay
     dst[64 + lane] = (v[2] >> 8) | (v[3] << 4) | ((v[6] >> 8) << 16) | (v[7] << 20);
 }
 
-__device__ inline float vocabValue(unsigned code) {
-    unsigned magnitude = (code & 0x7ff) + (VocabHead::MinExponent << 7);
-    return __uint_as_float(((code & 0x800) << 20) | (magnitude << 16));
-}
-
-template<int N>
-__device__ inline void packedVocabDot(const BF *input, VocabHead head, int row, float *out, int stride) {
-    int lane = threadIdx.x & 31;
-    auto meta = head.rows[row];
-    float sum[N] = {};
-    #pragma unroll 4
-    for (int b = 0; b < VocabHead::Blocks; ++b) {
-        const unsigned *src = head.data + meta.start(b);
-        float weight[8];
-        if (meta.raw & (1u << b)) {
-            Vec8 raw = reinterpret_cast<const Vec8 *>(src)[lane];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) weight[k] = float(raw.a[k]);
-        } else {
-            uint2 low = reinterpret_cast<const uint2 *>(src)[lane];
-            unsigned high = src[64 + lane];
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                unsigned lo = i ? low.y : low.x, hi = high >> (16 * i);
-                weight[4 * i] = vocabValue(lo);
-                weight[4 * i + 1] = vocabValue(lo >> 12);
-                weight[4 * i + 2] = vocabValue((lo >> 24) | (hi << 8));
-                weight[4 * i + 3] = vocabValue(hi >> 4);
-            }
-        }
-        #pragma unroll
-        for (int j = 0; j < N; ++j) {
-            Vec8 x = reinterpret_cast<const Vec8 *>(input + j * Hidden)[b * 32 + lane];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) sum[j] = fmaf(weight[k], float(x.a[k]), sum[j]);
-        }
-    }
-    #pragma unroll
-    for (int j = 0; j < N; ++j) {
-        float result = warpSum(sum[j]);
-        if (!lane) out[j * stride] = result;
-    }
-}
-
 template<int N>
 __global__ void PackedVocabulary(Work w, VocabHead head, int stride) {
     int row = rowId();
-    packedVocabDot<N>(w.input, head, row, w.logits + row, stride);
+    packedDot<N>(w.input, head, row, w.logits + row, stride);
 }
 
 template<int N>
@@ -305,7 +247,7 @@ __global__ void RecentVocabulary(Work w, VocabHead head, const Candidates *list,
         id -= Vocab / 2;
     }
     float *out = w.logits + j * Vocab + Common + i;
-    if (head.data) packedVocabDot<1>(w.input + j * Hidden, head, id, out, Vocab);
+    if (head.data) packedDot<1>(w.input + j * Hidden, head, id, out, Vocab);
     else dotRows<1, Hidden>(head.plain + id * Hidden, w.input + j * Hidden, Hidden, out, Vocab);
 }
 

@@ -248,10 +248,16 @@ int main(int argc,char **argv) try {
         c.budget=22ull<<30;
         c.prefixBytes=128ull<<20;
     }
-    if(is("cold")) c.residentTokens=128;
+    if(is("cold") || is("append")) c.residentTokens=128;
+    if(is("append")) {
+        c.batch=1;
+        c.maxTokens=131072;
+        c.records=0;
+    }
     if(is("plain")) c.mtp=0;
     std::vector<int> prompt(c.maxTokens);
     std::vector<float> logits(262144);
+    std::vector<float> reference(is("append") ? logits.size() : 0);
     std::vector<unsigned short> trace(40*3*3072);
     for(int i=0;i<c.maxTokens;++i) prompt[i]=1000+i%1000;
     std::unique_ptr<Engine,decltype(&fastnano::close)> engine(open(c),fastnano::close);
@@ -261,6 +267,58 @@ int main(int argc,char **argv) try {
     warm(m);
     if (is("tp-elastic-small")) warm(m); // repeated warm-up must preserve the captured plans
     seal();
+    if(is("append")) {
+        // Trace uses the original two passes. Compare every logit with
+        // a joined pass and again after restoring its intermediate state.
+        for(int n:{131, 255, 2127, 2180, 4095}) {
+            auto run=[&](float *out,unsigned short *dump=nullptr) {
+                step(m,0,prompt.data(),n,true,nullptr,nullptr,0,out,dump);
+                release(m,0);
+            };
+            prompt[0]=n;
+            run(reference.data(),trace.data());
+            step(m,0,prompt.data()+1,65,true);
+            release(m,0);
+            run(logits.data());
+            expect(!stats(m).reused && reference==logits,"joined checkpoint logits");
+            run(logits.data());
+            expect(stats(m).reused==uint64_t((n-1)/64*64) && reference==logits,"restored checkpoint logits");
+        }
+        // The HTTP loop rebuilds the Prompt struct after each poll. A final
+        // chunk ending exactly at the save point still needs its checkpoint.
+        constexpr int n=8195;
+        prompt[0]=12345;
+        auto sliced=[&](int hit) {
+            auto seed=[&] {
+                if(hit) step(m,0,prompt.data(),hit+1,true);
+                else step(m,0,prompt.data()+1,65,true);
+                release(m,0);
+            };
+            seed();
+            int expected=step(m,0,prompt.data(),n,true,nullptr,nullptr,0,reference.data());
+            release(m,0);
+            seed();
+            Prompt p{prompt.data(),n};
+            int yields=0;
+            while(!prefillSlice(m,p)) {
+                expect(p.lane==0 && ++yields<4,"single-lane yield");
+                p=Prompt{prompt.data(),n,{},p.lane};
+            }
+            expect(yields==1 && p.reused==hit && p.token==expected,"sliced first token and hit");
+            release(m,0);
+            step(m,0,prompt.data(),n,true,nullptr,nullptr,0,logits.data());
+            expect(stats(m).reused==uint64_t((n-1)/64*64) && reference==logits,"sliced restore");
+            release(m,0);
+        };
+        Prompt cancel{prompt.data(),n};
+        expect(!prefillSlice(m,cancel),"yield at a complete chunk");
+        release(m,cancel.lane);
+        sliced(0);
+        sliced(128);
+        puts("PASS sealed append and restore");
+        unseal();
+        return 0;
+    }
     if(is("packed") || is("mtp") || is("plain") || is("tp") || is("nccl") || is("cold"))
         checkPrefill(m,prompt.data(),c.prefix,c.mtp);
     if(is("mtp") || is("plain") || is("tp") || is("tp-cold")) checkCachedBatch(m,prompt.data());
