@@ -119,7 +119,7 @@ struct Client {
     int slot=0,lane=0,limit=0,generated=0,reused=0,images=0;
     Sampling sample{};
     uint64_t serial=0;
-    bool responses=false,stream=false,tools=false,parallel=true;
+    bool responses=false,stream=false,streamStarted=false,tools=false,parallel=true;
     View stop[16]{};
     View allowed[64]{};
     int numStops=0,numAllowed=0;
@@ -139,10 +139,14 @@ struct Client {
         input.clear();output.clear();content.clear();thought.clear();calls.clear();ids.clear();
         sent=body=size=0;
         generated=reused=images=numStops=numAllowed=count=0;
-        responses=stream=tools=false;parallel=true;mode=Mode::Content;
+        responses=stream=streamStarted=tools=false;parallel=true;mode=Mode::Content;
         emitted=thinking=nameStart=argsStart=0;
     }
     void bad() {output.clear();output.add(invalid);phase=Phase::Write;}
+    void beginStream() {
+        if(!streamStarted) output.add(sse);
+        streamStarted=true;
+    }
     bool push(int id) {
         if(ids.size()>=ids.capacity()) return false;
         ids.push_back(id);return true;
@@ -574,7 +578,7 @@ struct Service {
     void started(Client &c,const Prompt &p) {
         c.lane=p.lane;
         c.reused=p.reused;
-        if(c.stream) {c.output.add(sse);c.delta(opt.name,"role","assistant");}
+        if(c.stream) {c.beginStream();c.delta(opt.name,"role","assistant");}
         owner[c.lane]=&c;
         c.phase=Phase::Generate;
         acceptToken(c,p.token);
@@ -600,7 +604,7 @@ struct Service {
             if(c.phase==Phase::Ready && (!oldest || c.serial<oldest->serial)) oldest=&c;
         }
         if(!oldest) return;
-        if(busy) return advancePrefill(*oldest);
+        if(busy || (clients.size()==1 && oldest->stream)) return advancePrefill(*oldest);
         Client *pending[4];
         Prompt prompts[4];
         int n=0;
@@ -697,6 +701,15 @@ struct Service {
                 }
             }
             startReady();
+            // Keep idle SSE connections alive during long prompts and buffered
+            // tool arguments. Comments do not count as model events or tokens.
+            for(auto &c:clients) {
+                if(!c.stream || c.output.n || (c.phase!=Phase::Prefill && c.phase!=Phase::Generate)) continue;
+                if(Clock::now()-c.stamp<std::chrono::seconds(10)) continue;
+                c.beginStream();
+                c.output.add(": keepalive\n\n");
+                flush(c);
+            }
             Batch b;
             int used=0;
             for(int i=0;i<int(clients.size()) && b.count<width;++i) {
