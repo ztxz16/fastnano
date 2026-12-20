@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#include <iterator>
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
@@ -123,9 +124,9 @@ struct Entry {
 struct Stage {
     cudaStream_t stream = nullptr;
     char *ptr = nullptr;
-    void init() {
+    void init(size_t bytes) {
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        check(cudaMallocHost(&ptr, chunk));
+        check(cudaMallocHost(&ptr, bytes));
     }
     ~Stage() {
         if (stream) {
@@ -140,6 +141,24 @@ struct Reader::State {
     File files[4];
     std::unordered_map<std::string,Entry> table;
     std::vector<Slice> jobs;
+    Slice slice(const std::string &name, void *dst, const char *type, int rows, int cols,
+                int dev, int part = -1) const {
+        auto found = table.find(name);
+        require(found != table.end(), "missing " + name);
+        auto &e = found->second;
+        size_t bytes = size_t(rows) * (cols ? cols : 1) * (type[0]=='U' ? 1 : type[0]=='B' ? 2 : 4);
+        bool shape = e.dims.size() == (cols ? 2 : 1) && e.dims[0] == rows && (!cols || e.dims[1] == cols);
+        if (name=="vision_encoder.patch_conv.weight")
+            shape=e.dims==std::vector<int>{2048,3,14,14} && rows==2048 && cols==588;
+        require(e.bytes == bytes && e.type == type && shape && part >= -1 && part <= 1 &&
+                (part < 0 || !(rows % 2)), "wrong type, offset or shape " + name);
+        size_t start = e.offset;
+        if (part >= 0) {
+            bytes /= 2;
+            if (part == 1) start += bytes;
+        }
+        return {e.fd, start, bytes, static_cast<char *>(dst), dev};
+    }
     void index(int i, const std::string &path) {
         int fd = files[i].fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         struct stat info{};
@@ -181,22 +200,31 @@ Reader::Reader(const std::string &dir) : state(new State) {
 Reader::~Reader() = default;
 void Reader::tensor(const std::string &name, void *dst, const char *type, int rows, int cols,
                     int dev, int part) {
-    auto found = state->table.find(name);
-    require(found != state->table.end(), "missing " + name);
-    auto &e = found->second;
-    size_t bytes = size_t(rows) * (cols ? cols : 1) * (type[0]=='U' ? 1 : type[0]=='B' ? 2 : 4);
-    bool shape = e.dims.size() == (cols ? 2 : 1) && e.dims[0] == rows && (!cols || e.dims[1] == cols);
-    if (name=="vision_encoder.patch_conv.weight")
-        shape=e.dims==std::vector<int>{2048,3,14,14} && rows==2048 && cols==588;
-    require(e.bytes == bytes && e.type == type && shape && part >= -1 && part <= 1 &&
-            (part < 0 || !(rows % 2)), "wrong type, offset or shape " + name);
-    size_t start = e.offset;
-    if (part >= 0) {
-        bytes /= 2;
-        if (part == 1) start += bytes;
+    auto s = state->slice(name, dst, type, rows, cols, dev, part);
+    for (size_t pos = 0; pos < s.bytes; pos += chunk)
+        state->jobs.push_back({s.fd, s.offset + pos, std::min(chunk, s.bytes - pos), s.dest + pos, dev});
+}
+
+void Reader::expert(const std::string &base, Expert *row, int device) {
+    // Validate the entire record before queuing any reads. Never merge
+    // adjacent records, which may belong to separate CUDA allocations.
+    static_assert(sizeof(Expert) <= chunk);
+    Slice parts[] = {
+        state->slice(base + ".w1.weight", row->w1, "U8", ExpertDim, Latent / 2, device),
+        state->slice(base + ".w1.weight_scale", row->s1, "U8", ExpertDim, Latent / 32, device),
+        state->slice(base + ".w2.weight", row->w2, "U8", Latent, ExpertDim / 2, device),
+        state->slice(base + ".w2.weight_scale", row->s2, "U8", Latent, ExpertDim / 32, device)
+    };
+    auto *dest = reinterpret_cast<char *>(row);
+    size_t offset = 0;
+    for (const auto &p : parts) {
+        if (p.fd != parts[0].fd || p.offset != parts[0].offset + offset || p.dest != dest + offset) {
+            state->jobs.insert(state->jobs.end(), std::begin(parts), std::end(parts));
+            return;
+        }
+        offset += p.bytes;
     }
-    for (size_t pos = 0; pos < bytes; pos += chunk)
-        state->jobs.push_back({e.fd, start+pos, std::min(chunk, bytes-pos), static_cast<char *>(dst)+pos, dev});
+    state->jobs.push_back({parts[0].fd, parts[0].offset, offset, dest, device});
 }
 
 void Reader::finish(int threads) {
@@ -215,12 +243,13 @@ void Reader::flush(int threads) {
     // One independent work queue per destination. A CPU tensor is read
     // directly into its mapped location. Each GPU reader overlaps pread
     // with DMA to the final address, reusing two bounded pinned buffers.
-    struct Queue { size_t first, end; std::atomic<size_t> next{0}; };
+    struct Queue { size_t first, end, maxBytes; std::atomic<size_t> next{0}; };
     std::vector<std::unique_ptr<Queue>> queues;
     for (size_t i=0, j; i<jobs.size(); i=j) {
-        j=i+1;
-        while (j<jobs.size() && jobs[i].device==jobs[j].device) ++j;
-        queues.emplace_back(new Queue{i,j});
+        size_t maxBytes = jobs[i].bytes;
+        for (j=i+1; j<jobs.size() && jobs[i].device==jobs[j].device; ++j)
+            maxBytes = std::max(maxBytes, jobs[j].bytes);
+        queues.emplace_back(new Queue{i,j,maxBytes});
     }
     std::atomic<bool> stop{false};
     std::exception_ptr failure;
@@ -242,7 +271,7 @@ void Reader::flush(int threads) {
                     if (device<0) readAll(job.fd, job.offset, job.dest, job.bytes);
                     else {
                         auto &buf=stages[phase++ & 1];
-                        if (!buf.ptr) buf.init();
+                        if (!buf.ptr) buf.init(queue.maxBytes);
                         check(cudaStreamSynchronize(buf.stream));
                         readAll(job.fd, job.offset, buf.ptr, job.bytes);
                         check(cudaMemcpyAsync(job.dest, buf.ptr, job.bytes, cudaMemcpyHostToDevice, buf.stream));

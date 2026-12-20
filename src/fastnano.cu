@@ -996,7 +996,7 @@ public:
             draft.load(ckpt, gpu, capacity, batch, depth, draftSlots);
             if (draftSlots < Experts) draftCache.init(gpu, draftSlots, stats, draftSlots, nullptr);
         }
-        if (rank != 2) embedding = ckpt.embedding(replicaFd < 0 && expertBytes >= limitBytes);
+        if (rank != 2) ckpt.loadEmbedding(replicaFd < 0 && expertBytes >= limitBytes);
         if (rank == 2) previous = ckpt.boundary(34);
         auto &layers = sequence().layers;
         std::vector<int> source;
@@ -1366,7 +1366,7 @@ public:
                 caches[i].view.liveSlots = liveSpan;
             }
         }
-        ckpt.finish();
+        embedding = ckpt.finish();
         if (loan) slots = maxSlots = slots - loan;
         replicas.publish();
         if (prop.major == 12 && !budget && !compact && slots == Experts && chunk >= 128)

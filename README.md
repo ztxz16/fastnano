@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:8000/v1/responses \
 
 | 参数 | 用途 |
 |---|---|
-| `--readers 24` | 1 至 64 个并行读取线程。主存专家直接读入最终映射位置。GPU 路径每线程最多使用两块 8 MiB 锁页中转区，异步 DMA 写到最终矩阵或对应 TP 分片。加载完成后回收中转区。 |
+| `--readers 24` | 1 至 64 个并行读取线程。主存专家直接读入最终映射位置。GPU 路径每线程最多使用两块锁页中转区，按当前设备队列中最大的读取任务分配，每块上限 8 MiB，异步 DMA 写到最终矩阵或对应 TP 分片。加载完成后回收中转区。 |
 | `--context 8192` | 每槽最大长度，上限 1048576。输入长度加输出长度减一不能超过该值。CLI 默认生成上限为 2048，HTTP 可在请求中设置。 |
 | `--resident 0` | 0 表示 KV 全驻留。正数指定驻显存的前缀长度。目标模型每个位置占 8 KiB KV 和 2 KiB 常驻索引。草稿 KV 和索引全驻留。 |
 | `--host-mib` | 所有槽的冷 KV 预算。主存专家、快照和 HTTP 缓冲区单独计费。 |
@@ -127,7 +127,10 @@ curl -s http://127.0.0.1:8000/v1/responses \
 ninja -C build -j8 fastnano
 # 快速迭代，示例为 2080 Ti，其他显卡请替换 75
 cmake -S . -B build-dev -G Ninja -DFASTNANO_ARCH=75 -DFASTNANO_QUICK=ON -DBUILD_TESTING=OFF
+# 改稀疏注意力、分组专家或 SM7x 投影时，先跑独立算子测试
 ninja -C build-dev -j8 fastnano_micro && ./build-dev/fastnano_micro
+# 改加载、调度或服务时，直接构建应用
+ninja -C build-dev -j8 fastnano
 # 无权重测试
 ninja -C build -j8
 ctest --test-dir build --output-on-failure
@@ -140,11 +143,11 @@ for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic p2
 done
 ```
 
-`fastnano_micro` 是可选的单卡算子测试，使用合成输入，不读模型。它计时并校验稀疏注意力、分组专家和 SM7x 的稠密投影。`FASTNANO_QUICK` 只降低 CUDA 文件的主机端优化等级，正式测速使用默认 Release 构建和实际权重。
+`fastnano_micro` 只构建所需的算子、分配检查和单卡测试程序，使用合成输入，无需加载模型。`FASTNANO_QUICK=ON` 将 Release 构建中 CUDA 文件的主机端优化降到 `-O0`，保留设备端优化。正式测速请用单独的默认 Release 构建和实际权重。
 
 `test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
 
-`test_kernels` 在单卡上检查图回放只复制有效前缀。`tp-short` 在双卡 P2P 下用 1088 个位置、1024 行分块比较直接执行与图回放的全部 logits。
+`test_loader` 用合成权重检查连续读取、字段间隔、乱序、跨分片和错误类型。`test_kernels` 在单卡上检查图回放只复制有效前缀。`tp-short` 在双卡 P2P 下用 1088 个位置、1024 行分块比较直接执行与图回放的全部 logits。
 `hybrid-append` 使用单卡 24 GiB 规划预算和 128K 上下文上限。`tp-append` 使用双卡 P2P 和 512K 上限。二者只将前 128 个位置的 KV 常驻显存，使用最长 8195 token 的输入检查跨分块追加、取消、恢复及 logits 一致性。
 
 - [C++ 接口和源码导读](docs/development.md)

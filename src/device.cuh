@@ -13,12 +13,6 @@ struct Connection {
     BF *read = nullptr, *norm = nullptr, *write = nullptr, *retain = nullptr;
 };
 
-struct Expert {
-    unsigned char w1[MatrixSize / 2], w2[MatrixSize / 2];
-    unsigned char s1[MatrixSize / 32], s2[MatrixSize / 32];
-};
-static_assert(sizeof(Expert) == ExpertBytes);
-
 // Interleave complete experts in the original slot namespace. Only the
 // storage address changes. A negative return value encodes a peer record.
 struct Placement {
@@ -66,6 +60,8 @@ struct PackedRows {
     const Row *rows = nullptr;
     const unsigned *data = nullptr;
 };
+
+using VocabHead = PackedRows;
 
 struct Layer {
     PackedRows packedProject{}, packedKeys{};

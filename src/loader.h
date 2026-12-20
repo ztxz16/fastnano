@@ -4,6 +4,7 @@
 #include <cstddef>
 
 namespace fastnano {
+struct Expert;
 // At plan time only tensor metadata and final locations are retained.
 class Reader {
     struct State;
@@ -14,6 +15,7 @@ public:
     Reader(const Reader &) = delete;
     void tensor(const std::string &name, void *dst, const char *type, int rows, int cols,
                 int device, int part = -1);
+    void expert(const std::string &base, Expert *row, int device);
     void flush(int threads);
     void finish(int threads);
 };

@@ -82,41 +82,6 @@ __global__ void BatchVocabulary(Work w, const BF *head, int stride) {
     dotRows<N, Hidden>(head + row * Hidden, w.input, Hidden, w.logits + row, stride);
 }
 
-using VocabHead = PackedRows;
-
-__global__ void InspectVocab(const unsigned short *input, VocabHead::Row *layout) {
-    __shared__ unsigned mask;
-    int row = blockIdx.x, t = threadIdx.x;
-    if (!t) mask = 0;
-    __syncthreads();
-    for (int b = 0; b < VocabHead::Blocks; ++b) {
-        unsigned e = (input[row * Hidden + b * 256 + t] >> 7) & 255;
-        if (e - VocabHead::MinExponent >= 16) atomicOr(&mask, 1u << b);
-    }
-    __syncthreads();
-    if (!t) layout[row] = {mask, 0};
-}
-
-__global__ void PackVocab(const unsigned short *input, const VocabHead::Row *layout, unsigned *data) {
-    int row = blockIdx.x, block = threadIdx.x / 32, lane = threadIdx.x & 31;
-    auto meta = layout[row];
-    unsigned *dst = data + meta.start(block);
-    const auto *src = input + row * Hidden + block * 256 + lane * 8;
-    if (meta.raw & (1u << block)) {
-        reinterpret_cast<uint4 *>(dst)[lane] = *reinterpret_cast<const uint4 *>(src);
-        return;
-    }
-    // Two coalesced planes per warp. Each lane packs two groups of four
-    // 12-bit codes, with the upper 16 bits of each group in the last plane.
-    unsigned v[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i)
-        v[i] = ((src[i] & 0x7fff) - (VocabHead::MinExponent << 7)) | ((src[i] & 0x8000) >> 4);
-    reinterpret_cast<uint2 *>(dst)[lane] = make_uint2(v[0] | (v[1] << 12) | (v[2] << 24),
-                                                     v[4] | (v[5] << 12) | (v[6] << 24));
-    dst[64 + lane] = (v[2] >> 8) | (v[3] << 4) | ((v[6] >> 8) << 16) | (v[7] << 20);
-}
-
 template<int N>
 __global__ void PackedVocabulary(Work w, VocabHead head, int stride) {
     int row = rowId();

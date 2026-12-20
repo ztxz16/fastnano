@@ -59,21 +59,25 @@ public:
         void *mapping = mmap(nullptr, extent, PROT_READ | PROT_WRITE,
                              fd < 0 ? (MAP_PRIVATE | MAP_ANONYMOUS) : MAP_SHARED, fd, fileOffset);
         if (mapping == MAP_FAILED) return cudaErrorMemoryAllocation;
+#ifdef MADV_HUGEPAGE
+        // The reader threads will touch this private range in parallel.
+        if (defer) madvise(mapping, extent, MADV_HUGEPAGE);
+#endif
         host_ = mapping;
         mappedBytes_ = extent;
         size_ = bytes;
-        return defer ? cudaSuccess : Register();
+        return defer ? cudaSuccess : Register(size_t(32) << 20);
     }
 
     // Bound the driver's page list. A successful prefix of registrations
     // does not guarantee that the whole region has contiguous device VAs.
-    cudaError_t Register() {
+    cudaError_t Register(size_t limit = size_t(256) << 20) {
         if (!mappedBytes_ || device_) return cudaErrorInvalidValue;
         const size_t extent = mappedBytes_;
         const long pageSize = sysconf(_SC_PAGESIZE);
         if (pageSize <= 0) return cudaErrorMemoryAllocation;
         const size_t page = size_t(pageSize);
-        size_t limit = std::max(page, size_t(32) << 20);
+        limit = std::max(page, limit);
         for (size_t offset = 0; offset < extent;) {
             size_t count = std::min(limit, extent - offset);
             void *ptr = static_cast<uint8_t *>(host_) + offset;

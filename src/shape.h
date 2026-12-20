@@ -26,4 +26,12 @@ static_assert(MaxPrefill * Heads * V <= ProjectionRows * AttnHeads * Splits * (H
 constexpr size_t MatrixSize = ExpertDim * Latent;
 constexpr size_t ExpertBytes = MatrixSize + MatrixSize / 16;
 constexpr float Eps = 1.0e-5f;
+
+struct Expert {
+    // Match the consolidated checkpoint so each validated record can
+    // be read and transferred in one contiguous operation.
+    unsigned char w1[MatrixSize / 2], s1[MatrixSize / 32];
+    unsigned char w2[MatrixSize / 2], s2[MatrixSize / 32];
+};
+static_assert(sizeof(Expert) == ExpertBytes);
 }
