@@ -159,8 +159,8 @@ __device__ inline float scale8(float maximum) {
 
 __device__ inline BF fp8(float x, float scale) {
     if (scale == 0.f) return BF(0.f);
-#if __CUDA_ARCH__ == 750
-    // CUDA emulates the E4M3 conversion through double on Turing. Round
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    // CUDA emulates the E4M3 conversion on older GPUs. Round
     // directly to its FP32 reconstruction, including ties and saturation.
     float v = x / scale;
     unsigned bits = __float_as_uint(fabsf(v));

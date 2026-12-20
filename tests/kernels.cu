@@ -122,7 +122,7 @@ static void testParallelSelection() {
     }
 }
 
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
 static void testPackedIndex() {
     constexpr int width = 3, rows = 6, cap = Top + 113;
     Buffers b;
@@ -234,14 +234,14 @@ static void testPrefillAttention() {
     fill(l.kv - (capacity - 1) * l.kvStride, capacity * l.kvStride);
     auto run = [&](bool tensor) {
         check(cudaMemset(w.scores, 0, n * capacity * sizeof(unsigned)));
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
         if (tensor) TiledIndex<3><<<dim3((n + 2) / 3, 128), 128>>>(w, l.index, 0, n);
 #else
         if (tensor) PrefillIndex<<<dim3(5, (n + 3) / 4), 128>>>(w, l.index, 0, n);
 #endif
         else IndexScores<<<dim3(5, 1, n), 128>>>(w, l.index, 0);
         SelectPositions<<<dim3(1, 1, n), 256>>>(w);
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
         if (tensor) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, n), Head>>>(w, l, 0);
 #else
         if (tensor) PrefillAttention<<<dim3(Splits, 1, n), 128>>>(w, l, 0);
@@ -325,7 +325,7 @@ static void testIndexBatch() {
         check(cudaMemset(w.indices, 0xff, (first + span) * Top * sizeof(int)));
         for (int at = first; at < first + span; at += group) {
             int n = std::min(group, first + span - at);
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
             TiledIndex<3><<<dim3((n + 2) / 3, 128), 128>>>(w, keys, at, n);
 #else
             PrefillIndex<<<dim3(8, (n + 3) / 4), 128>>>(w, keys, at, n);
@@ -520,7 +520,7 @@ static void testGrouped(bool direct) {
             }
         }
     }
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
     // The accelerated P2P path converts the routed activations in place.
     // Check the packed result against the unmodified BF16 rows above.
     std::vector<BF> reference(w.expertDown, w.expertDown + routes * Latent);
@@ -696,11 +696,11 @@ int main() try {
     cudaDeviceProp prop{};
     if (!count) return 77;
     check(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major * 10 + prop.minor < 75) return 77;
+    if (prop.major < 7) return 77;
     testE4M3();
     testSelection();
     testParallelSelection();
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
     testPackedIndex();
 #endif
     testDensePack();

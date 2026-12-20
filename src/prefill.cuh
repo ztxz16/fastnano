@@ -3,7 +3,7 @@
 #include "attention.cuh"
 #include "grouped.cuh"
 #include "cache.cuh"
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
 #include "sm75.cuh"
 #endif
 #include "tensor_parallel.cuh"
@@ -49,7 +49,7 @@ __global__ void Router(Work w, Layer l) {
 }
 
 struct Blas {
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
     MatrixEngine engine;
 #endif
     struct Op {
@@ -66,7 +66,7 @@ struct Blas {
     cudaStream_t main=nullptr;
     bool planning=false, planBatch=false;
     int bucket(int n) const {
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
         return std::min(MatrixEngine::planColumns(n), capacity);
 #else
         if(n<=4) return n;
@@ -77,7 +77,7 @@ struct Blas {
     }
     template<class F>
     bool replay(const void *weight, const void *src, const void *out, int n, F submit) {
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
         // Only the inner GEMM uses the engine's fixed scratch addresses.
         return false;
 #else
@@ -197,7 +197,7 @@ struct Blas {
         main=s;
         capacity=rows;
         chunk=limit;
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
         engine.init(gpu, s);
 #else
         constexpr size_t bytes = 32ull << 20;
@@ -215,7 +215,7 @@ struct Blas {
     }
     template<class T>
     void multiply(int n, int rows, int k, BF *weight, BF *src, T *out, int inStride, int outStride) {
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
         if (planning) engine.prepare(n, rows, k);
         else engine.multiply(n, rows, k, weight, src, out, inStride ? inStride : k, outStride ? outStride : rows);
 #else
@@ -233,7 +233,7 @@ struct Blas {
 constexpr int PeerSelectionMin = 32 * 1024;
 constexpr int SplitIndexRows = 64 * 1024;
 
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
 // The peer's expert intermediate is idle throughout attention. Score one
 // tile ahead of the owner and return only the selected IDs. No new storage
 // or persistent duplicate of the KV index is required.
@@ -325,7 +325,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
                             AttentionBatch lanes = {}, TensorParallel *tp = nullptr) {
     if (prefill || lanes.width || n > StageRows) l.recent = {};
     SparseCache<<<dim3(10, 1, n), Experts, 0, s>>>(w, l, lanes);
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
     IndexPipeline pipe;
     bool peerIndex = prefill && pipe.init(tp, w, l, n, maxPosition, s);
     if (peerIndex) pipe.submit(w, 0, n);
@@ -375,7 +375,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
     }
     for (int start = 0; start < n; start += ProjectionRows) {
         int count = std::min(n - start, ProjectionRows);
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         if (peerIndex) {
             int remote = pipe.peerRows(count);
             if (remote < count) {
@@ -389,7 +389,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
 #endif
         if (maxPosition > Top && start % group == 0) {
             int span = std::min(n - start, group);
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
             int width = lanes.width ? lanes.width : span;
             int blocks = prefill ? 128 : std::min(2048, (maxPosition + 15) / 16);
             if (width == 1)
@@ -420,7 +420,7 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
         for (int i = 0; i < count; i += step) {
             int rows = std::min(step, count - i);
             if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, shared);
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
             if (prefill) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, rows), Head, 0, s>>>(w, rowsLayer, start + i);
 #else
             if (prefill) PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, rowsLayer, start + i);
@@ -438,9 +438,9 @@ inline void tensorExperts(Work w, Layer l, int jobs, cudaStream_t s) {
 
 struct PrefillBatch {
     static constexpr int SmallRows = 128;
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
     // cuBLAS can change its reduction order even for large GEMMs.
-    // Preserve the geometry of each prompt on Turing.
+    // Preserve the geometry of each prompt on SM7x.
     static constexpr bool SeparateProjections = true;
 #else
     static constexpr bool SeparateProjections = false;
@@ -472,7 +472,7 @@ inline void projectSpans(const PrefillBatch &batch, BF *src, int stride, T *out,
                          BF *input, T *output, cudaStream_t s, F project) {
     for (int j = 0; j < batch.size; ++j) {
         const auto &span = batch.spans[j];
-        // SM75 graphs bind only the inner GEMM scratch, not these pointers.
+        // SM7x graphs bind only the inner GEMM scratch, not these pointers.
         if constexpr (PrefillBatch::SeparateProjections) {
             project(span.count, src + span.first * stride, out + span.first * pitch);
             continue;
@@ -540,7 +540,7 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
     if (l.gateDown) prefillShortcut(blas, w, l, n, s, batch);
     if (l.state) {
         auto input = [&](int m, BF *src, BF *out) {
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
             if (l.peerKeys) return tp->prefillProject(src, out, l, m, s, blas.planning);
 #endif
             blas.gemm(m, GDP, Hidden, l.project, src, out);
@@ -666,7 +666,7 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
             else tensorExperts(w, l, jobs, s);
         }
     }
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
     if (l.peerUp) {
         if (blas.planning) tp->prepareFFN(n, d);
         else {

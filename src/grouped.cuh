@@ -4,7 +4,7 @@
 namespace fastnano {
 
 // W1 and W2 share the same route tiles. Tails have no padding reads.
-constexpr int TensorGroup = 32, TuringColumns = 64;
+constexpr int TensorGroup = 32;
 struct Job {
     // Offset into the route permutation, valid on both TP ranks.
     int expert, count, first;
@@ -96,8 +96,10 @@ __device__ inline uint2 unpack4(unsigned q, unsigned scale) {
 // A warp reuses 32 tokens across two 16-column fragments. Each lane
 // reads a complete 32-value E8M0 group once, in checkpoint order.
 constexpr int Fragments = 2;
-#ifdef FASTNANO_SM75
-constexpr int TensorColumns = TuringColumns;
+#if FASTNANO_SM7X == 70
+constexpr int TensorColumns = 4;
+#elif FASTNANO_SM7X == 75
+constexpr int TensorColumns = 64;
 #else
 constexpr int TensorColumns = 4 * 16 * Fragments;
 #endif
@@ -125,7 +127,11 @@ __device__ __forceinline__ void tensorTile(Work w, const Record &rec, const Job 
         int slot = order[i < job.count ? i : 0];
         input[t] = Up ? w.latent + (slot / Selected) * D : w.expertUp + slot * D;
     }
+    #if __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1000
+    #pragma unroll 2
+    #else
     #pragma unroll 1
+    #endif
     for (int base = sub * 32; base < D; base += 128) {
         uint4 weightsLo[Fragments], weightsHi[Fragments];
         unsigned scalesLo[Fragments], scalesHi[Fragments];
@@ -450,7 +456,30 @@ __device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &
 template <bool Up, class Record>
 __device__ __forceinline__ void groupedTile(Work w, const Record &rec, const Job &job, int first = 0,
                                             int width = Up ? ExpertDim : Latent) {
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ == 700
+    // Volta has neither BF16 MMA nor Turing's m16n8k8. Reuse a weight
+    // group across four routed tokens with the decode FP32 reduction.
+    int row = rowId();
+    constexpr int D = Up ? Latent : ExpertDim, Rows = 4;
+    for (int i = 0; i < job.count; i += Rows) {
+        int ids[Rows];
+        const BF *x[Rows];
+        float sums[Rows] = {};
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            ids[j] = w.order[job.first + min(i + j, job.count - 1)];
+            x[j] = Up ? w.latent + ids[j] / Selected * D : w.expertUp + ids[j] * D;
+        }
+        expertRows<D, Rows>(Up ? rec.w1 : rec.w2, Up ? rec.s1 : rec.s2, x, row, sums);
+        if (!(threadIdx.x & 31)) {
+#pragma unroll
+            for (int j = 0; j < Rows; ++j) if (i + j < job.count) {
+                if (Up) w.expertUp[ids[j] * ExpertDim + first + row] = clampRelu2(sums[j]);
+                else w.expertDown[ids[j] * Latent + first + row] = BF(sums[j]);
+            }
+        }
+    }
+#elif __CUDA_ARCH__ >= 800
     if (job.count <= 16)
         tensorTile<Up, 16>(w, rec, job, first);
     else

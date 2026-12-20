@@ -283,7 +283,7 @@ class Engine {
         int width = ShortcutOnly ? 0 : (l.state ? GDP : Sparse);
         int blocks = (width + (l.gateDown ? Experts + Latent : 0)) / Warps;
         tiles(n, [&](Work row, auto count) {
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
             if constexpr (!ShortcutOnly) {
                 if (l.peerKeys) return tp->project<count>(row, l, s);
             }
@@ -458,7 +458,7 @@ class Engine {
 
     template<int Dim>
     void ffn(Layer l, cudaStream_t s, int n) {
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         if (l.peerUp) return tiles(n, [&](Work row, auto count) {
             tp->decodeFFN<Dim, count>(row, l, s);
         });
@@ -616,7 +616,7 @@ class Engine {
                 project<true>(l, n, s);
                 Router<<<n, Experts, 0, s>>>(w, l);
                 if (fill) caches[i].startDecode(w, l, n, s);
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
                 if (asyncExperts) tp->startOwned(w, l, n, fill, s);
 #endif
                 mixer.gateDown = nullptr;
@@ -678,7 +678,7 @@ class Engine {
                     });
                 } else prefillMixer(blas, w, l, n, end, s, packed, int(i), tp.get());
             } else if (l.state) {
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
                 if (l.peerKeys) {
                     tp->project<1>(w, mixer, s);
                     DecodeState state{};
@@ -836,10 +836,10 @@ public:
         prefixBudget = rank ? kv.prefixBytes/2 : kv.prefixBytes;
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, device));
-        require(prop.major * 10 + prop.minor >= 75, "requires SM75 or newer");
+        require(prop.major >= 7, "requires SM70 or newer");
         cudaFuncAttributes attr{};
         check(cudaFuncGetAttributes(&attr, TensorExpert<true>));
-        const int target = prop.major == 7 ? 75 : 80;
+        const int target = prop.major == 7 ? 70 : 80;
         require(attr.binaryVersion >= target && attr.ptxVersion >= target, "incompatible fastnano CUDA build");
         check(cudaStreamCreateWithFlags(&stream.handle, cudaStreamNonBlocking));
         stats = gpu.make<unsigned long long>(2);
@@ -1008,7 +1008,7 @@ public:
         }
         blas.init(stream.handle, gpu, workspace, chunk);
         if (scratch) blas.overlap(scratch);
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         if (tp) tp->ownerGemm = &blas.engine;
 #endif
         const bool splitDense = tp && tp->splitDense;
@@ -1511,7 +1511,7 @@ public:
 
     void execute(int rows, int end, bool last) {
         bool captureOK = last;
-#ifndef FASTNANO_SM75
+#ifndef FASTNANO_SM7X
         captureOK |= rows == chunk && prepared && (active == Experts || slots >= ProjectionRows);
 #endif
         if (captureOK) {
@@ -1988,7 +1988,7 @@ public:
             if (liveSpan) for(size_t i=0;i<caches.size();++i)
                 if (sequence().layers[i].backing) caches[i].resize(sequence().layers[i],maxSlots,s);
             body(2, capacity);
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
             // CUDA 12 binds each templated launch lazily. Exercise 1..4
             // tails, the tiled projection and both cache schedules on both
             // devices. The shifted draft prefill has one fewer row.
@@ -2042,7 +2042,7 @@ public:
                     select(i);
                     auto &g=sequence().decode[hybrid][plan];
                     if (!g.executable) capture(g,end,1);
-#ifndef FASTNANO_SM75
+#ifndef FASTNANO_SM7X
                     if (plan < 2 && capacity > chunk && (!hybrid || slots >= ProjectionRows)) {
                         auto &p = sequence().prefill[hybrid][plan];
                         if (!p.executable) capture(p, plan ? capacity : Top, chunk);

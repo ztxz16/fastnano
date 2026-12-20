@@ -106,7 +106,7 @@ __global__ void FromFloat(const float *src, int m, T *dst, int ld, const unsigne
     }
 }
 
-// SM75: reuse converted BF16 values across both output channels and tokens.
+// SM7x: reuse converted BF16 values across both output channels and tokens.
 // The lane assignment, FMA chain and shuffle order match dotRows exactly.
 constexpr int TileN = 8, TileM = 4;
 template <int K, class T>
@@ -150,7 +150,7 @@ inline void tiled(int n, int rows, const BF *w, const BF *x, int stride, T *out,
     ProjectMatrix<Dim><<<grid, 128, 0, s>>>(rows, w, x, stride, out, ld);
 }
 
-// SM75 has no BF16 cuBLAS GEMM. Reuse the decode dot product, including
+// SM7x has no BF16 cuBLAS GEMM. Reuse the decode dot product, including
 // BF16 I/O, FP32 FMA and the same warp reduction. No unpacked weight cache.
 template <int N, int Dim, class T>
 __global__ void PrefillGemv(int rows, const BF *w, const BF *x, T *out, int lhs, int dst) {
@@ -181,10 +181,10 @@ struct MatrixEngine {
         stream = s;
         require(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cublasSetStream(h, s) == CUBLAS_STATUS_SUCCESS &&
                     cublasSetMathMode(h, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION) == CUBLAS_STATUS_SUCCESS,
-                "SM75 prefill cuBLAS setup failed");
+                "SM7x prefill cuBLAS setup failed");
         constexpr size_t bytes = 8ull << 20;
         require(cublasSetWorkspace(h, gpu.make<unsigned char>(bytes), bytes) == CUBLAS_STATUS_SUCCESS,
-                "SM75 cuBLAS workspace setup failed");
+                "SM7x cuBLAS workspace setup failed");
         a = gpu.make<half>(2 * Elements);
         b = a + Elements;
         // Only the leading real columns are consumed. Initialize the pad once.
@@ -215,11 +215,11 @@ struct MatrixEngine {
         };
         if (!planning) {
             if (!sealed()) {
-                require(submit() == CUBLAS_STATUS_SUCCESS, "SM75 dense GEMM failed");
+                require(submit() == CUBLAS_STATUS_SUCCESS, "SM7x dense GEMM failed");
                 return;
             }
             auto it = plans.find(key);
-            require(it != plans.end(), "unplanned SM75 GEMM");
+            require(it != plans.end(), "unplanned SM7x GEMM");
             check(cudaGraphLaunch(it->second, stream));
             return;
         }
@@ -231,7 +231,7 @@ struct MatrixEngine {
         check(cudaStreamEndCapture(stream, &graph));
         auto status = cudaGraphInstantiate(&it->second, graph, 0);
         cudaGraphDestroy(graph);
-        require(err == CUBLAS_STATUS_SUCCESS, "SM75 dense GEMM failed");
+        require(err == CUBLAS_STATUS_SUCCESS, "SM7x dense GEMM failed");
         check(status);
     }
 
@@ -309,7 +309,7 @@ struct MatrixEngine {
             case Latent:
                 return project<Latent>(n, rows, weight, src, out, lhs, dst);
             default:
-                require(false, "unsupported SM75 projection width");
+                require(false, "unsupported SM7x projection width");
         }
     }
 };

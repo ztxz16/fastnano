@@ -56,7 +56,7 @@ __global__ void SparseCache(Work batch, const __grid_constant__ Layer l, const _
     int pos = lanes.position(w, blockIdx.z);
     if (group == 8) {
         BF *index = lanes.width ? lanes.spans[blockIdx.z / lanes.width].index : l.index;
-#ifdef FASTNANO_SM75
+#ifdef FASTNANO_SM7X
         // One 8-lane group scores a key. Store the four terms of each
         // original lane consecutively, including the draft and replay KV.
         i = (i % 8) * 16 + (i % 32) / 8 * 4 + i / 32;

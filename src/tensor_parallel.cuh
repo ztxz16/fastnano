@@ -4,7 +4,7 @@
 #include "grouped.cuh"
 #include "weights.cuh"
 #include <nccl.h>
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
 #include "sm75.cuh"
 #endif
 
@@ -33,7 +33,7 @@ __global__ void ShardedExperts(Work w, Shard records, int stride, int first) {
     }
 }
 
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
 // Compact jobs on each rank without duplicating the permutation. Decode
 // uses individual routes and preserves their original top-10 ordering.
 __global__ void PlaceJobs(Work w, Placement placement, bool peer, const Job *input, const int *length) {
@@ -103,7 +103,7 @@ __global__ void PullRoutes(Work dst, Work src, int n) {
     if (i < n * Latent / 8) reinterpret_cast<uint4 *>(dst.latent)[i] = reinterpret_cast<const uint4 *>(src.latent)[i];
 }
 
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
 // Keep entire K rows on the peer. Concatenate Q and the remaining
 // projections on the main GPU, scattering results into the normal GDP layout.
 template <int N, bool Peer>
@@ -170,7 +170,7 @@ struct TensorParallel {
     VocabHead head{};
     Shard local, pool;
     bool splitDense = false;
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
     Job *localJobs = nullptr;
     int *localCount = nullptr;
     MatrixEngine *ownerGemm = nullptr;
@@ -208,7 +208,7 @@ struct TensorParallel {
         for (auto &row : links) for (auto link : row) if (link) cudaGraphExecDestroy(link);
         for (auto c : comm) if (c) ncclCommDestroy(c);
         cudaSetDevice(peer);
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         peerGemm.close();
 #endif
         transfers[1].close();
@@ -265,7 +265,7 @@ struct TensorParallel {
         work.numJobs = storage.make<int>(1);
         work.expertUp = storage.make<BF>(chunk * Selected * ExpertDim);
         work.expertDown = storage.make<BF>(chunk * Selected * Latent);
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         // The peer gets all GDP key rows and half of each FFN matrix.
         // Preserve the original path on other architectures and small peers.
         cudaDeviceProp owner{};
@@ -282,7 +282,7 @@ struct TensorParallel {
         }
 #endif
         if (nccl || splitDense) cachePlan = storage.make<int>(2 * Experts + 1);
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         if (splitDense) {
             ckpt.split(storage);
             peerGemm.init(storage, stream);
@@ -478,7 +478,7 @@ struct TensorParallel {
         check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
     }
 
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
     // Keep small P2P activation transfers on the same compute stream.
     void inputTile(BF *dst, const BF *src, int width, int stride, int n) {
         dim3 grid((width + 1023) / 1024, n);
@@ -619,7 +619,7 @@ struct TensorParallel {
                                 half, rows, cudaMemcpyDeviceToDevice, s));
     }
 
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
     // A complete expert no longer has a cross-rank dependency between W1
     // and W2. Continue on the cache streams while both mixers are running.
     void startOwned(Work w, Layer l, int n, bool filling, cudaStream_t owner) {
@@ -681,7 +681,7 @@ struct TensorParallel {
             finish(s);
             return;
         }
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         if (l.placement.total) {
             fork(s, [&] { owned<true, Grouped>(w, l, n, jobs, firstTile, stream); });
             owned<false, Grouped>(w, l, n, jobs, firstTile, s);

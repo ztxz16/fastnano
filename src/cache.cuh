@@ -318,7 +318,7 @@ struct Cache {
             run(0);
             startFill(tp, l, s, dim3(4));
         }
-#ifdef FASTNANO_SM75
+#if FASTNANO_SM7X == 75
         if (l.placement.total) {
             // Publish hit jobs before the mixer. It can use the peer's
             // matrix buffers and the owner's expert scratch, but never

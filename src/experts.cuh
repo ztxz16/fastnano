@@ -63,7 +63,10 @@ __device__ inline void expertRows(const unsigned char *weight, const unsigned ch
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#if CUDART_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            __half2 pair = __nv_cvt_fp4x2_to_halfraw2(packed >> (8 * j), __NV_E2M1);
+            float2 v = __half22float2(pair);
+#else
             // E2M1 magnitudes map exactly to FP16 with a zero low byte.
             // One PRMT decodes four magnitudes. Reattach both sign bits,
             // including negative zero, then widen exactly before the FMA.
@@ -74,11 +77,6 @@ __device__ inline void expertRows(const unsigned char *weight, const unsigned ch
             unsigned signs = ((bits << 12) & 0x8000u) | ((bits << 24) & 0x80000000u);
             float2 v = __half22float2(__half2(__half2_raw{static_cast<unsigned short>(pair | signs),
                                                           static_cast<unsigned short>((pair | signs) >> 16)}));
-#elif CUDART_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-            __half2 pair = __nv_cvt_fp4x2_to_halfraw2(packed >> (8 * j), __NV_E2M1);
-            float2 v = __half22float2(pair);
-#else
-            float2 v = make_float2(e2m1(packed >> (8 * j)), e2m1(packed >> (8 * j + 4)));
 #endif
 #pragma unroll
             for (int t = 0; t < Rows; ++t) {
