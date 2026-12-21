@@ -54,6 +54,10 @@ curl -s http://127.0.0.1:8000/v1/responses \
 
 ## 模型和内存
 
+**混推自动选择主存布局。** 用 `--slots` 或 `--budget-mib` 控制显存占用即可，无需指定 NUMA 模式。冷专家、冷 KV 和映射到主存的词嵌入共用一套分配逻辑，专家计算仍由 GPU 执行。只有一个可用节点、探测失败或系统不允许设置策略时，沿用系统默认分配。CUDA 仍使用连续地址。
+
+- Linux 取进程允许使用的 CPU 节点和内存节点的交集。存在多个可用节点时，在首次访问前为映射区设置页交错，不改变线程亲和性或已有的显式内存策略。无需安装 libnuma。
+
 ```bash
 # 显存受限，冷 KV 和暂未驻留专家使用映射主存
 ./build/fastnano "$MODEL" "检查竞态条件。" --context 524288 --resident 16384 --budget-mib 32768
@@ -146,6 +150,8 @@ done
 `fastnano_micro` 只构建所需的算子、分配检查和单卡测试程序，使用合成输入，无需加载模型。`FASTNANO_QUICK=ON` 将 Release 构建中 CUDA 文件的主机端优化降到 `-O0`，保留设备端优化。正式测速请用单独的默认 Release 构建和实际权重。
 
 `test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
+
+`test_mapped` 用 CUDA 核函数跨多个注册区间读写主存。Linux 双节点机器上可另跑 `./build/test_mapped 2` 检查交错节点数，并用 `taskset -c 0 ./build/test_mapped 0` 检查仅允许一个 CPU 时使用默认策略，CPU 编号请换成进程可用的编号。
 
 `test_loader` 用合成权重检查连续读取、字段间隔、乱序、跨分片和错误类型。`test_kernels` 在单卡上检查图回放只复制有效前缀。`tp-short` 在双卡 P2P 下用 1088 个位置、1024 行分块比较直接执行与图回放的全部 logits。
 `hybrid-append` 使用单卡 24 GiB 规划预算和 128K 上下文上限。`tp-append` 使用双卡 P2P 和 512K 上限。二者只将前 128 个位置的 KV 常驻显存，使用最长 8195 token 的输入检查跨分块追加、取消、恢复及 logits 一致性。

@@ -8,7 +8,8 @@
 4. [fastnano.cu](../src/fastnano.cu) 的 `run` 选择最长匹配快照，按本轮占用调整 KV 边界，执行 Prefill 或单步 Decode。`decodeBatch` 合并独立请求。`speculate` 使用 [mtp.cuh](../src/mtp.cuh) 和 [sampling.cu](../src/sampling.cu) 提议、验证、回滚和补写状态。验证按 1、2、3、4、6、8、9、12、16 行复用权重，TP 词表交换按副卡输入工作区分块，常规路径最多 4 行，启用稠密分片的 P2P 路径最多 16 行。每路只保存可能回退到的状态，全部接受时直接保留最新状态。拒绝时一次核函数启动同时还原该路 32 层递归状态与卷积历史。
 5. [prefill.cuh](../src/prefill.cuh) 负责稠密投影和流水重叠，[grouped.cuh](../src/grouped.cuh) 负责分组专家，[attention.cuh](../src/attention.cuh) 负责稀疏检索，[batch.cuh](../src/batch.cuh) 提供批量投影。预热和执行共用相同投影清单。只有 GEMM 工作区按行数向上对齐，注意力、路由和 KV 仍按真实长度执行。
 6. [cache.cuh](../src/cache.cuh) 和 [lru.cuh](../src/lru.cuh) 处理专家命中和淘汰。[tensor_parallel.cuh](../src/tensor_parallel.cuh) 管理两卡分片、激活交换和词表合并。NCCL 在预热时建立定长传输图，非捕获路径复用预分配收发缓冲。
-7. [guard.cpp](../src/guard.cpp) 拦截分配。检查失败时退出码为 86，标准错误中会给出模块及其可执行段内偏移。调试时先确认触发的是调用者、CUDA 库还是附加的性能分析器。
+7. [mapped.cpp](../src/mapped.cpp) 为冷专家、冷 KV 和主存词嵌入分配连续地址。NUMA 策略在首次访问前设置。延迟注册时先读入权重，再按段注册，逐段核对 CUDA 地址是否连续。
+8. [guard.cpp](../src/guard.cpp) 拦截分配。检查失败时退出码为 86，标准错误中会给出模块及其可执行段内偏移。调试时先确认触发的是调用者、CUDA 库还是附加的性能分析器。
 
 ## 最小 C++ 调用
 

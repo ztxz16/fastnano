@@ -1,6 +1,7 @@
 #pragma once
 #include "tensor_parallel.cuh"
 #include "lru.cuh"
+#include <algorithm>
 
 namespace fastnano {
 
