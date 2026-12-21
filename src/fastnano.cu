@@ -296,7 +296,7 @@ class Engine {
     void project(Layer l, int n, cudaStream_t s, bool overlap = false) {
         int width = ShortcutOnly ? 0 : (l.state ? GDP : Sparse);
         int blocks = (width + (l.gateDown ? Experts + Latent : 0)) / Warps;
-        tiles(n, [&](Work row, auto count) {
+        tiles(n, [&]<int count>(Work row, std::integral_constant<int, count>) {
 #if FASTNANO_SM7X == 75
             if constexpr (!ShortcutOnly) {
                 if (l.splitGDP()) return tp->project<count>(row, l, s);
@@ -320,7 +320,7 @@ class Engine {
         static_assert(Common <= Vocab / 2 && Common % Warps == 0);
         const bool split = tp && size == Vocab;
         const int blocks = (split ? Vocab / 2 : size) / Warps;
-        tiles(n, [&](Work row, auto count) {
+        tiles(n, [&]<int count>(Work row, std::integral_constant<int, count>) {
             row.input += first * Hidden;
             auto launch = [&](Work part, VocabHead weight, cudaStream_t stream, int stride) {
                 if (weight.data)

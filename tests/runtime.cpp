@@ -1,4 +1,5 @@
 #include "fastnano.h"
+#include <cinttypes>
 #include <cstdio>
 #include <vector>
 #include <cstring>
@@ -271,7 +272,9 @@ int main(int argc,char **argv) try {
     std::unique_ptr<Engine,decltype(&fastnano::close)> engine(open(c),fastnano::close);
     Engine *m=engine.get();
     auto x=stats(m);
-    printf("base=%lu max=%lu elastic=%lu backend=%lu host=%lu gpu=%lu\n",x.baseSlots,x.slots,x.elastic,x.backend,x.hostBytes,x.gpuBytes);
+    printf("base=%" PRIu64 " max=%" PRIu64 " elastic=%" PRIu64
+           " backend=%" PRIu64 " host=%" PRIu64 " gpu=%" PRIu64 "\n",
+           x.baseSlots,x.slots,x.elastic,x.backend,x.hostBytes,x.gpuBytes);
     warm(m);
     if (is("tp-elastic-small")) warm(m); // repeated warm-up must preserve the captured plans
     seal();
@@ -455,10 +458,10 @@ int main(int argc,char **argv) try {
         expect(x.elastic && (partial ? x.slots<512 : x.slots==512) && x.slots>x.baseSlots,"elastic plan");
         int n=partial?c.maxTokens-64:c.maxTokens-2856+1;
         int token=step(m,0,prompt.data(),n,true);
-        printf("after prefill %lu slots",stats(m).slots);
+        printf("after prefill %" PRIu64 " slots",stats(m).slots);
         expect(stats(m).slots==x.baseSlots,"shrink");
         release(m,0);
-        printf(" after release %lu slots\n",stats(m).slots);
+        printf(" after release %" PRIu64 " slots\n",stats(m).slots);
         expect(stats(m).slots==x.slots,"return KV");
         if(partial) {
             expect(step(m,2,prompt.data(),n,true)==token && stats(m).reused==uint64_t((n-1)/64*64),

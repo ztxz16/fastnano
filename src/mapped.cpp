@@ -2,8 +2,16 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#ifdef _WIN32
+#include <bit>
+#include <climits>
+#include <system_error>
+#include <thread>
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #ifdef __linux__
 #include <cstdio>
 #include <linux/mempolicy.h>
@@ -14,7 +22,15 @@
 namespace fastnano::cuda {
 namespace {
 size_t pageBytes() {
+#ifdef _WIN32
+    static const size_t bytes = [] {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize;
+    }();
+#else
     static const long bytes = sysconf(_SC_PAGESIZE);
+#endif
     return bytes > 0 ? size_t(bytes) : 0;
 }
 
@@ -55,6 +71,51 @@ struct NumaPolicy {
         // mapping remains usable with ordinary first-touch allocation.
         if (count > 1) syscall(SYS_mbind, ptr, bytes, MPOL_INTERLEAVE, mask, maxNodes, 0UL);
     }
+#elif defined(_WIN32)
+    std::vector<PROCESSOR_NUMBER> processors;
+
+    NumaPolicy() {
+        ULONG last = 0;
+        if (!GetNumaHighestNodeNumber(&last) || !last || last > USHRT_MAX) return;
+        const auto process = GetCurrentProcess();
+        USHORT groups = GetActiveProcessorGroupCount();
+        std::vector<USHORT> allowed(groups);
+        if (!GetProcessGroupAffinity(process, &groups, allowed.data())) return;
+        allowed.resize(groups);
+        DWORD_PTR affinity = ~DWORD_PTR(0), system = 0;
+        if (groups == 1 && !GetProcessAffinityMask(process, &affinity, &system)) return;
+        for (ULONG node = 0; node <= last; ++node) {
+            GROUP_AFFINITY a{};
+            if (!GetNumaNodeProcessorMaskEx(USHORT(node), &a) ||
+                std::find(allowed.begin(), allowed.end(), a.Group) == allowed.end())
+                continue;
+            auto mask = a.Mask & affinity;
+            if (mask) processors.push_back({a.Group, BYTE(std::countr_zero(mask)), 0});
+        }
+        count = int(processors.size());
+    }
+    void apply(void *ptr, size_t bytes) const {
+        if (count < 2) return;
+        // VirtualAlloc uses the ideal processor of the thread first touching
+        // each page. Temporary workers leave the caller's affinity intact.
+        const size_t page = pageBytes();
+        const size_t stripe = std::min(size_t(2) << 20, bytes / count / page * page);
+        if (!stripe) return;
+        std::vector<std::jthread> workers;
+        workers.reserve(count);
+        try {
+            for (int i = 0; i < count; ++i) {
+                workers.emplace_back([=, ideal = processors[i], step = stripe * count]() mutable {
+                    if (!SetThreadIdealProcessorEx(GetCurrentThread(), &ideal, nullptr)) return;
+                    for (size_t start = stripe * i; start < bytes; start += step)
+                        for (size_t p = start; p < std::min(bytes, start + stripe); p += page)
+                            static_cast<volatile unsigned char *>(ptr)[p] = 0;
+                });
+            }
+        } catch (const std::system_error &) {
+            // The loader or CUDA first-touches any remaining pages.
+        }
+    }
 #else
     void apply(void *, size_t) const {}
 #endif
@@ -65,7 +126,11 @@ void MappedHostBuffer::Reset() {
     if (!host_) return;
     if (mappedBytes_) {
         for (void *ptr : registrations_) cudaHostUnregister(ptr);
+#ifdef _WIN32
+        VirtualFree(host_, 0, MEM_RELEASE);
+#else
         munmap(host_, mappedBytes_);
+#endif
     } else cudaFreeHost(host_);
     host_ = device_ = nullptr;
     mappedBytes_ = size_ = 0;
@@ -90,6 +155,9 @@ cudaError_t MappedHostBuffer::allocatePinned(size_t bytes) {
 cudaError_t MappedHostBuffer::Allocate(size_t bytes, int fd, size_t fileOffset, bool defer) {
     Reset();
     if (!bytes || (defer && fd >= 0)) return cudaErrorInvalidValue;
+#ifdef _WIN32
+    if (fd >= 0) return cudaErrorNotSupported; // Linux shared replica file
+#endif
     const size_t page = pageBytes();
     if (!page || bytes > std::numeric_limits<size_t>::max() - (page - 1)) return cudaErrorMemoryAllocation;
     const size_t extent = (bytes + page - 1) / page * page;
@@ -99,9 +167,13 @@ cudaError_t MappedHostBuffer::Allocate(size_t bytes, int fd, size_t fileOffset, 
     const bool canPin = !defer && fd < 0;
     if (canPin && policy.count < 2 && allocatePinned(bytes) == cudaSuccess) return cudaSuccess;
     const bool tryPinnedLast = canPin && policy.count > 1;
+#ifdef _WIN32
+    void *mapping = VirtualAlloc(nullptr, extent, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
     void *mapping = mmap(nullptr, extent, PROT_READ | PROT_WRITE,
                          fd < 0 ? (MAP_PRIVATE | MAP_ANONYMOUS) : MAP_SHARED, fd, fileOffset);
     if (mapping == MAP_FAILED) mapping = nullptr;
+#endif
     if (!mapping) return tryPinnedLast ? allocatePinned(bytes) : cudaErrorMemoryAllocation;
     host_ = mapping;
     mappedBytes_ = extent;

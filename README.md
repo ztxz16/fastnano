@@ -1,6 +1,6 @@
 # fastnano
 
-只运行 **NemoChonk Nano 95B A7B Preview** 原始四分片权重。入口是一个 Linux 程序和一个 C++20 接口，分词、图片、工具调用、HTTP 服务与调度都在进程内。构建和推理不需要 FastLLM、Python、PyTorch 或在线下载。
+只运行 **NemoChonk Nano 95B A7B Preview** 原始四分片权重。Linux 和 Windows 提供原生命令行和 C++20 接口。Linux 还提供进程内 HTTP 服务和多副本调度。构建和推理不需要 FastLLM、Python、PyTorch 或在线下载。
 
 
 ## 快速运行
@@ -24,7 +24,22 @@ MODEL=/data/NemoChonk-Nano-95B-A7B-Preview
 
 双 RTX 2080 Ti 可用 CUDA 12.8 和 `-DFASTNANO_ARCH=75` 单独编译。`--tp 1` 表示将设备 1 作为主卡 0 的并行伙伴。
 
-### 常驻服务
+### Windows 单进程
+
+在 x64 MSVC 开发者 PowerShell 中使用 CMake 和 Ninja。以下示例对应 SM120、CUDA 12.9 和 MSVC 14.43。`C:/deps` 下需要 `include/rapidjson/document.h`、`include/stb/stb_image.h`、`include/pcre2.h` 和启用 JIT 的静态库 `lib/pcre2-8-static.lib`。本次使用 PCRE2 10.45 和 NVIDIA CCCL 3.1.1 源码目录。工具包自带的 CUB 能编译采样器时可省略 `FASTNANO_CCCL_DIR`。
+
+```powershell
+cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTNANO_ARCH=120 -DCMAKE_CUDA_ARCHITECTURES=120 `
+  "-DCMAKE_PREFIX_PATH=C:/deps" "-DFASTNANO_CCCL_DIR=C:/deps/cccl-3.1.1"
+cmake --build build-win --target fastnano test_mapped test_loader test_kernels test_sampling
+ctest --test-dir build-win --output-on-failure
+$model = 'D:\models\NemoChonk-Nano-95B-A7B-Preview'
+.\build-win\fastnano.exe $model "23 + 19 等于几？只返回数字。" --context 2048 --resident 256 --slots 256
+```
+
+请确保 CUDA 的 `bin` 在 PATH 中，并为冷专家和冷 KV 留出可锁页主存。Windows 不依赖 NCCL，双卡 TP 需要双向 P2P。`--port`、`--replicas` 和 glibc 分配拦截仅在 Linux 提供。Windows 的 `seal()` 记录预热状态，不拦截分配。
+
+### 常驻服务（Linux）
 
 ```bash
 ./build/fastnano "$MODEL" --port 8000 --batch 4 --context 8192 --vision 3025
@@ -57,6 +72,7 @@ curl -s http://127.0.0.1:8000/v1/responses \
 **混推自动选择主存布局。** 用 `--slots` 或 `--budget-mib` 控制显存占用即可，无需指定 NUMA 模式。冷专家、冷 KV 和映射到主存的词嵌入共用一套分配逻辑，专家计算仍由 GPU 执行。只有一个可用节点、探测失败或系统不允许设置策略时，沿用系统默认分配。CUDA 仍使用连续地址。
 
 - Linux 取进程允许使用的 CPU 节点和内存节点的交集。存在多个可用节点时，在首次访问前为映射区设置页交错，不改变线程亲和性或已有的显式内存策略。无需安装 libnuma。
+- Windows 在多个可用节点上由临时线程分段首次访问内存，向系统提示首选节点。
 
 ```bash
 # 显存受限，冷 KV 和暂未驻留专家使用映射主存
@@ -118,7 +134,7 @@ curl -s http://127.0.0.1:8000/v1/responses \
 
 ## 预热和分配约束
 
-`open()` 规划权重、KV、草稿、采样和快照，`warm()` 建立矩阵计划、通信和常用图，`seal()` 对整个进程的所有线程生效。CLI 与服务自动执行以上步骤，正常停机才调用 `unseal()`。没有环境变量或 CLI 开关可在运行中放行分配。预分配缓冲区内移动数据或改变有效长度不会向系统申请新内存。
+`open()` 规划权重、KV、草稿、采样和快照，`warm()` 建立矩阵计划、通信和常用图，`seal()` 标记预热完成。CLI 与服务自动执行以上步骤，正常停机时调用 `unseal()`。以下分配拦截和独立审计适用于 Linux，拦截覆盖进程内所有线程。没有环境变量或 CLI 开关可在运行中放行分配。预分配缓冲区内移动数据或改变有效长度不会向系统申请新内存。
 
 - Linux/glibc 动态符号拦截覆盖公开的 malloc、calloc、realloc、对齐分配等，以及通过这些入口执行的 C++ new。按调用地址识别驱动的 libcuda 和 libnvidia 系列模块。工程直接链接的 CUDA 分配和主机注册接口还会经过链接器拦截。违规在调用前记录操作和模块并以 **86** 退出，禁止临时解除限制或回退到动态申请。
 - 独立的 `test_device` 用 CUPTI 在真实推理中检查共享库向驱动提交的分配、地址预留和主存注册等调用。此测试与主机拦截分开运行，因为 CUPTI 自身会在图回放时分配。正式程序不链接 CUPTI。
@@ -149,7 +165,7 @@ done
 
 `fastnano_micro` 只构建所需的算子、分配检查和单卡测试程序，使用合成输入，无需加载模型。`FASTNANO_QUICK=ON` 将 Release 构建中 CUDA 文件的主机端优化降到 `-O0`，保留设备端优化。正式测速请用单独的默认 Release 构建和实际权重。
 
-`test_device` 和 `test_driver_guard` 仅在 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
+`test_device` 和 `test_driver_guard` 仅在 Linux 上且 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
 
 `test_mapped` 用 CUDA 核函数跨多个注册区间读写主存。Linux 双节点机器上可另跑 `./build/test_mapped 2` 检查交错节点数，并用 `taskset -c 0 ./build/test_mapped 0` 检查仅允许一个 CPU 时使用默认策略，CPU 编号请换成进程可用的编号。
 

@@ -9,11 +9,11 @@
 5. [prefill.cuh](../src/prefill.cuh) 负责稠密投影和流水重叠，[grouped.cuh](../src/grouped.cuh) 负责分组专家，[attention.cuh](../src/attention.cuh) 负责稀疏检索，[batch.cuh](../src/batch.cuh) 提供批量投影。预热和执行共用相同投影清单。只有 GEMM 工作区按行数向上对齐，注意力、路由和 KV 仍按真实长度执行。
 6. [cache.cuh](../src/cache.cuh) 和 [lru.cuh](../src/lru.cuh) 处理专家命中和淘汰。[tensor_parallel.cuh](../src/tensor_parallel.cuh) 管理两卡分片、激活交换和词表合并。NCCL 在预热时建立定长传输图，非捕获路径复用预分配收发缓冲。
 7. [mapped.cpp](../src/mapped.cpp) 为冷专家、冷 KV 和主存词嵌入分配连续地址。NUMA 策略在首次访问前设置。延迟注册时先读入权重，再按段注册，逐段核对 CUDA 地址是否连续。
-8. [guard.cpp](../src/guard.cpp) 拦截分配。检查失败时退出码为 86，标准错误中会给出模块及其可执行段内偏移。调试时先确认触发的是调用者、CUDA 库还是附加的性能分析器。
+8. Linux 上的 [guard.cpp](../src/guard.cpp) 拦截分配。检查失败时退出码为 86，标准错误中会给出模块及其可执行段内偏移。Windows 的 [guard_windows.cpp](../src/guard_windows.cpp) 仅记录预热状态。
 
 ## 最小 C++ 调用
 
-在项目 CMakeLists.txt 中增加 `fastnano_program(example example.cpp)`，这样会链接与 CLI 相同的分配拦截对象和链接选项。调用方也受全进程拦截限制。所有线程、缓冲区、模型、文件及必要的第三方运行时需在封锁前初始化，最后一个推理完成后才可解除。
+在项目 CMakeLists.txt 中增加 `fastnano_program(example example.cpp)`，使用与本平台 CLI 相同的链接选项。Linux 调用方也受全进程拦截限制。所有线程、缓冲区、模型、文件及必要的第三方运行时需在封锁前初始化，最后一个推理完成后才可解除。
 
 ```cpp
 #include "fastnano.h"

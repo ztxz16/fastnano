@@ -3,7 +3,9 @@
 #include "batch.cuh"
 #include "routes.cuh"
 #include "weights.cuh"
+#ifndef _WIN32
 #include <nccl.h>
+#endif
 #include "peer.cuh"
 #if FASTNANO_SM7X == 75
 #include "matrix.h"
@@ -176,10 +178,12 @@ __global__ void GatherExperts(Work w, Placement p, const BF *remote) {
     *reinterpret_cast<uint4 *>(w.expertDown + offset) = *reinterpret_cast<const uint4 *>(remote + offset);
 }
 
+#ifndef _WIN32
 inline void checkNccl(ncclResult_t status) {
     if (status != ncclSuccess)
         throw std::runtime_error(std::string("fastnano TP NCCL: ") + ncclGetErrorString(status));
 }
+#endif
 
 __global__ void PullRoutes(Work dst, Work src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -238,7 +242,9 @@ __global__ void SplitFFN(Work w, Layer l, const BF *input) {
 struct TensorParallel : PeerStream {
     // The two communicators are private to this session. Neither rank
     // dereferences memory on the other GPU in NCCL mode.
+#ifndef _WIN32
     ncclComm_t comm[2]{};
+#endif
     bool nccl = false;
     // NCCL builds host tasks in ncclGroupEnd. When sealed, use persistent
     // two-rank transfers on a set of pre-captured staging sizes.
@@ -269,7 +275,12 @@ struct TensorParallel : PeerStream {
             check(cudaDeviceCanAccessPeer(&a, main, peer));
             check(cudaDeviceCanAccessPeer(&b, peer, main));
         }
+#ifdef _WIN32
+        require(backend != 2, "NCCL is unavailable on Windows");
+        require(a && b, "Windows tensor parallelism requires bidirectional P2P access");
+#else
         require(backend != 1 || (a && b), "P2P requires bidirectional access; use --tp-backend nccl");
+#endif
         nccl = !(a && b);
     }
     TensorParallel(const TensorParallel &) = delete;
@@ -277,7 +288,9 @@ struct TensorParallel : PeerStream {
         int previous = main;
         cudaGetDevice(&previous);
         for (auto &row : links) for (auto link : row) if (link) cudaGraphExecDestroy(link);
+#ifndef _WIN32
         for (auto c : comm) if (c) ncclCommDestroy(c);
+#endif
         cudaSetDevice(peer);
 #if FASTNANO_SM7X == 75
         relay.close();
@@ -302,12 +315,15 @@ struct TensorParallel : PeerStream {
     }
 
     void init(Checkpoint &ckpt, size_t budget, Storage &gpu) {
+#ifndef _WIN32
         if (nccl) {
             int ids[] = {main, peer};
             DeviceGuard restore(main);
             checkNccl(ncclCommInitAll(comm, 2, ids));
             check(cudaSetDevice(main));
-        } else enable(peer);
+        }
+#endif
+        if (!nccl) enable(peer);
         localCount = gpu.make<int>(1);
         check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
         DeviceGuard guard(peer);
@@ -452,6 +468,9 @@ struct TensorParallel : PeerStream {
 
     // Submit matching sends/receives together and always close the group.
     void direct(cudaStream_t s, std::initializer_list<Transfer> transfers, int a) {
+#ifdef _WIN32
+        throw std::runtime_error("NCCL is unavailable on Windows");
+#else
         int b = 1 - a;
         checkNccl(ncclGroupStart());
         ncclResult_t error = ncclSuccess;
@@ -464,6 +483,7 @@ struct TensorParallel : PeerStream {
         auto status = ncclGroupEnd();
         checkNccl(error);
         checkNccl(status);
+#endif
     }
 
     void finish(cudaStream_t s) {

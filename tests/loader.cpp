@@ -7,24 +7,37 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 using namespace fastnano;
 namespace fs = std::filesystem;
 
+#ifndef _WIN32
 static std::atomic<int> reads{0};
 extern "C" ssize_t __real_pread(int, void *, size_t, off_t);
 extern "C" ssize_t __wrap_pread(int fd, void *buf, size_t n, off_t offset) {
     ++reads;
     return __real_pread(fd, buf, n, offset);
 }
+#endif
 
 namespace {
 struct Fixture {
+#ifdef _WIN32
+    std::string dir = (fs::temp_directory_path() / ("fastnano-loader-" + std::to_string(_getpid()))).string();
+    Fixture() {
+        if (!fs::create_directory(dir)) throw std::runtime_error("create_directory");
+    }
+#else
     char dir[32] = "/tmp/fastnano-loader-XXXXXX";
     Fixture() {
         if (!mkdtemp(dir)) throw std::runtime_error("mkdtemp");
     }
+#endif
     ~Fixture() {
         std::error_code ec;
         fs::remove_all(dir, ec);
@@ -60,7 +73,7 @@ struct Shard {
 
 int main() {
     Fixture fixture;
-    std::ofstream(fs::path(fixture.dir) / "params.json")
+    std::ofstream(fs::path(fixture.dir) / "params.json", std::ios::binary)
         << R"({"hybrid_layer_pattern":")" << Pattern << R"(","dim":3072,"vocab_size":262144,
         "n_heads":16,"head_dim":256,"n_kv_heads":1,"norm_eps":1e-5,"nope":"nope",
         "squared_relu_tanh_clamp_scale":16,"residual":{"wide_residual":{"num_residuals":3}},
@@ -81,27 +94,38 @@ int main() {
     }
     for (int i = 0; i < 4; ++i) shards[i].save(fixture.dir, i + 1);
     Reader reader(fixture.dir);
+#ifndef _WIN32
+    reads = 0;
+#endif
     auto check = [&](const char *key, int count) {
         auto out = std::make_unique<Expert>();
-        reads = 0;
         reader.expert(key, out.get(), -1);
         reader.flush(4);
-        if (reads != count || !std::equal(shards[0].payload.begin(), shards[0].payload.end(),
-                                         reinterpret_cast<const char *>(out.get())))
+#ifndef _WIN32
+        if (reads.exchange(0) != count) throw std::runtime_error("unexpected pread count");
+#endif
+        if (!std::equal(shards[0].payload.begin(), shards[0].payload.end(),
+                        reinterpret_cast<const char *>(out.get())))
             throw std::runtime_error(key);
     };
     check("packed", 1);
     check("gapped", 4);
     check("reordered", 4);
     check("split", 4);
-    reads = 0;
     auto invalid = std::make_unique<Expert>();
     try {
         reader.expert("invalid", invalid.get(), -1);
     } catch (const std::runtime_error &e) {
+        // Earlier fields must not have been queued before the invalid one.
         reader.finish(1);
-        if (reads == 0 && std::string_view(e.what()).ends_with("invalid.w2.weight_scale")) return 0;
-        throw;
+        if (!std::string_view(e.what()).ends_with("invalid.w2.weight_scale")) throw;
+#ifndef _WIN32
+        if (reads != 0) throw std::runtime_error("queued invalid expert");
+#endif
+        const auto *p = reinterpret_cast<const unsigned char *>(invalid.get());
+        if (std::any_of(p, p + sizeof(Expert), [](unsigned char b) { return b != 0; }))
+            throw std::runtime_error("partially loaded invalid expert");
+        return 0;
     }
     throw std::runtime_error("accepted invalid scale type");
 }

@@ -2,7 +2,7 @@
 #include "shape.h"
 #include "replicas.h"
 #include <rapidjson/document.h>
-#include <sys/mman.h>
+#include <cinttypes>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -10,9 +10,12 @@
 #include <cmath>
 #include <stdexcept>
 #include <fstream>
+#ifndef _WIN32
+#include <sys/mman.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
+#endif
 
 using namespace fastnano;
 namespace {
@@ -160,6 +163,10 @@ Options parse(int argc,char **argv) {
         else if(key=="--model-name") o.name=a;
         else throw std::runtime_error("unknown option");
     }
+#ifdef _WIN32
+    valid(!o.port && o.devices.empty(),"HTTP and process replicas require Linux");
+    valid(c.backend!=2,"NCCL is unavailable on Windows");
+#endif
     if(o.port) {
         if(!batchSet) c.batch=4;
         if(!prefixSet) c.prefix=true;
@@ -235,20 +242,28 @@ int app(const Options &o,int fd=-1) {
     std::unique_ptr<Vision,decltype(&freeVision)> vision(c.visionRows?loadVision(c):nullptr,freeVision);
     if(vision) {fprintf(stderr,"vision %.3fs\n",elapsed(t));t=Clock::now();}
     std::unique_ptr<Engine,decltype(&fastnano::close)> model(openReplica(c,fd),fastnano::close);
+#ifndef _WIN32
     if(fd>=0) ::close(fd);
+#endif
     auto m=model.get();
     auto stats0=stats(m);
-    fprintf(stderr,"model %.3fs device %d experts %lu..%lu GPU %.2f GiB CPU %.2f GiB\n",
+    fprintf(stderr,"model %.3fs device %d experts %" PRIu64 "..%" PRIu64 " GPU %.2f GiB CPU %.2f GiB\n",
         elapsed(t),c.device,stats0.baseSlots,stats0.slots,stats0.gpuBytes/1073741824.,stats0.hostBytes/1073741824.);
     t=Clock::now();
     warm(m);
+#ifndef _WIN32
     std::unique_ptr<Service,decltype(&destroyServer)> server(o.port?prepareServer(o,m,tok,vision.get()):nullptr,destroyServer);
+#endif
     seal();
+#ifdef _WIN32
+    fprintf(stderr,"warm %.3fs ready\n",elapsed(t));
+#else
     fprintf(stderr,"warm %.3fs ready (sealed)\n",elapsed(t));
     if(server) {
         int result=serve(server.get());
         unseal();return result;
     }
+#endif
     int imageRows=0;
     if(o.image) {
         int w,h;
@@ -288,7 +303,7 @@ int app(const Options &o,int fd=-1) {
     unseal();
     if(c.mtp) {
         auto d=draftStats(m);
-        fprintf(stderr,"MTP accepted %lu/%lu\n",d.accepted,d.drafted);
+        fprintf(stderr,"MTP accepted %" PRIu64 "/%" PRIu64 "\n",d.accepted,d.drafted);
     }
     printf("\n");
     fprintf(stderr,"input %zu output %d first %.1fms decode %.2f tok/s\n",ids.size(),count,first*1000,
@@ -300,13 +315,20 @@ int main(int argc,char **argv) try {
     setvbuf(stdout,nullptr,_IONBF,0);
     if(argc<2 || View(argv[1])=="--help") {
         puts("fastnano MODEL \"question\" [--image file] [--mtp 3 --draft-min-p auto]\n"
+#ifndef _WIN32
              "fastnano MODEL --port 8000 [--host 127.0.0.1 --batch 4 --vision 3025]\n"
              "       [--device 0 --tp 1 | --pipeline 1 | --replicas 0,1]\n"
+#endif
+             "       [--device 0] [--slots 256] [--budget-mib 32768]\n"
              "       [--context 8192 --resident 1024 | --kvmem 1024 --tokens 32768]\n"
              "See README.md for memory, sampling and multi-GPU options.");
         return argc<2?2:0;
     }
     auto o=parse(argc,argv);
+#ifdef _WIN32
+    valid(o.prompt,"supply a prompt");
+    return app(o);
+#else
     valid(o.prompt || o.port,"supply a prompt or --port");
     if(o.devices.empty()) return app(o);
     if(o.devices.size()==1) {o.config.device=o.devices[0];o.devices.clear();return app(o);}
@@ -334,6 +356,7 @@ int main(int argc,char **argv) try {
     for(auto p:pids) if(p!=finished) kill(p,SIGTERM);
     while(wait(nullptr)>0) {}
     return finished>0 && WIFEXITED(status) && WEXITSTATUS(status)==0?0:1;
+#endif
 } catch(const std::exception &e) {
     unseal();
     fprintf(stderr,"%s\n",e.what());return 1;

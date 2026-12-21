@@ -13,9 +13,22 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#undef GetObject // RapidJSON's GetObject()
+#else
 #include <unistd.h>
+#endif
 
 namespace fastnano {
+#ifdef _WIN32
+ReplicaWeights::ReplicaWeights(int file, size_t bytes) : fd(file), requested(bytes) {
+    require(file < 0, "shared replica weights require Linux");
+}
+void ReplicaWeights::publish() {}
+ReplicaWeights::~ReplicaWeights() = default;
+#else
 // POSIX record locks belong to a process, even when the file descriptor
 // was inherited from a common parent. A partial load is never published.
 // The last byte marks a published file. Its payload grows by whole
@@ -44,13 +57,49 @@ void ReplicaWeights::publish() {
 ReplicaWeights::~ReplicaWeights() {
     if (locked && lockf(fd, F_ULOCK, 0) < 0) perror("replica weights unlock");
 }
+#endif
 
 namespace {
 constexpr size_t chunk = 8u << 20;
+struct File {
+    int fd = -1;
+    File() = default;
+    File(const File &) = delete;
+    File &operator=(const File &) = delete;
+#ifdef _WIN32
+    ~File() { if (fd >= 0) _close(fd); }
+    size_t open(const std::string &path) {
+        fd = _open(path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+        struct _stat64 info{};
+        require(fd >= 0 && _fstat64(fd, &info) == 0 && info.st_size > 8, "cannot open " + path);
+        return size_t(info.st_size);
+    }
+#else
+    ~File() { if (fd >= 0) ::close(fd); }
+    size_t open(const std::string &path) {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat info{};
+        require(fd >= 0 && fstat(fd, &info) == 0 && info.st_size > 8, "cannot open " + path);
+        return size_t(info.st_size);
+    }
+#endif
+};
+
 void readAll(int fd, size_t offset, char *p, size_t count) {
     while (count) {
+#ifdef _WIN32
+        // Readers share descriptors. Supply the 64-bit position in the
+        // read itself so concurrent readers never race a seek on the file.
+        OVERLAPPED pos{};
+        pos.Offset = DWORD(offset);
+        pos.OffsetHigh = DWORD(offset >> 32);
+        DWORD got = 0;
+        require(ReadFile(reinterpret_cast<HANDLE>(_get_osfhandle(fd)), p,
+                         DWORD(std::min(count, chunk)), &got, &pos) != 0, "tensor read failed");
+#else
         ssize_t got = pread(fd, p, count, offset);
         if (got < 0 && errno == EINTR) continue;
+#endif
         require(got > 0, "truncated tensor or read failure");
         count -= got;
         offset += got;
@@ -105,10 +154,6 @@ void validate(const std::string &dir) {
             field(cfg,"converted","PackMxfp4RoutedExperts").IsTrue(),
             "expected NemoChonk Nano 95B A7B Preview consolidated weights");
 }
-struct File {
-    int fd = -1;
-    ~File() { if (fd >= 0) ::close(fd); }
-};
 struct Slice {
     int fd;
     size_t offset, bytes;
@@ -160,12 +205,11 @@ struct Reader::State {
         return {e.fd, start, bytes, static_cast<char *>(dst), dev};
     }
     void index(int i, const std::string &path) {
-        int fd = files[i].fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        struct stat info{};
-        require(fd >= 0 && fstat(fd, &info) == 0 && info.st_size > 8, "cannot open " + path);
+        const size_t bytes = files[i].open(path);
+        const int fd = files[i].fd;
         uint64_t n;
         readAll(fd, 0, reinterpret_cast<char *>(&n), sizeof(n));
-        require(n <= 100000000 && n + 8 <= size_t(info.st_size), "bad safetensors header");
+        require(n <= 100000000 && n + 8 <= bytes, "bad safetensors header");
         std::string json(n, ' ');
         readAll(fd, 8, json.data(), n);
         rapidjson::Document meta;
@@ -181,7 +225,7 @@ struct Reader::State {
             require(range.IsArray() && range.Size()==2 && range[0].IsUint64() && range[1].IsUint64() &&
                     dtype.IsString() && shape.IsArray(), "invalid tensor description");
             uint64_t a=range[0].GetUint64(), b=range[1].GetUint64();
-            require(a<=b && b<=info.st_size-8-n, "invalid tensor extent");
+            require(a<=b && b<=bytes-8-n, "invalid tensor extent");
             Entry e{fd, size_t(8+n+a), size_t(b-a), dtype.GetString(), {}};
             for (auto &d : shape.GetArray()) {
                 require(d.IsInt() && d.GetInt()>0, "bad tensor shape");
