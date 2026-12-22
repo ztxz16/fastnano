@@ -42,6 +42,7 @@ void packLatent(Work w, int rows, cudaStream_t s);
 #endif
 
 void runExperts(Work w, Layer l, int jobs, cudaStream_t s, const Expert *stage, bool keepInexact, short *packed);
+void runWideExperts(Work w, Layer l, int jobs, cudaStream_t s);
 void checkExpertTarget(int target);
 
 template<bool Single>

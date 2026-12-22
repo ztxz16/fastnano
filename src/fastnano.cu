@@ -2366,7 +2366,9 @@ public:
                                              Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
             check(cudaMemcpyAsync(w.input + j * Hidden, last, Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
         }
-        vocabulary(size, s);
+        int k = bounds.codes ? requiredTopK(params, size) : 0;
+        if (k) boundedHead(size, k);
+        else vocabulary(size, s);
         int tokens[4];
         if (params) sampleBatch(lanes, params, tokens);
         else {
@@ -2477,6 +2479,7 @@ public:
         // Adding a projection now also prebuilds its replay automatically.
         blas.planning=true;
         blas.planBatch = !rank && sequences.size() > 1;
+        blas.directBatch = blas.planBatch && wideDecode();
         for(int n=1;n<=blas.capacity;) {
             auto &layers=sequence().layers;
             for(size_t i=0;i<layers.size();++i) {
@@ -2571,7 +2574,10 @@ public:
             // A long capture can select the gather path exclusively. Bind the
             // contiguous cold copy as well before a short request reaches it.
             if (hot < capacity) body(2, std::min(hot + 2, capacity));
-            if (peak == 4 && !rank)
+            if (peak >= 3 && blas.directBatch)
+                RecurrentGDP<2, 2><<<dim3(Heads, V / (2 * RowsPerBlock), peak), RowsPerBlock * GdpLanes, 0, s>>>(
+                    w, sequence().layers[0], 2);
+            else if (peak == 4 && !rank)
                 RecurrentGDP<1><<<dim3(Heads, V / RowsPerBlock, 4), RowsPerBlock * GdpLanes, 0, s>>>(
                     w, sequence().layers[0], 2);
             if(rank!=2) SaveToken<<<1,1,0,s>>>(w.position,w.tokens,w.tokens,true);

@@ -78,6 +78,19 @@ struct Blas {
     int capacity=0, chunk=0;
     cudaStream_t main=nullptr;
     bool planning=false, planBatch=false, compact=false;
+    // Replay original per-request shapes at the actual lane addresses.
+    // Only plan aligned offsets that can occur in a four-request group.
+    bool directBatch = false;
+    bool direct(int n, int first) const {
+        return directBatch && (n == 1024 || n == 2048 || n == 4096) &&
+               first % n == 0 && first < 4 * n && first + n <= capacity;
+    }
+    template<class F>
+    void planDirect(int n, F project) const {
+        if (!planning || n > chunk) return;
+        for (int first = n; direct(n, first); first += n) project(first);
+    }
+
     int bucket(int n) const {
 #ifdef FASTNANO_SM7X
         return std::min(MatrixEngine::planColumns(n), capacity);
@@ -206,9 +219,13 @@ struct Blas {
         // Both output buffers and the status word are idle prefill scratch.
         static_assert(Selected * ExpertDim >= GDP && GDP % 32 == 0 && Hidden % 256 == 0);
         // SM12 measurements favor a smaller weight panel as the input
-        // grows. From 2K onward the full GEMM wins over these panels.
+        // grows. Above a single chunk, use larger panels to keep the
+        // weight working set in L2 without fragmenting the GEMM.
         constexpr int shapes[][2] = {{128, 6656}, {256, 5120}, {512, 4096}, {768, 2816},
-                                     {1024, 2048}, {1280, 1664}, {1536, 1408}};
+                                     {1024, 2048}, {1280, 1664}, {1536, 1408},
+                                     {7168, 6400}, {8192, 6144}, {9216, 6144}, {10240, 5632},
+                                     {11264, 6400}, {12288, 6144}, {13312, 5632}, {14336, 9216},
+                                     {15360, 5632}, {16384, 6144}};
         for (auto [n, panel] : shapes) {
             if (n > capacity || bucket(n) != n) continue;
             ProjectionProbe<<<n * Hidden / 256, 256, 0, main>>>(w.input);
@@ -311,15 +328,15 @@ struct PrefillBatch {
 };
 
 // Reuse the prewarmed single-request plans when joining GEMMs
-// would change the reduction order. Stage through fixed scratch addresses
-// so graph keys do not depend on the preceding prompts' lengths.
+// would change the reduction order. Offsets without their own graph
+// reuse the fixed staging addresses regardless of earlier span lengths.
 template<class T, class F>
 inline void projectSpans(const PrefillBatch &batch, BF *src, int stride, T *out, int pitch,
-                         BF *input, T *output, cudaStream_t s, F project) {
+                         BF *input, T *output, cudaStream_t s, F project, const Blas *plans = nullptr) {
     for (int j = 0; j < batch.size; ++j) {
         const auto &span = batch.spans[j];
         // SM7x graphs bind only the inner GEMM scratch, not these pointers.
-        if constexpr (PrefillBatch::SeparateProjections) {
+        if (PrefillBatch::SeparateProjections || (plans && plans->direct(span.count, span.first))) {
             project(span.count, src + span.first * stride, out + span.first * pitch);
             continue;
         }
@@ -348,13 +365,14 @@ inline void denseRows(Blas &blas, Work w, int n, int rows, int k, BF *weight, BF
     auto *temp = w.projected + blas.capacity * k;
     if (blas.planning && n > blas.chunk) return;
     if (blas.planning && blas.planBatch) project(n, w.projected, temp);
-    if (batch) projectSpans(*batch, src, k, out, rows, w.projected, temp, s, project);
+    blas.planDirect(n, [&](int first) { project(n, src + first * k, out + first * rows); });
+    if (batch) projectSpans(*batch, src, k, out, rows, w.projected, temp, s, project, &blas);
     else project(n, src, out);
 }
 
 inline void prefillShortcut(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const PrefillBatch *batch) {
     // A wider FP32 gate GEMM can change the reduction order and flip
-    // top-10 routing. Replay each lane's original shape at fixed addresses.
+    // top-10 routing. Replay each lane's original shape.
     // Both scratch planes are dead until the mixer projection below.
     auto gate = [&](int m, BF *in, float *out) { blas.gemm(m, Experts, Hidden, l.gateDown, in, out, 2 * Hidden); };
     auto down = [&](int m, BF *in, BF *out) {
@@ -364,6 +382,11 @@ inline void prefillShortcut(Blas &blas, Work w, Layer l, int n, cudaStream_t s, 
     if (blas.planning && blas.planBatch && n <= blas.chunk) {
         gate(n, w.projected, w.parts);
         down(n, w.projected, temp);
+        blas.planDirect(n, [&](int first) {
+            Work row = w.row(first);
+            gate(n, row.shortcut, row.router);
+            down(n, row.shortcut, row.latent);
+        });
     }
     if (batch && PrefillBatch::SeparateProjections) {
         projectSpans(*batch, w.shortcut, 2 * Hidden, w.router, Experts, w.projected, w.parts, s, gate);
@@ -374,6 +397,11 @@ inline void prefillShortcut(Blas &blas, Work w, Layer l, int n, cudaStream_t s, 
         for (int j = 0; j < batch->size; ++j) {
             const auto &span = batch->spans[j];
             Work row = span.view(w);
+            if (blas.direct(span.count, span.first)) {
+                gate(span.count, row.shortcut, row.router);
+                down(span.count, row.shortcut, row.latent);
+                continue;
+            }
             check(cudaMemcpyAsync(w.projected, row.shortcut, span.count * 2 * Hidden * sizeof(BF),
                                   cudaMemcpyDeviceToDevice, s));
             gate(span.count, w.projected, w.parts);
@@ -389,11 +417,27 @@ inline void prefillShortcut(Blas &blas, Work w, Layer l, int n, cudaStream_t s, 
     }
 }
 
+// Only the resident SM12 batch path uses wide tiles. Keep the existing
+// staged and tensor-parallel kernels for all other expert placements.
+inline void prefillExperts(const Blas &blas, Work w, Layer l, int n, int jobs, cudaStream_t s) {
+    if (blas.directBatch) runWideExperts(w, l, jobs, s);
+    else tensorExperts<true>(w, l, n, jobs, s);
+}
+
 inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s,
                          const PrefillBatch *batch = nullptr, int layer = 0, TensorParallel *tp = nullptr,
                          int reserved = 0) {
     if (l.gateDown) prefillShortcut(blas, w, l, n, s, batch);
     if (l.state) {
+        // The shortcut is ready. Group routes while the main stream
+        // expands GDP panels, leaving the large GEMM first in the queue.
+        const bool sortEarly = l.gateDown && blas.gdpScratch && blas.directBatch && batch && n >= 2048;
+        if (sortEarly && !blas.planning) {
+            blas.side.fork(s, [&](cudaStream_t stream) {
+                Router<<<n, Experts, 0, stream>>>(w, l);
+                SortRoutes<<<1, Experts, 0, stream>>>(w, n * Selected, nullptr);
+            });
+        }
         auto input = [&](int m, BF *src, BF *out) {
 #if FASTNANO_SM7X == 75
             if (l.splitGDP()) return tp->prefillProject(src, out, l, m, s, blas.planning);
@@ -445,13 +489,13 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             } else
 #endif
                 w.expertUp += reserved * Selected * ExpertDim;
-            if (l.gateDown) Router<<<n, Experts, 0, s>>>(w, l);
+            if (l.gateDown && !sortEarly) Router<<<n, Experts, 0, s>>>(w, l);
             if (l.gateDown && blas.gdpScratch) {
-                // The router reads the pre-mixer shortcut. Experts can run
-                // concurrently with GDP once their scratch spaces are disjoint.
+                // Keep both expert projections on the routing stream. Their
+                // scratch is disjoint from the recurrent scan below.
                 blas.side.fork(s, [&](cudaStream_t stream) {
-                    SortRoutes<<<1, Experts, 0, stream>>>(w, n * Selected, nullptr);
-                    tensorExperts<true>(w, l, n, maxJobs(n * Selected), stream);
+                    if (!sortEarly) SortRoutes<<<1, Experts, 0, stream>>>(w, n * Selected, nullptr);
+                    prefillExperts(blas, w, l, n, maxJobs(n * Selected), stream);
                 });
                 w.expertUp = blas.gdpScratch;
             }
@@ -472,7 +516,10 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                     gdp.spans[j] = {local.state, span.first, span.count};
                     prepare(part, local, span.count);
                 }
-                if (lanes == 4) RecurrentGDP<1><<<grid, RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
+                if (lanes >= 3 && blas.directBatch) {
+                    grid.y /= 2;
+                    RecurrentGDP<2, 2><<<grid, RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
+                } else if (lanes == 4) RecurrentGDP<1><<<grid, RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
                 else RecurrentGDP<<<grid, RowsPerBlock * GdpLanes, 0, s>>>(w, l, n, gdp);
             } else {
                 for (int i = 0; i < n; i += tile) {
@@ -515,13 +562,18 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
         if (blas.planning && blas.planBatch && n <= blas.chunk) {
             queries(n, w.sharedUp, w.expertUp);
             keys(n, w.sharedUp, w.expertUp);
+            blas.planDirect(n, [&](int first) {
+                Work row = w.row(first);
+                queries(n, row.indexQ, row.projected);
+                keys(n, row.shortcut, row.projected);
+            });
         }
         if (batch) {
             for (int j = 0; j < batch->size; ++j) {
                 const auto &span = batch->spans[j];
                 Work row = span.view(w);
                 int last = span.end();
-                if constexpr (PrefillBatch::SeparateProjections) {
+                if (PrefillBatch::SeparateProjections || blas.direct(span.count, span.first)) {
                     if (last > Top) queries(span.count, row.indexQ, row.projected);
                     keys(span.count, row.shortcut, row.projected);
                 } else {
@@ -691,7 +743,7 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
             }
             int jobs = maxJobs(routes, count);
             if (tp) tp->experts<true>(w, l, n, jobs, s, first == 0);
-            else tensorExperts<true>(w, l, n, jobs, s);
+            else prefillExperts(blas, w, l, n, jobs, s);
         }
     }
 #if FASTNANO_SM7X == 75

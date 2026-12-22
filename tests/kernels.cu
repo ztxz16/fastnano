@@ -1024,6 +1024,30 @@ static void testGrouped(bool direct, bool sparse = false) {
         TensorExpert<false, true><<<dim3(Latent / PairColumns, maxJobs(routes)), 128>>>(w, l);
         check(cudaDeviceSynchronize());
         expect(!std::memcmp(tensor.data(), w.expertDown, count * sizeof(BF)), "transposed prefill W2");
+        // Split one full tile into a long and a short tail, leaving
+        // other full tiles intact. The route permutation is unchanged.
+        int j = 0;
+        while (j < *w.numJobs && w.jobs[j].count != TensorGroup) ++j;
+        expect(j < *w.numJobs && *w.numJobs < maxJobs(routes), "full expert tile");
+        Job &job = w.jobs[j];
+        job.count = 23;
+        w.jobs[(*w.numJobs)++] = {job.expert, TensorGroup - job.count, job.first + job.count};
+        std::vector<BF> up(w.expertUp, w.expertUp + routes * ExpertDim);
+        check(cudaMemset(w.expertUp, 0xff, up.size() * sizeof(BF)));
+        check(cudaMemset(w.expertDown, 0xff, count * sizeof(BF)));
+        WideExpert<true><<<dim3(ExpertDim / PairColumns, maxJobs(routes)), 128>>>(w, l);
+        WideExpert<false><<<dim3(Latent / PairColumns, maxJobs(routes)), 128>>>(w, l);
+        check(cudaDeviceSynchronize());
+        expect(!std::memcmp(up.data(), w.expertUp, up.size() * sizeof(BF)), "wide prefill W1");
+        expect(!std::memcmp(tensor.data(), w.expertDown, count * sizeof(BF)), "wide prefill W2");
+        check(cudaMemset(w.expertUp, 0xff, up.size() * sizeof(BF)));
+        check(cudaMemset(w.expertDown, 0xff, count * sizeof(BF)));
+        WideExpert<true, true><<<dim3(ExpertDim / PairColumns, maxJobs(routes)), 128>>>(w, l);
+        WideExpert<false, true><<<dim3(Latent / PairColumns, maxJobs(routes)), 128>>>(w, l);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < routes * ExpertDim; ++i)
+            expect(!std::memcmp(&up[i], w.expertUp + interleavedColumn(i), sizeof(BF)), "interleaved W1");
+        expect(!std::memcmp(tensor.data(), w.expertDown, count * sizeof(BF)), "interleaved W2");
     }
 #if FASTNANO_SM7X == 75
     // Exercise the single-GPU exact fallback with mixed and partial
@@ -1056,6 +1080,84 @@ static void testGrouped(bool direct, bool sparse = false) {
         expect(std::abs(x - float(w.expertDown[i])) <= 1.e-5f + .008f * std::abs(x), "packed MXFP4");
     }
 #endif
+}
+
+// Compare the paired scan with the per-row scan for uneven sequences,
+// including nonzero initial states and a one-token tail.
+static void testBatchedGDP(int lanes) {
+    constexpr int counts[] = {3, 7, 1, 8};
+    constexpr int stateSize = Heads * V * K;
+    int tokens = std::accumulate(counts, counts + lanes, 0);
+    Buffers b;
+    auto inputs = b.make<GdpInputs>(tokens * Heads);
+    std::mt19937 rng(37);
+    std::uniform_real_distribution<float> sample(-0.0625f, 0.0625f);
+    for (int i = 0; i < tokens * Heads; ++i) {
+        for (auto &vec : inputs[i].vectors)
+            for (auto &v : vec) v = make_float4(sample(rng), sample(rng), sample(rng), sample(rng));
+        for (auto &row : inputs[i].values)
+            for (auto &v : row) v = BF(sample(rng));
+        inputs[i].factors = make_float4(0.63f, 0.38f, 0.71f, 0.97f);
+    }
+    int outputs = tokens * Heads * V;
+    Work ref{}, paired{};
+    ref.expertUp = paired.expertUp = reinterpret_cast<BF *>(inputs);
+    ref.parts = b.make<float>(outputs);
+    paired.parts = b.make<float>(outputs);
+    auto original = b.make<float>(lanes * stateSize);
+    auto state = b.make<float>(lanes * stateSize);
+    for (int i = 0; i < lanes * stateSize; ++i) state[i] = original[i] = sample(rng);
+    GdpBatch a{}, d{};
+    for (int i = 0, first = 0; i < lanes; first += counts[i++]) {
+        a.spans[i] = {original + i * stateSize, first, counts[i]};
+        d.spans[i] = {state + i * stateSize, first, counts[i]};
+    }
+    dim3 grid(Heads, V / RowsPerBlock, lanes);
+    constexpr int threads = RowsPerBlock * GdpLanes;
+    if (lanes == 4) RecurrentGDP<1><<<grid, threads>>>(ref, Layer{}, tokens, a);
+    else RecurrentGDP<><<<grid, threads>>>(ref, Layer{}, tokens, a);
+    grid.y /= 2;
+    RecurrentGDP<2, 2><<<grid, threads>>>(paired, Layer{}, tokens, d);
+    check(cudaDeviceSynchronize());
+    expect(!std::memcmp(ref.parts, paired.parts, outputs * sizeof(float)), "paired GDP output");
+    expect(!std::memcmp(original, state, lanes * stateSize * sizeof(float)), "paired GDP state");
+}
+
+template<int Width>
+__global__ void checkConvolution(const BF *projected, Layer l, int *errors) {
+    int token = blockIdx.y;
+    int first = (blockIdx.x * blockDim.x + threadIdx.x) * Width;
+    if (first >= Conv) return;
+    const BF *p = projected + token * GDP;
+    auto result = convolved<Width>(p, l, token, first);
+    for (int j = 0; j < Width; ++j) {
+        int i = first + j;
+        const BF *h = l.history + i * 3;
+        BF ref = convolve4(l.filter + i * 4, token < 3 ? h[token] : p[i - 3 * GDP],
+                           token < 2 ? h[token + 1] : p[i - 2 * GDP], token < 1 ? h[token + 2] : p[i - GDP], p[i]);
+        if (__bfloat16_as_ushort(ref) != __bfloat16_as_ushort(result.data[j])) atomicAdd(errors, 1);
+    }
+}
+
+static void testConvolution() {
+    Buffers b;
+    constexpr int tokens = 7;
+    std::mt19937 rng(571);
+    auto data = [&](int n) {
+        auto *p = b.make<BF>(n);
+        for (int i = 0; i < n; ++i) p[i] = BF(float(int(rng() % 2048) - 1024) / 512.f);
+        return p;
+    };
+    Layer l{};
+    l.history = data(Conv * 3);
+    l.filter = data(Conv * 4);
+    auto *projected = data(tokens * GDP);
+    auto *errors = b.make<int>(1);
+    *errors = 0;
+    checkConvolution<2><<<dim3((Conv / 2 + 255) / 256, tokens), 256>>>(projected, l, errors);
+    checkConvolution<4><<<dim3((Conv / 4 + 255) / 256, tokens), 256>>>(projected, l, errors);
+    check(cudaDeviceSynchronize());
+    expect(!*errors, "vectorized GDP convolution");
 }
 
 static void testRecurrence() {
@@ -1482,7 +1584,10 @@ int main() try {
     testJobCapacity();
     testGrouped(false);
     testGrouped(true, prop.major == 12);
+    testConvolution();
     testRecurrence();
+    testBatchedGDP(3);
+    testBatchedGDP(4);
     std::cout << "PASS fastnano\n";
     return 0;
 } catch (const std::exception &e) {

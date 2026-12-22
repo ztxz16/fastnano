@@ -15,6 +15,16 @@ void packLatent(Work w, int rows, cudaStream_t s) {
 }
 #endif
 
+void runWideExperts(Work w, Layer l, int jobs, cudaStream_t s) {
+    if (l.pairDown) {
+        WideExpert<true, true><<<dim3(ExpertDim / PairColumns, jobs), 128, 0, s>>>(w, l);
+        WideExpert<false, true><<<dim3(Latent / PairColumns, jobs), 128, 0, s>>>(w, l);
+    } else {
+        WideExpert<true><<<dim3(ExpertDim / PairColumns, jobs), 128, 0, s>>>(w, l);
+        TensorExpert<false><<<dim3(Latent / TensorColumns, jobs), 128, 0, s>>>(w, l);
+    }
+}
+
 void runExperts(Work w, Layer l, int jobs, cudaStream_t s, const Expert *stage, bool keepInexact, short *packed) {
     Work up = w;
     up.corrections = packed;

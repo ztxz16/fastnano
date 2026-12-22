@@ -181,23 +181,43 @@ struct alignas(16) GdpInputs {
 };
 static_assert(Heads * sizeof(GdpInputs) <= Selected * ExpertDim * sizeof(BF));
 
-// Convolution uses the unmodified projections. Compute independent rows in
-// parallel, then advance each channel's three-sample history once per chunk.
-__device__ inline BF convolved(const BF *p, const Layer &l, int token, int i) {
-    const BF *h = l.history + i * 3;
-    float a = float(token < 3 ? h[token] : p[i - 3 * GDP]);
-    float b = float(token < 2 ? h[token + 1] : p[i - 2 * GDP]);
-    float c = float(token < 1 ? h[token + 2] : p[i - GDP]);
-    return convolve4(l.filter + i * 4, a, b, c, p[i]);
+// AdvanceHistory updates the three samples only after the entire chunk.
+// Read neighboring BF16 channels together. History is channel-major,
+// so only the first three tokens need scalar gathers across channels.
+template<int Width>
+struct alignas(Width * sizeof(BF)) ConvChannels {
+    BF data[Width];
+};
+
+template<int Width>
+__device__ inline ConvChannels<Width> convolved(const BF *p, const Layer &l, int token, int i) {
+    static_assert(GDP % Width == 0 && (Width == 2 || Width == 4));
+    ConvChannels<Width> samples[4], out;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (token + t < 3) {
+            #pragma unroll
+            for (int j = 0; j < Width; ++j) samples[t].data[j] = l.history[(i + j) * 3 + token + t];
+        } else {
+            samples[t] = *reinterpret_cast<const ConvChannels<Width> *>(p + (t - 3) * GDP + i);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < Width; ++j)
+        out.data[j] = convolve4(l.filter + (i + j) * 4, samples[0].data[j], samples[1].data[j],
+                                samples[2].data[j], samples[3].data[j]);
+    return out;
 }
 
 __device__ inline float4 gdpVector(const BF *p, int h, int j, int lane, const Layer *l = nullptr, int token = 0) {
     bool read = j == Steps;
     int base = (read ? h * K : Q + (h * Steps + j) * K) + lane * 4;
+    ConvChannels<4> channels;
+    if (l) channels = convolved<4>(p, *l, token, base);
     float key[4], ss = 0;
     #pragma unroll
     for (int z = 0; z < 4; ++z) {
-        key[z] = float(l ? convolved(p, *l, token, base + z) : p[base + z]);
+        key[z] = float(l ? channels.data[z] : p[base + z]);
         ss += key[z] * key[z];
     }
     float inv = rsqrtf(warpSum(ss) + 1.e-6f) * (read ? 0.0883883476483f : 1.f);
@@ -225,9 +245,10 @@ __global__ void PrepareGDP(Work w, Layer l) {
     auto &out = reinterpret_cast<GdpInputs *>(w.expertUp)[h * gridDim.y + token];
     out.vectors[j][lane] = gdpVector(p, h, j, lane, &l, token);
     if (j < Steps) {
-        #pragma unroll
-        for (int z = lane; z < V; z += 32)
-            out.values[j][z] = convolved(p, l, token, Q + Keys + (h * Steps + j) * V + z);
+        static_assert(V == 2 * 32);
+        auto pair = convolved<2>(p, l, token, Q + Keys + (h * Steps + j) * V + 2 * lane);
+        out.values[j][2 * lane] = pair.data[0];
+        out.values[j][2 * lane + 1] = pair.data[1];
     }
     if (!lane) {
         if (j == Steps) out.factors.w = gdpDecay(p, l, h);
@@ -331,20 +352,24 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, const __grid_consta
 
 // Each eight-lane group updates one value row. Fold the two high
 // butterfly stages locally, retaining the FP32 reduction order of Decode.
-// Prefetch two tokens for small batches. With four sequences, saving
-// one row of registers per thread lets more warps run concurrently.
+// The prefetch depth and number of independent rows per group trade
+// register pressure against key reuse and instruction parallelism.
 constexpr int GdpLanes = 8, GdpGroups = 32 / GdpLanes;
 static_assert(Steps == 3 && K == 128 && RowsPerBlock * GdpLanes == 32);
+template<int Rows>
 struct GdpRow {
     float4 vectors[Steps + 1][GdpGroups], factors;
-    float values[Steps];
+    float values[Steps][Rows];
 
     __device__ void load(const GdpInputs &src, int lane, int r) {
         #pragma unroll
         for (int j = 0; j <= Steps; ++j) {
             #pragma unroll
             for (int i = 0; i < GdpGroups; ++i) vectors[j][i] = src.vectors[j][lane + i * GdpLanes];
-            if (j < Steps) values[j] = float(src.values[j][r]);
+            if (j < Steps) {
+                #pragma unroll
+                for (int z = 0; z < Rows; ++z) values[j][z] = float(src.values[j][r + z * (V / Rows)]);
+            }
         }
         factors = src.factors;
     }
@@ -356,7 +381,9 @@ struct GdpBatch {
     struct Span { float *state; int first, count; } spans[4];
 };
 
-template<int Ahead = 2>
+// For wide batches, share the normalized keys between two independent
+// value rows. Each dot keeps the original eight-lane reduction tree.
+template<int Ahead = 2, int Rows = 1>
 __global__ void RecurrentGDP(const __grid_constant__ Work w, const __grid_constant__ Layer l, int count,
                              const __grid_constant__ GdpBatch batch = {}) {
     // Keep the large argument structs in parameter memory. Mutating the
@@ -374,57 +401,71 @@ __global__ void RecurrentGDP(const __grid_constant__ Work w, const __grid_consta
     int h = blockIdx.x, r = blockIdx.y * RowsPerBlock + threadIdx.x / GdpLanes;
     int lane = threadIdx.x % GdpLanes;
     float4 *base = reinterpret_cast<float4 *>(stateBase + (h * V + r) * K) + lane;
-    float4 state[GdpGroups];
+    static_assert(V % (Rows * RowsPerBlock) == 0);
+    constexpr int RowStride = (V / Rows) * (K / 4);
+    float4 state[Rows][GdpGroups];
     #pragma unroll
-    for (int i = 0; i < GdpGroups; ++i) state[i] = base[i * GdpLanes];
+    for (int z = 0; z < Rows; ++z) {
+        #pragma unroll
+        for (int i = 0; i < GdpGroups; ++i) state[z][i] = base[z * RowStride + i * GdpLanes];
+    }
     const auto *seq = inputs + h * count;
-    GdpRow next[Ahead];
+    GdpRow<Rows> next[Ahead];
     next[0].load(seq[0], lane, r);
     if constexpr (Ahead == 2) next[1].load(seq[min(1, count - 1)], lane, r);
     #pragma unroll 2
     for (int token = 0; token < count; ++token) {
-        GdpRow cur = next[0];
+        GdpRow<Rows> cur = next[0];
         if constexpr (Ahead == 2) next[0] = next[1];
         next[Ahead - 1].load(seq[min(token + Ahead, count - 1)], lane, r);
         #pragma unroll
-        for (auto &v : state) {
-            v.x *= cur.factors.w;
-            v.y *= cur.factors.w;
-            v.z *= cur.factors.w;
-            v.w *= cur.factors.w;
+        for (int z = 0; z < Rows; ++z) {
+            #pragma unroll
+            for (auto &v : state[z]) {
+                v.x *= cur.factors.w;
+                v.y *= cur.factors.w;
+                v.z *= cur.factors.w;
+                v.w *= cur.factors.w;
+            }
         }
         #pragma unroll
         for (int j = 0; j <= Steps; ++j) {
-            float part[GdpGroups];
             #pragma unroll
-            for (int i = 0; i < GdpGroups; ++i) {
-                float4 key = cur.vectors[j][i];
-                float x = __fmul_rn(state[i].x, key.x);
-                x = __fmaf_rn(state[i].y, key.y, x);
-                x = __fmaf_rn(state[i].z, key.z, x);
-                part[i] = __fmaf_rn(state[i].w, key.w, x);
-            }
-            float dot = (part[0] + part[2]) + (part[1] + part[3]);
-            #pragma unroll
-            for (int d = GdpLanes / 2; d; d >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, d);
-            if (j == Steps) {
-                if (!lane) output[(token * Heads + h) * V + r] = rounded(dot);
-            } else {
-                float beta = j == 0 ? cur.factors.x : j == 1 ? cur.factors.y : cur.factors.z;
-                float delta = (cur.values[j] - dot) * beta;
+            for (int z = 0; z < Rows; ++z) {
+                float part[GdpGroups];
                 #pragma unroll
                 for (int i = 0; i < GdpGroups; ++i) {
                     float4 key = cur.vectors[j][i];
-                    state[i].x += key.x * delta;
-                    state[i].y += key.y * delta;
-                    state[i].z += key.z * delta;
-                    state[i].w += key.w * delta;
+                    float x = __fmul_rn(state[z][i].x, key.x);
+                    x = __fmaf_rn(state[z][i].y, key.y, x);
+                    x = __fmaf_rn(state[z][i].z, key.z, x);
+                    part[i] = __fmaf_rn(state[z][i].w, key.w, x);
+                }
+                float dot = (part[0] + part[2]) + (part[1] + part[3]);
+                #pragma unroll
+                for (int d = GdpLanes / 2; d; d >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, d);
+                if (j == Steps) {
+                    if (!lane) output[(token * Heads + h) * V + r + z * (V / Rows)] = rounded(dot);
+                } else {
+                    float beta = j == 0 ? cur.factors.x : j == 1 ? cur.factors.y : cur.factors.z;
+                    float delta = (cur.values[j][z] - dot) * beta;
+                    #pragma unroll
+                    for (int i = 0; i < GdpGroups; ++i) {
+                        float4 key = cur.vectors[j][i];
+                        state[z][i].x += key.x * delta;
+                        state[z][i].y += key.y * delta;
+                        state[z][i].z += key.z * delta;
+                        state[z][i].w += key.w * delta;
+                    }
                 }
             }
         }
     }
     #pragma unroll
-    for (int i = 0; i < GdpGroups; ++i) base[i * GdpLanes] = state[i];
+    for (int z = 0; z < Rows; ++z) {
+        #pragma unroll
+        for (int i = 0; i < GdpGroups; ++i) base[z * RowStride + i * GdpLanes] = state[z][i];
+    }
 }
 
 // Move the gate off the recurrent dependency chain. The MTP verifier

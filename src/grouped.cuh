@@ -31,8 +31,8 @@ __device__ inline uint2 unpack4(unsigned q, unsigned scale) {
 #endif
 }
 
-// Four warps per block. The column-packed W2 path computes four
-// 16-column fragments per warp, the checkpoint path computes two.
+// Four warps per block. The wide prefill kernels and column-packed W2
+// compute four 16-column fragments per warp. Other paths use two.
 constexpr int PairColumns = 256;
 #if FASTNANO_SM7X == 70
 constexpr int TensorColumns = 4;
@@ -43,14 +43,21 @@ constexpr int TensorColumns = 4 * 16 * 2;
 #endif
 static_assert(ExpertDim % TensorColumns == 0 && Latent % TensorColumns == 0);
 
-template<bool Up, int TileRows, bool Pairs = false>
+// Within each 128-channel group, place the four lanes' first 16
+// values together, then their second 16. W1 scatters directly into
+// this order. W2 reads the same logical K sequence with closer loads.
+__host__ __device__ constexpr int interleavedColumn(int k) {
+    static_assert(ExpertDim % 128 == 0);
+    return (k & ~127) + (k & 16) * 4 + (k & 96) / 2 + (k & 15);
+}
+
+template<bool Up, int TileRows, bool Pairs = false, int Fragments = Pairs ? 4 : 2, bool Interleave = false>
 __device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job &job) {
     const int *order = w.order + job.first;
     const auto *weights = Up ? rec.w1 : rec.w2;
     const auto *scales = Up ? rec.s1 : rec.s2;
     constexpr int D = Up ? Latent : ExpertDim, Blocks = TileRows / 8;
     int lane = threadIdx.x % 32, r = lane / 4, sub = lane % 4;
-    constexpr int Fragments = Pairs ? 4 : 2;
     int first = rowId() * 16 * Fragments + r;
     const BF *input[Blocks];
     float acc[Fragments][Blocks][4] = {};
@@ -89,6 +96,7 @@ __device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job 
         #pragma unroll
         for (int part = 0; part < 4; ++part) {
             int k = base + part * 8;
+            if constexpr (!Up && Interleave) k = interleavedColumn(k);
             uint4 x[Blocks];
             #pragma unroll
             for (int t = 0; t < Blocks; ++t) x[t] = *reinterpret_cast<const uint4 *>(input[t] + k);
@@ -138,6 +146,7 @@ __device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job 
             if (t >= job.count) continue;
             int dst = slots[2 * (i / 4) + i % 2];
             int col = first + 16 * c + ((i / 2) % 2) * 8;
+            if constexpr (Up && Interleave) col = interleavedColumn(col);
             float val = acc[c][i / 4][i % 4];
             if (Up) w.expertUp[dst * ExpertDim + col] = clampRelu2(val);
             else w.expertDown[dst * Latent + col] = BF(val);
@@ -461,6 +470,23 @@ __device__ __forceinline__ void expertTile75(Work w, const Expert &rec, const Jo
 }
 #endif
 #endif
+
+// On resident SM12 batches, reuse each W1 activation gather for twice
+// as many columns. Budget registers for three blocks per SM on both
+// projections. Each output retains its original FP32 accumulation order.
+template<bool Up, bool Interleave = false>
+__global__ __launch_bounds__(128, 3) void WideExpert(Work w, Layer l) {
+#if __CUDA_ARCH__ >= 800
+    if (blockIdx.y >= *w.numJobs) return;
+    const auto &job = w.jobs[blockIdx.y];
+    const auto &rec = l.expert(job.expert);
+    if (Up && job.count == TensorGroup) {
+        // Constant bounds remove the tail checks on full W1 tiles.
+        tensorTile<Up, TensorGroup, !Up, 4, Interleave>(w, rec, {job.expert, TensorGroup, job.first});
+    } else if (job.count <= 16) tensorTile<Up, 16, !Up, 4, Interleave>(w, rec, job);
+    else tensorTile<Up, TensorGroup, !Up, 4, Interleave>(w, rec, job);
+#endif
+}
 
 template<bool Up, bool Pairs = false>
 __global__ void TensorExpert(Work w, Layer l, const Expert *stage = nullptr) {
