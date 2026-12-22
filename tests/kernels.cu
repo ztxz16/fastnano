@@ -360,7 +360,7 @@ static void testPrefillAttention() {
     w.parts = b.make<float>(n * AttnHeads * Splits * (Head + 2));
     w.mix = b.make<BF>(n * Queries);
     l.index = b.make<BF>(capacity * Index);
-    l.kvStride = 2 * Head;
+    l.kvStride = 4 * Head;
     l.hot = capacity;
     l.kv = b.make<BF>(capacity * l.kvStride) + (capacity - 1) * l.kvStride;
     std::mt19937 rng(503);
@@ -382,7 +382,7 @@ static void testPrefillAttention() {
 #ifdef FASTNANO_SM7X
         if (tensor) SharedAttention<8><<<dim3(Splits, AttnHeads / 8, n), SharedThreads>>>(w, l, 0);
 #else
-        if (tensor) PrefillAttention<<<dim3(Splits, 1, n), 128>>>(w, l, 0);
+        if (tensor) PrefillAttention<false><<<dim3(Splits, 1, n), 128>>>(w, l, 0);
 #endif
         else AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, l, 0);
         AttentionMerge<<<dim3(AttnHeads, 1, n), Head>>>(w, 0);
@@ -401,6 +401,29 @@ static void testPrefillAttention() {
     }
     std::cout << "Sparse attention relative L2 " << std::sqrt(error / power) << '\n';
     expect(power > 0 && error < 1.e-5 * power, "tensor sparse attention");
+
+#ifndef FASTNANO_SM7X
+    // Replay a partially filled bucket with two untouched rows. Compare
+    // every FP32 tile before merging, including both sides of Top.
+    Layer packed = l;
+    BF *scratch = b.make<BF>(capacity * 2 * Head);
+    check(cudaMemset(scratch, 0, capacity * 2 * Head * sizeof(BF)));
+    packed.kvStride = 2 * Head;
+    packed.kv = scratch + (capacity - 1) * packed.kvStride;
+    std::vector<float> parts(w.parts, w.parts + n * AttnHeads * Splits * (Head + 2));
+    check(cudaMemset(w.parts, 0xff, parts.size() * sizeof(float)));
+    CompactKV<<<capacity, 2 * Head / 8>>>(scratch, l, capacity, w.position, n);
+    PrefillAttention<true><<<dim3(Splits, 1, n), 256>>>(w, packed, 0);
+    check(cudaDeviceSynchronize());
+    expect(!std::memcmp(parts.data(), w.parts, parts.size() * sizeof(float)), "compact attention partials");
+    for (int i = 0; i < capacity; ++i) {
+        BF *row = packed.kv - i * packed.kvStride;
+        if (i < *w.position + n)
+            expect(!std::memcmp(row, l.kv - i * l.kvStride, 2 * Head * sizeof(BF)), "compact KV row");
+        else
+            for (int j = 0; j < 2 * Head; ++j) expect(float(row[j]) == 0.f, "compact KV causal bound");
+    }
+#endif
 
     // Reuse the selection plane without clearing it. Several rows reference
     // the same cold positions on either side of the top-k boundary.

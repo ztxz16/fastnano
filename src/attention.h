@@ -3,6 +3,8 @@
 
 namespace fastnano {
 
+constexpr int CompactMinRows = 512;
+
 // Flatten decode rows into one grid. A plan maps variable-length prefixes. Each
 // sequence still addresses its own causal position, index and KV rows.
 // A request keeps its own mapped KV, recent ring and deduplication plane.

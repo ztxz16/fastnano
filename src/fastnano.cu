@@ -2546,6 +2546,16 @@ public:
                 for (int rows : {1, 2, 3, 4, 8}) draftPrefill(rows, w.input);
             }
 #endif
+#ifndef FASTNANO_SM7X
+            // Short appends and cold prefixes skip the compact KV path.
+            // Bind both launches even if no full-chunk graph uses them.
+            if (chunk >= CompactMinRows && hot >= CompactMinRows) {
+                for (auto l : sequence().layers) if (!l.state) {
+                    sparseAttention(w, l, CompactMinRows, CompactMinRows, s, true);
+                    break;
+                }
+            }
+#endif
             // Bind peer attention and both index layouts, including the
             // path for a fully resident layer. The probe never reads KV.
             if (tp && !tp->nccl && chunk >= 512) {

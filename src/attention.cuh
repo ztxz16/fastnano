@@ -735,51 +735,72 @@ __global__ void AttentionTiles(Work batch, const __grid_constant__ Layer l, int 
     }
 }
 
+// Pack only initialized rows. Graph replays can start below the captured
+// position bound, so keep the reversed base fixed at the bucket limit.
+__global__ void CompactKV(BF *dst, const __grid_constant__ Layer src, int limit, const int *position, int rows) {
+    int row = blockIdx.x;
+    if (row >= limit || row >= *position + rows) return;
+    const BF *from = src.kv - size_t(row) * src.kvStride;
+    dst += (limit - 1 - row) * 2 * Head;
+    reinterpret_cast<Vec8 *>(dst)[threadIdx.x] = reinterpret_cast<const Vec8 *>(from)[threadIdx.x];
+}
+
 // One CTA owns all query heads of a 64-position tile. Reuse each K and
 // V vector across the 16 heads. QK uses the BF16 cache with FP32 MMA
 // accumulation. Split each FP32 softmax weight into two BF16 terms
 // for the V projection. Accumulate both terms and the denominator in FP32.
+template<bool Compact = false>
 __global__ void PrefillAttention(Work batch, Layer l, int first) {
 #if __CUDA_ARCH__ >= 800
     static_assert(AttnHeads == 16 && Tile == 64 && Head == 256);
+    // Each warp handles eight selected keys on the compact path.
+    // Use the same K sequence in each QK dot and the same 64-key softmax.
+    constexpr int Warps = Compact ? 8 : 4, Groups = Tile / (Warps * 8);
+    constexpr int Outputs = Head / (Warps * 8);
     int token = first + blockIdx.z, start = blockIdx.x * Tile;
     int n = *batch.position + token + 1, len = min(n - start, Tile);
     if (len <= 0) return;
     const Work w = batch.row(token);
     __shared__ float scores[AttnHeads][Tile + 4];
-    __shared__ BF values[Tile][Head + 8];
+    __shared__ BF values[Tile][Head + (Compact ? 0 : 8)];
+    // Spread adjacent eight-element vectors across the shared banks.
+    auto offset = [](int row, int col) {
+        if constexpr (Compact) return col ^ ((row & 1) * 32 + (row & 6) * 4);
+        return col;
+    };
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, r = lane / 4, sub = lane % 4;
-    const BF *kv[2];
+    const BF *kv[Groups];
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        int j = min(warp * 16 + 8 * i + r, len - 1) + start;
-        kv[i] = attentionRow(w, l, n, j);
+    for (int i = 0; i < Groups; ++i) {
+        int j = min(warp * (8 * Groups) + 8 * i + r, len - 1) + start;
+        if constexpr (Compact) kv[i] = l.kv - size_t(n <= Top ? j : w.indices[j]) * (2 * Head);
+        else kv[i] = attentionRow(w, l, n, j);
     }
-    float acc[2][4] = {};
+    float acc[Groups][4] = {};
     #pragma unroll
     for (int k = sub * 8; k < Head; k += 32) {
         uint4 q0 = *reinterpret_cast<const uint4 *>(w.projected + r * Head + k);
         uint4 q1 = *reinterpret_cast<const uint4 *>(w.projected + (r + 8) * Head + k);
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < Groups; ++i) {
             uint4 x = *reinterpret_cast<const uint4 *>(kv[i] + k);
-            *reinterpret_cast<uint4 *>(values[warp * 16 + i * 8 + r] + k) =
+            *reinterpret_cast<uint4 *>(values[warp * (8 * Groups) + i * 8 + r] + offset(r, k)) =
                 *reinterpret_cast<const uint4 *>(kv[i] + Head + k);
             mma16x8(acc[i], make_uint2(q0.x, q0.y), make_uint2(q1.x, q1.y), x.x, x.y);
             mma16x8(acc[i], make_uint2(q0.z, q0.w), make_uint2(q1.z, q1.w), x.z, x.w);
         }
     }
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < Groups; ++i) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            int col = warp * 16 + i * 8 + sub * 2 + j % 2;
+            int col = warp * (8 * Groups) + i * 8 + sub * 2 + j % 2;
             scores[r + (j / 2) * 8][col] = col < len ? acc[i][j] * (1.f / 16.f) : -CUDART_INF_F;
         }
     }
     __syncthreads();
     #pragma unroll
-    for (int h = warp; h < AttnHeads; h += 4) {
+    for (int h = warp; h < AttnHeads; h += Warps) {
         float a = scores[h][lane], b = scores[h][lane + 32];
         float m = warpMax(fmaxf(a, b));
         float p = __expf(a - m), q = __expf(b - m);
@@ -793,8 +814,8 @@ __global__ void PrefillAttention(Work batch, Layer l, int first) {
         }
     }
     __syncthreads();
-    // Each warp owns 64 output channels for all 16 heads.
-    float sum[8][4] = {};
+    // Each warp owns a strip of output channels for all 16 heads.
+    float sum[Outputs][4] = {};
     #pragma unroll
     for (int j = 0; j < Tile; j += 16) {
         uint2 a[2], b[2];
@@ -812,9 +833,9 @@ __global__ void PrefillAttention(Work batch, Layer l, int first) {
             }
         }
         #pragma unroll
-        for (int i = 0; i < 8; i += 2) {
-            unsigned ptr = __cvta_generic_to_shared(values[j + lane % 16] +
-                                                   warp * 64 + i * 8 + (lane / 16) * 8);
+        for (int i = 0; i < Outputs; i += 2) {
+            int col = warp * (8 * Outputs) + i * 8 + (lane / 16) * 8;
+            unsigned ptr = __cvta_generic_to_shared(values[j + lane % 16] + offset(lane, col));
             uint4 v;
             asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(ptr) : "memory");
@@ -826,11 +847,11 @@ __global__ void PrefillAttention(Work batch, Layer l, int first) {
         }
     }
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < Outputs; ++i) {
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             float *dst = w.parts + ((r + h * 8) * Splits + blockIdx.x) * (Head + 2);
-            *reinterpret_cast<float2 *>(dst + warp * 64 + i * 8 + sub * 2) =
+            *reinterpret_cast<float2 *>(dst + warp * (8 * Outputs) + i * 8 + sub * 2) =
                 make_float2(sum[i][h * 2], sum[i][h * 2 + 1]);
         }
     }

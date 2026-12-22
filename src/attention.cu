@@ -13,11 +13,13 @@ void bindStaging(Work w, Layer l, int hot, cudaStream_t s) {
     ResolveSelected<<<1, 256, 0, s>>>(w.indices, 1, hot, Top, nullptr);
 }
 
-inline void prefillAttentionTile(Work w, Layer l, int start, int rows, cudaStream_t s) {
+inline void prefillAttentionTile(Work w, Layer l, int start, int rows, cudaStream_t s,
+                                 bool compact = false) {
 #ifdef FASTNANO_SM7X
     SharedAttention<8><<<dim3(Splits, AttnHeads / 8, rows), SharedThreads, 0, s>>>(w, l, start);
 #else
-    PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, l, start);
+    if (compact) PrefillAttention<true><<<dim3(Splits, 1, rows), 256, 0, s>>>(w, l, start);
+    else PrefillAttention<false><<<dim3(Splits, 1, rows), 128, 0, s>>>(w, l, start);
 #endif
 }
 
@@ -172,7 +174,23 @@ void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bo
     // for a short append. Packed and interleaved spans own only n rows.
     auto scratchBase = w.expertUp + reserved * Selected * ExpertDim;
     int rows = workspaceRows ? workspaceRows - reserved : n;
-    int scratch = rows * Selected * ExpertDim * int(sizeof(BF)) / int(sizeof(unsigned));
+    constexpr int wordsPerRow = Selected * ExpertDim * sizeof(BF) / sizeof(unsigned);
+    int scratch = rows * wordsPerRow;
+    // A strided hot cache is expensive to gather for every query. Pack
+    // once into the idle end of the expert buffer and leave the front
+    // available to index scores. The original cache stays authoritative.
+    bool compact = false;
+#ifndef FASTNANO_SM7X
+    if (prefill && !tp && n >= CompactMinRows && maxPosition <= l.hot &&
+        maxPosition <= scratch / rowWords) {
+        scratch -= maxPosition * rowWords;
+        BF *packed = scratchBase + size_t(scratch) * (sizeof(unsigned) / sizeof(BF));
+        CompactKV<<<maxPosition, 2 * Head / 8, 0, s>>>(packed, l, maxPosition, w.position, n);
+        l.kv = packed + size_t(maxPosition - 1) * 2 * Head;
+        l.kvStride = 2 * Head;
+        compact = true;
+    }
+#endif
     if (stage && prefill) {
         int cold = maxPosition - l.hot;
         bool rolling = (workspaceRows || tp) && maxPosition - n >= Top &&
@@ -268,7 +286,7 @@ void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bo
         for (int i = 0; i < count; i += step) {
             int rows = std::min(step, count - i);
             if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, shared, lanes);
-            if (prefill) prefillAttentionTile(w, rowsLayer, start + i, rows, s);
+            if (prefill) prefillAttentionTile(w, rowsLayer, start + i, rows, s, compact);
             else if (lanes.width && rows >= 4)
                 SharedAttention<4><<<dim3(Splits, AttnHeads / 4, rows), SharedThreads, 0, s>>>(w, l, start + i, lanes, shared);
             else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i, lanes, shared);
