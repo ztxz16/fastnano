@@ -1,4 +1,5 @@
 #include "fastnano.h"
+#include "adaptive_draft.h"
 #include <cinttypes>
 #include <cstdio>
 #include <vector>
@@ -214,7 +215,68 @@ static void checkPrefill(Engine *m,const int *ids,bool prefix,bool mtp) {
     }
     puts("PASS packed prefill and lane isolation");
 }
+static void checkBatchDraft() {
+    const float weak[]={.1f,.2f,.3f,.1f};
+    BatchDraft small(4);
+    expect(!small.extend(0,weak) && small.width==1 && small.lengths[2]==1 &&
+           !small.lengths[0] && !small.lengths[1] && !small.lengths[3],"weak draft fallback");
+    const float first[]={.99f,.1f,.91f,.92f};
+    const float next[]={.7f,1.f,.99f,.99f};
+    BatchDraft mixed(4);
+    expect(mixed.extend(0,first) && !mixed.extend(1,next),"bounded second draft");
+    expect(mixed.width==2 && mixed.lengths[0]==1 && mixed.lengths[1]==0 &&
+           mixed.lengths[2]==1 && mixed.lengths[3]==2,"prefix score and row budget");
+    const float tied[]={.9f,.8f,.95f,.9f,.75f,.9f};
+    BatchDraft wide(6);
+    expect(!wide.extend(0,tied) && wide.width==1 && wide.lengths[0] && wide.lengths[2] &&
+           wide.lengths[3] && !wide.lengths[1] && !wide.lengths[4] && !wide.lengths[5],"stable draft ties");
+}
+
+static void checkWideDecode(Engine *m,const int *prompt) {
+    if(decodeWidth(m)<MaxDecodeBatch) return;
+    constexpr int limit=32;
+    int ids[MaxDecodeBatch], pos[MaxDecodeBatch]{}, expected[MaxDecodeBatch][limit]{};
+    Sampling top[MaxDecodeBatch]{};
+    for(int j=0;j<MaxDecodeBatch;++j) ids[j]=j;
+    for(int id:ids) {
+        // Cross the sparse attention threshold at different steps.
+        const int length=id%2 ? 2040+id : 95+id;
+        step(m,id,prompt+id,length,true);
+        for(int &token:expected[id]) token=step(m,id);
+        release(m,id);
+        if(id%2) top[id]={.8f,1,1.f};
+    }
+    for(int id:ids) step(m,id,prompt+id,id%2 ? 2040+id : 95+id,true);
+    int lanes[]={0,2,3,4,5,6,7}, out[32], counts[8];
+    auto check=[&](int id,int token) {
+        expect(pos[id]<limit && token==expected[id][pos[id]++],"wide decode differs from serial greedy");
+    };
+    for(int rep=0;rep<2;++rep) {
+        int width=rep?MaxDecodeBatch:11;
+        batch(m,width,ids+MaxDecodeBatch-width,out,top+MaxDecodeBatch-width);
+        for(int j=0;j<width;++j) check(MaxDecodeBatch-width+j,out[j]);
+        for(int n:{7,6,5,4,3,2}) {
+            auto before=draftStats(m);
+            int width=speculate(m,n,lanes,3,-1,out,counts);
+            auto after=draftStats(m);
+            expect(width<=(n>6?0:n>4?1:2) && after.batches[n-1][width]==before.batches[n-1][width]+1,
+                   "wide decode shape");
+            expect(after.drafted-before.drafted<=unsigned((n>4?9:8)-n),"wide verification budget");
+            for(int j=0;j<n;++j) {
+                expect(counts[j]>=1 && counts[j]<=width+1,"wide verification length");
+                for(int i=0;i<counts[j];++i) check(lanes[j],out[j*(width+1)+i]);
+            }
+        }
+    }
+    for(int id:ids) {
+        check(id,step(m,id));
+        release(m,id);
+    }
+    puts("PASS wide decode, partial verification and serial continuation");
+}
+
 int main(int argc,char **argv) try {
+    checkBatchDraft();
     setvbuf(stdout,nullptr,_IONBF,0);
     if(argc<3) return 2;
     Config c{};
@@ -224,7 +286,7 @@ int main(int argc,char **argv) try {
     c.mtp=3;
     auto is=[&](const char *x){return strcmp(argv[2],x)==0;};
     if(is("packed")) c.prefix=false;
-    if(is("many")) c.batch=7;
+    if(is("many")) c.batch=MaxDecodeBatch;
     if(is("pipe")) { c.pipeline=1; c.mtp=0; }
     const bool nccl=is("nccl") || is("tp-elastic") || is("tp-elastic-small");
     const bool p2p=is("p2p-elastic") || is("p2p-elastic-small") || is("tp-short");
@@ -446,6 +508,7 @@ int main(int argc,char **argv) try {
         speculate(m,4,late,3,-1,out,sizes,cfg);
         for(int id:late) release(m,id);
         puts("PASS non-contiguous lanes outside captured graphs");
+        checkWideDecode(m,prompt.data());
     }
     if(is("plain")) {
         for(int len:{1,2,3,4,7,9,17,33,39,63,64,65,129,313,1026,1629,2049,3110,4096}) {

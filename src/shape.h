@@ -6,6 +6,7 @@
 namespace fastnano {
 inline constexpr std::string_view Pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 constexpr int Vocab = 262144;
+constexpr int DraftCommon = 49152;
 constexpr int Hidden = 3072, Streams = 3;
 constexpr int Heads = 24, K = 128, V = 64, Steps = 3;
 constexpr int Q = Heads * K, Keys = Steps * Q, Values = Steps * Heads * V;

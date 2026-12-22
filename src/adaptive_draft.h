@@ -1,11 +1,53 @@
 #pragma once
+#include "fastnano.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 
-
 namespace fastnano {
+
+// Adaptive greedy verification shares a small target pass across requests.
+// Keep a prefix per lane. Additional rows get more expensive as the batch
+// grows, so rank by the probability of reaching the end of that prefix.
+class BatchDraft {
+public:
+    static constexpr int MaxLanes = 6;
+    // Above four lanes only one extra row per request can be verified.
+    static constexpr int pitch(int batch, int depth) { return batch > MaxUniformDraftBatch ? 1 : depth; }
+    static constexpr int maxRows(int batch) { return batch > MaxUniformDraftBatch ? 9 : 8; }
+    static constexpr int maxDepth(int batch) { return batch > MaxUniformDraftBatch ? 1 : 2; }
+private:
+    int lanes, remaining;
+    float probability[MaxLanes] = {1, 1, 1, 1, 1, 1};
+public:
+    int lengths[MaxLanes]{};
+    int width = 0;
+
+    explicit BatchDraft(int batch) : lanes(batch), remaining(maxRows(batch) - batch) {}
+
+    bool extend(int step, const float *peaks) {
+        const float cutoff = lanes > MaxUniformDraftBatch ? 0.60f : (step ? 0.50f : 0.45f) + (lanes - 3) * 0.09f;
+        for (int i = 0; i < lanes; ++i) probability[i] *= peaks[i];
+
+        float best = 0;
+        while (remaining > 0) {
+            int lane = -1;
+            for (int i = 0; i < lanes; ++i) {
+                if (lengths[i] != step) continue;
+                if (lane < 0 || probability[i] > probability[lane]) lane = i;
+            }
+            // Keep the strongest first proposal even if all peaks are low.
+            if (lane < 0 || (width && probability[lane] < cutoff)) break;
+            best = std::max(best, probability[lane]);
+            ++lengths[lane];
+            --remaining;
+            width = step + 1;
+        }
+        // A second full draft pass pays off only for confident small batches.
+        return step + 1 < maxDepth(lanes) && remaining > 0 && best >= 0.90f;
+    }
+};
 
 // One owner per execution shape (model, draft algorithm and live batch size).
 // The caller supplies wall times in milliseconds. No device or sampler state

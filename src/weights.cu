@@ -186,20 +186,58 @@ BF *Checkpoint::finish() {
     return embedding;
 }
 
+// These coefficients are constant for the entire session. Use the same
+// device sigmoid, BF16 rounding and fused discount as the residual kernel.
+static __global__ void ComputeGains(Connection c, Gains *out) {
+    int i = threadIdx.x;
+    if (c.read) out->read[i] = rounded(sigmoid(float(c.read[i])));
+    if (c.write) {
+        out->keep[i] = fmaf(-.1f, sigmoid(-float(c.retain[i])), 1.f);
+        out->write[i] = 2.f * sigmoid(float(c.write[i]));
+    }
+}
+
+void Checkpoint::prepareConnections(Connection &first, std::vector<Layer> &layers, Connection &last) {
+    std::vector<Connection *> connections{&first, &last};
+    for (auto &l : layers) {
+        connections.push_back(&l.mixer);
+        connections.push_back(&l.shortcut);
+        connections.push_back(&l.ffn);
+    }
+    Storage scratch;
+    const size_t bytes = connections.size() * sizeof(Gains);
+    auto *out = scratch.make<Gains>(connections.size());
+    check(cudaMemset(out, 0, bytes));
+    for (size_t i = 0; i < connections.size(); ++i)
+        ComputeGains<<<1, Streams>>>(*connections[i], out + i);
+    check(cudaGetLastError());
+    std::vector<Gains> gains(connections.size());
+    check(cudaMemcpy(gains.data(), out, bytes, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < connections.size(); ++i) connections[i]->gains = gains[i];
+}
+
+// Only the checkpoint's already rounded MXFP8 matrices are eligible.
+// Compare every reconstructed bit before making a packed plane visible.
+static unsigned char *packExact(Storage &owner, BF *src, int rows, int cols, int *bad) {
+    const size_t bytes = packedBytes(rows, cols);
+    auto *dst = owner.make<unsigned char>(bytes);
+    check(cudaMemset(bad, 0, sizeof(int)));
+    int blocks = rows * cols / (8 * 256);
+    PackDense<<<blocks, 256>>>(src, dst, rows, cols);
+    ExpandDense<true><<<blocks, 256>>>(dst, src, rows, cols, 0, rows, bad);
+    check(cudaGetLastError());
+    int failed;
+    check(cudaMemcpy(&failed, bad, sizeof(int), cudaMemcpyDeviceToHost));
+    if (failed) owner.release(dst, bytes);
+    return dst;
+}
+
 void Checkpoint::compactRank(std::vector<Layer> &layers, Storage &owner, bool remote, bool projects) {
     Storage scratch;
     int *bad = scratch.make<int>(1);
     auto pack = [&](BF *&src, unsigned char *&dst, int rows, int cols) {
-        const size_t bytes = packedBytes(rows, cols);
-        dst = owner.make<unsigned char>(bytes);
-        check(cudaMemset(bad, 0, sizeof(int)));
-        int blocks = rows * cols / (8 * 256);
-        PackDense<<<blocks, 256>>>(src, dst, rows, cols);
-        ExpandDense<true><<<blocks, 256>>>(dst, src, rows, cols, 0, rows, bad);
-        int failed;
-        check(cudaMemcpy(&failed, bad, sizeof(int), cudaMemcpyDeviceToHost));
-        if (failed) owner.release(dst, bytes);
-        else owner.release(src, size_t(rows) * cols);
+        dst = packExact(owner, src, rows, cols, bad);
+        if (dst) owner.release(src, size_t(rows) * cols);
     };
     for (auto &l : layers) {
         if (l.state && projects) {
@@ -215,6 +253,35 @@ void Checkpoint::compactRank(std::vector<Layer> &layers, Storage &owner, bool re
         int parts = densePeer ? 2 : 1;
         pack(up, remote ? l.peerUp8 : l.up8, d / parts, Hidden);
         pack(remote ? l.peerDown : l.down, remote ? l.peerDown8 : l.down8, Hidden / parts, d);
+    }
+}
+
+// Use a single lossless layout for prefill, decode and verification.
+// The full-residency Lt path can consume the packed weights directly.
+void Checkpoint::compactDense(std::vector<Layer> &layers) {
+    compactRank(layers, gpu, false, false);
+    Storage scratch;
+    int *bad = scratch.make<int>(1);
+    for (auto &l : layers) if (!l.state) {
+        l.out8 = packExact(gpu, l.output, Hidden, Queries, bad);
+        if (l.out8) gpu.release(l.output, Hidden * Queries);
+    }
+}
+
+void Checkpoint::prepareDecode(std::vector<Layer> &layers, BF *&projectScratch, bool compactFFN, int batch) {
+    size_t free, total;
+    check(cudaMemGetInfo(&free, &total));
+    constexpr size_t matrix = size_t(GDP) * Hidden;
+    if (free < (512ull << 20) + 2 * matrix * sizeof(BF)) return;
+    if (compactFFN) compactRank(layers, gpu, false, false);
+    // Wide decode and prefill both prefer the original BF16 projection.
+    if (batch >= 12) return;
+    for (auto &l : layers) if (l.state) {
+        l.packedProject = packRows(gpu, l.project, GDP);
+        if (l.packedProject.data) {
+            gpu.release(l.project, matrix);
+            if (!projectScratch) projectScratch = gpu.make<BF>(matrix);
+        }
     }
 }
 

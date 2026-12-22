@@ -268,7 +268,7 @@ struct Service {
         scratch.reset(new char[16*MiB]);
         temp.init(2*MiB);escaped.init(2*MiB);
         for(int i=0;i<o.config.batch;++i) clients[i].init(i,o.config);
-        width=std::min(4,int(stats(model).baseSlots)/(Selected*(o.config.mtp?2:1)));
+        width=std::min(decodeWidth(model),int(stats(model).baseSlots)/(Selected*(o.config.mtp?2:1)));
     }
     ~Service() {if(listener>=0) ::close(listener);for(auto &c:clients) if(c.fd>=0) ::close(c.fd);}
     void listenOn() {
@@ -712,9 +712,16 @@ struct Service {
             }
             Batch b;
             int used=0;
-            for(int i=0;i<int(clients.size()) && b.count<width;++i) {
+            const int uniform=std::min(width,MaxUniformDraftBatch);
+            int limit=opt.config.mtp && opt.draft>=0 ? uniform : width;
+            for(int i=0;i<int(clients.size()) && b.count<limit;++i) {
                 auto &c=clients[(round+i)%clients.size()];
                 if(c.phase!=Phase::Generate || c.output.n) continue;
+                // Sampled MTP keeps its uniform four-lane verification path.
+                if(opt.config.mtp && c.sample.temperature>0) {
+                    if(b.count>=uniform) break;
+                    limit=uniform;
+                }
                 b.push(c.lane,c.limit-c.generated,c.sample);used=i+1;
             }
             if(!b.count) continue;

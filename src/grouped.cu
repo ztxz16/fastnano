@@ -22,7 +22,9 @@ void runExperts(Work w, Layer l, int jobs, cudaStream_t s, const Expert *stage, 
 #if FASTNANO_SM7X == 75
     if (w.corrections) IndexTiny<<<jobs, 256, 0, s>>>(w, keepInexact);
 #endif
-    TensorExpert<false><<<dim3(Latent / TensorColumns, jobs), 128, 0, s>>>(w, l, stage);
+    dim3 grid(Latent / (l.pairDown ? PairColumns : TensorColumns), jobs);
+    if (l.pairDown) TensorExpert<false, true><<<grid, 128, 0, s>>>(w, l, stage);
+    else TensorExpert<false><<<grid, 128, 0, s>>>(w, l, stage);
 }
 
 } // namespace fastnano

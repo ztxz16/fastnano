@@ -3,7 +3,7 @@
 
 namespace fastnano {
 
-// Flatten equal-width Decode/verification rows into one grid. Each
+// Flatten decode rows into one grid. A plan maps variable-length prefixes. Each
 // sequence still addresses its own causal position, index and KV rows.
 // A request keeps its own mapped KV, recent ring and deduplication plane.
 struct AttentionBatch {
@@ -12,15 +12,20 @@ struct AttentionBatch {
         BF *index, *kv;
         BF *cold = nullptr;
         RecentKV recent{};
-    } spans[4];
+    } spans[MaxDecodeBatch];
     int width;
+    const VerifyPlan *plan;
 
     __device__ int position(const Work &w, int token) const {
         if (!width) return *w.position + token;
+        if (plan) {
+            int lane = plan->owner[token];
+            return *spans[lane].position + token - plan->offsets[lane];
+        }
         return *spans[token / width].position + token % width;
     }
 
-    __device__ int plane(int token) const { return width ? token / width : 0; }
+    __device__ int plane(int token) const { return plan ? plan->owner[token] : width ? token / width : 0; }
 };
 
 constexpr int ParallelSelectionMin = 16384;

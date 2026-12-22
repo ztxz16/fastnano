@@ -7,6 +7,15 @@
 
 namespace fastnano {
 
+// W2 weights and scales share a 256-output strip and row permutation.
+__device__ inline int downOffset(int k, int row) {
+    return row / 256 * (256 * ExpertDim / 2) + k * 128 + row % 256 / 2;
+}
+
+__device__ inline int downScaleOffset(int k, int row) {
+    return row / 256 * (256 * ExpertDim / 32) + k / 32 * 256 + row % 256;
+}
+
 __device__ inline BF clampRelu2(float x) {
     float y = 16.f * tanhf(fmaxf(0.f, rounded(x)) * (1.f / 16.f));
     return BF(y * y);
@@ -18,6 +27,15 @@ __device__ inline float e2m1(unsigned x) {
     int v = x & 7;
     int twice = v < 4 ? v : (2 + (v & 1)) << ((v >> 1) - 1);
     return (x & 8) ? -.5f * twice : .5f * twice;
+}
+
+__device__ __forceinline__ float2 expertPair(unsigned q) {
+#if CUDART_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    __half2 pair = __nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1);
+    return __half22float2(pair);
+#else
+    return make_float2(e2m1(q), e2m1(q >> 4));
+#endif
 }
 
 __device__ __forceinline__ int packedCol(int k) {
@@ -43,12 +61,14 @@ __device__ inline Vec8 unpackDown(const BF *src, int i, const short *fix) {
 
 // Pass the per-row inputs and accumulators by reference. Flattening even
 // the one-row case changes register allocation in the SM75 grouped W2 path.
-template <int Dim, int Rows, bool Swizzled = false>
+template <int Dim, int Rows, bool Swizzled = false, bool Unroll = false>
 __device__ inline void expertRows(const unsigned char *weight, const unsigned char *scale,
                                   const BF *const (&input)[Rows], int row, float (&sum)[Rows],
                                   const short *fix = nullptr) {
     int lane = threadIdx.x & 31;
-    #pragma unroll 2
+    // Short verification batches can issue more independent FP4 loads.
+    // Keep the per-lane FMA order and the warp reduction unchanged.
+    #pragma unroll (Unroll ? Dim / 256 : 2)
     for (int i = lane * 8; i < Dim; i += 256) {
         unsigned packed = *reinterpret_cast<const unsigned *>(weight + (row * Dim + i) / 2);
         float factor = __uint_as_float(unsigned(scale[(row * Dim + i) / 32]) << 23);

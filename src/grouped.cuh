@@ -31,32 +31,27 @@ __device__ inline uint2 unpack4(unsigned q, unsigned scale) {
 #endif
 }
 
-// A warp reuses 32 tokens across two 16-column fragments. Each lane
-// reads a complete 32-value E8M0 group once, in checkpoint order.
-constexpr int Fragments = 2;
+// Four warps per block. The column-packed W2 path computes four
+// 16-column fragments per warp, the checkpoint path computes two.
+constexpr int PairColumns = 256;
 #if FASTNANO_SM7X == 70
 constexpr int TensorColumns = 4;
 #elif FASTNANO_SM7X == 75
 constexpr int TensorColumns = 64;
 #else
-constexpr int TensorColumns = 4 * 16 * Fragments;
+constexpr int TensorColumns = 4 * 16 * 2;
 #endif
 static_assert(ExpertDim % TensorColumns == 0 && Latent % TensorColumns == 0);
 
-template<bool Up, int TileRows>
+template<bool Up, int TileRows, bool Pairs = false>
 __device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job &job) {
     const int *order = w.order + job.first;
     const auto *weights = Up ? rec.w1 : rec.w2;
     const auto *scales = Up ? rec.s1 : rec.s2;
     constexpr int D = Up ? Latent : ExpertDim, Blocks = TileRows / 8;
     int lane = threadIdx.x % 32, r = lane / 4, sub = lane % 4;
+    constexpr int Fragments = Pairs ? 4 : 2;
     int first = rowId() * 16 * Fragments + r;
-    int slots[2 * Blocks];
-    #pragma unroll
-    for (int i = 0; i < 2 * Blocks; ++i) {
-        int t = 8 * (i / 2) + 2 * sub + i % 2;
-        slots[i] = order[t < job.count ? t : 0];
-    }
     const BF *input[Blocks];
     float acc[Fragments][Blocks][4] = {};
     #pragma unroll
@@ -72,14 +67,24 @@ __device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job 
     #endif
     for (int base = sub * 32; base < D; base += 128) {
         uint4 weightsLo[Fragments], weightsHi[Fragments];
-        unsigned scalesLo[Fragments], scalesHi[Fragments];
-        #pragma unroll
-        for (int col = 0; col < Fragments; ++col) {
-            int row = first + col * 16;
-            weightsLo[col] = *reinterpret_cast<const uint4 *>(weights + (row * D + base) / 2);
-            weightsHi[col] = *reinterpret_cast<const uint4 *>(weights + ((row + 8) * D + base) / 2);
-            scalesLo[col] = unsigned(scales[(row * D + base) / 32]);
-            scalesHi[col] = unsigned(scales[((row + 8) * D + base) / 32]);
+        unsigned scalesLo[Fragments], scalesHi[Fragments], data[32];
+        uint2 pairScale;
+        if constexpr (Pairs) {
+            static_assert(!Up && Fragments == 4 && PairColumns == 4 * 16 * Fragments);
+            int row = (first & ~63) + r * 8;
+            pairScale = *reinterpret_cast<const uint2 *>(scales + downScaleOffset(base, row));
+            #pragma unroll
+            for (int j = 0; j < 32; ++j)
+                data[j] = *reinterpret_cast<const unsigned *>(weights + downOffset(base + j, row));
+        } else {
+            #pragma unroll
+            for (int col = 0; col < Fragments; ++col) {
+                int row = first + col * 16;
+                weightsLo[col] = *reinterpret_cast<const uint4 *>(weights + (row * D + base) / 2);
+                weightsHi[col] = *reinterpret_cast<const uint4 *>(weights + ((row + 8) * D + base) / 2);
+                scalesLo[col] = unsigned(scales[(row * D + base) / 32]);
+                scalesHi[col] = unsigned(scales[((row + 8) * D + base) / 32]);
+            }
         }
         #pragma unroll
         for (int part = 0; part < 4; ++part) {
@@ -89,18 +94,41 @@ __device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job 
             for (int t = 0; t < Blocks; ++t) x[t] = *reinterpret_cast<const uint4 *>(input[t] + k);
             #pragma unroll
             for (int col = 0; col < Fragments; ++col) {
-                unsigned lo = reinterpret_cast<const unsigned *>(&weightsLo[col])[part];
-                unsigned hi = reinterpret_cast<const unsigned *>(&weightsHi[col])[part];
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    uint2 a = unpack4(lo >> (j * 16), scalesLo[col]);
-                    uint2 b = unpack4(hi >> (j * 16), scalesHi[col]);
+                    uint2 a, b;
+                    if constexpr (Pairs) {
+                        // Four columns each contribute one nibble per output.
+                        // Transpose their low and high halves in parallel.
+                        int i = part * 8 + j * 4;
+                        constexpr unsigned mask = 0x0f0f0f0f;
+                        unsigned x0 = data[i], x1 = data[i + 1], y0 = data[i + 2], y1 = data[i + 3];
+                        unsigned u = col % 2 ? ((x0 >> 4) & mask) | (x1 & ~mask) : (x0 & mask) | ((x1 & mask) << 4);
+                        unsigned v = col % 2 ? ((y0 >> 4) & mask) | (y1 & ~mask) : (y0 & mask) | ((y1 & mask) << 4);
+                        unsigned q = __byte_perm(u, v, col < 2 ? 0x5140 : 0x7362);
+                        unsigned e = (col < 2 ? pairScale.x : pairScale.y) >> (8 * (col % 2));
+                        a = unpack4(q, e & 255);
+                        b = unpack4(q >> 16, (e >> 16) & 255);
+                    } else {
+                        unsigned lo = reinterpret_cast<const unsigned *>(&weightsLo[col])[part];
+                        unsigned hi = reinterpret_cast<const unsigned *>(&weightsHi[col])[part];
+                        a = unpack4(lo >> (j * 16), scalesLo[col]);
+                        b = unpack4(hi >> (j * 16), scalesHi[col]);
+                    }
                     #pragma unroll
                     for (int t = 0; t < Blocks; ++t)
                         mma16x8(acc[col][t], a, b, j ? x[t].z : x[t].x, j ? x[t].w : x[t].y);
                 }
             }
         }
+    }
+    // The output permutation is independent of the input gather. Load
+    // it here so its indices do not stay live across the MMA loop.
+    int slots[2 * Blocks];
+    #pragma unroll
+    for (int i = 0; i < 2 * Blocks; ++i) {
+        int t = 8 * (i / 2) + 2 * sub + i % 2;
+        slots[i] = order[t < job.count ? t : 0];
     }
     #pragma unroll
     for (int c = 0; c < Fragments; ++c) {
@@ -434,7 +462,7 @@ __device__ __forceinline__ void expertTile75(Work w, const Expert &rec, const Jo
 #endif
 #endif
 
-template<bool Up>
+template<bool Up, bool Pairs = false>
 __global__ void TensorExpert(Work w, Layer l, const Expert *stage = nullptr) {
     if (blockIdx.y >= *w.numJobs) return;
     const auto &job = w.jobs[blockIdx.y];
@@ -466,9 +494,9 @@ __global__ void TensorExpert(Work w, Layer l, const Expert *stage = nullptr) {
     }
 #elif __CUDA_ARCH__ >= 800
     if (job.count <= 16)
-        tensorTile<Up, 16>(w, rec, job);
+        tensorTile<Up, 16, Pairs>(w, rec, job);
     else
-        tensorTile<Up, TensorGroup>(w, rec, job);
+        tensorTile<Up, TensorGroup, Pairs>(w, rec, job);
 #elif __CUDA_ARCH__ == 750
     if (w.corrections) expertTile75<Up, true>(w, rec, job);
     else expertTile75<Up, false>(w, rec, job);

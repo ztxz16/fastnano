@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shape.h"
+#include "fastnano.h"
 #include <math_constants.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -9,8 +10,13 @@
 namespace fastnano {
 
 using BF = __nv_bfloat16;
+struct Gains {
+    float read[Streams], write[Streams], keep[Streams];
+};
+
 struct Connection {
     BF *read = nullptr, *norm = nullptr, *write = nullptr, *retain = nullptr;
+    Gains gains{};
 };
 
 // Interleave complete experts in the original slot namespace. Only the
@@ -63,10 +69,17 @@ struct PackedRows {
 
 using VocabHead = PackedRows;
 
+struct VerifyPlan {
+    int offsets[MaxDecodeBatch + 1];
+    int owner[MaxDecodeBatch];
+    __host__ __device__ int size(int lane) const { return offsets[lane + 1] - offsets[lane]; }
+};
+
 struct Layer {
     PackedRows packedProject{}, packedKeys{};
     RecentKV recent{};
     bool draft = false;
+    bool pairDown = false; // W2 bytes grouped across output rows for zero skipping.
     unsigned char *out8 = nullptr, *up8 = nullptr, *down8 = nullptr;
     unsigned char *peerUp8 = nullptr, *peerDown8 = nullptr;
     Connection mixer, shortcut, ffn;
@@ -230,35 +243,56 @@ __device__ inline float dot(const BF *weight, const BF *input) {
 
 __device__ inline int rowId() { return (blockIdx.x * blockDim.x + threadIdx.x) >> 5; }
 
+// Monotone unsigned keys let warp reductions and atomicMax compare
+// negative and positive scores. In particular, both zeros must tie.
+__device__ inline unsigned orderedScore(float x) {
+    unsigned bits = x == 0.f ? 0 : __float_as_uint(x);
+    return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+}
+
+__device__ inline unsigned warpMaxKey(unsigned x) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffff, x);
+#else
+    for (int d = 16; d; d >>= 1) x = max(x, __shfl_xor_sync(0xffffffff, x, d));
+    return x;
+#endif
+}
+
 // Dedicated CTA of the recurrent/cache launch. Sort by corrected probability,
 // then normalize the *uncorrected* probabilities of the ten winners.
 __device__ inline void route(Work w, const float *bias) {
-    __shared__ int bestId[32];
-    __shared__ float bestScore[32];
+    constexpr int Warps = Experts / 32;
+    __shared__ int bestId[2][Warps];
+    __shared__ unsigned bestScore[2][Warps];
+    __shared__ float selected[Selected];
     int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     float prob = sigmoid(w.router[t]);
-    float key = prob + bias[t];
-    if (!isfinite(key)) key = -CUDART_INF_F;
+    float score = prob + bias[t];
+    unsigned key = isfinite(score) ? orderedScore(score) : 0;
     for (int n = 0; n < Selected; ++n) {
-        float maxKey = warpMax(key);
+        // Alternate buffers so another warp can start the next round
+        // while this one is still reading the current winner.
+        int slot = n & 1;
+        unsigned maxKey = warpMaxKey(key);
         int id = __ffs(__ballot_sync(0xffffffff, key == maxKey)) - 1;
         if (!lane) {
-            bestId[warp] = 32 * warp + id;
-            bestScore[warp] = maxKey;
+            bestId[slot][warp] = 32 * warp + id;
+            bestScore[slot][warp] = maxKey;
         }
         __syncthreads();
-        float candidate = lane < Experts / 32 ? bestScore[lane] : -CUDART_INF_F;
-        float top = warpMax(candidate);
-        int winner = bestId[__ffs(__ballot_sync(0xffffffff, candidate == top)) - 1];
+        unsigned candidate = lane < Warps ? bestScore[slot][lane] : 0;
+        unsigned top = warpMaxKey(candidate);
+        int winner = bestId[slot][__ffs(__ballot_sync(0xffffffff, candidate == top)) - 1];
         if (winner == t) {
             w.routes[n] = t;
-            w.weights[n] = prob;
-            key = -CUDART_INF_F;
+            selected[n] = prob;
+            key = 0;
         }
-        __syncthreads();
     }
+    __syncthreads();
     if (!warp) {
-        float p = lane < Selected ? w.weights[lane] : 0.f;
+        float p = lane < Selected ? selected[lane] : 0.f;
         float total = warpSum(p);
         if (lane < Selected) w.weights[lane] = total > 0.f ? p * (3.16f / total) : 0.f;
     }

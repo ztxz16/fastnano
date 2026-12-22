@@ -1,7 +1,8 @@
 #pragma once
 
 #include "dot.cuh"
-#include "kernels.cuh"
+#include "selection.cuh"
+#include <type_traits>
 
 namespace fastnano {
 
@@ -17,6 +18,124 @@ __device__ inline void denseDot(const BF *matrix, const unsigned char *packed, i
         dotRows<N, Dim, Activate, true>(nullptr, input, stride, out + row, pitch, packed, row, rows);
     else
         dotRows<N, Dim, Activate>(matrix + row * Dim, input, stride, out + row, pitch);
+}
+
+constexpr int PairedBatch = 8;
+
+// Reduce one token per pair of lanes. At each stage keep the lower or upper
+// half of the token sums and exchange the other half with the XOR partner.
+// All outputs follow the same 16, 8, 4, 2, 1 addition tree as warpSum.
+template<int N>
+__device__ __forceinline__ float scatterSum(float (&sum)[N]) {
+    static_assert(N >= 8 && N <= 16);
+    int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int d = 16; d > 1; d >>= 1) {
+        #pragma unroll
+        for (int i = 0; i < d / 2; ++i) {
+            float a = sum[i], b = i + d / 2 < N ? sum[i + d / 2] : 0.f;
+            float other = __shfl_xor_sync(-1u, lane & d ? a : b, d);
+            sum[i] = (lane & d ? b : a) + other;
+        }
+    }
+    return sum[0] + __shfl_xor_sync(-1u, sum[0], 1);
+}
+
+// Two adjacent output rows share the BF16 input load and conversion. Keep
+// the original eight FMAs per lane, including raw blocks of the packed GDP.
+template<int N, int Dim, int Pitch, bool Activate = false, bool GDPWeight = false, class T>
+__device__ __forceinline__ void pairedRows(const BF *matrix, const unsigned char *packed, int row, int rows,
+                                          const BF *input, T *out, int stride, PackedRows head = {}) {
+    float sum[2][N] = {};
+    int lane = threadIdx.x & 31;
+    PackedRows::Row meta[2];
+    if constexpr (GDPWeight) {
+        meta[0] = head.rows[row];
+        meta[1] = head.rows[row + 1];
+    }
+    #pragma unroll 1
+    for (int i = lane * 8; i < Dim; i += 256) {
+        float weight[2][8];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if constexpr (GDPWeight)
+                unpackBlock(head, meta[r], i / 256, lane, weight[r]);
+            else if (packed)
+                rowWeight<Dim, true>(nullptr, packed, row + r, rows, i, weight[r]);
+            else
+                rowWeight<Dim, false>(matrix + (row + r) * Dim, nullptr, 0, 0, i, weight[r]);
+        }
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            Vec8 x = *reinterpret_cast<const Vec8 *>(input + t * Pitch + i);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sum[0][t] = fmaf(weight[0][j], float(x.a[j]), sum[0][t]);
+                sum[1][t] = fmaf(weight[1][j], float(x.a[j]), sum[1][t]);
+            }
+        }
+    }
+    float a = scatterSum(sum[0]), b = scatterSum(sum[1]);
+    if (!(lane & 1) && lane / 2 < N) {
+        if constexpr (std::is_same_v<T, float>) {
+            *reinterpret_cast<float2 *>(out + stride * (lane / 2)) = make_float2(a, b);
+        } else {
+            BF x = Activate ? clampRelu2(a) : BF(a), y = Activate ? clampRelu2(b) : BF(b);
+            *reinterpret_cast<__nv_bfloat162 *>(out + stride * (lane / 2)) = __nv_bfloat162(x, y);
+        }
+    }
+}
+
+template<int N, bool Attention, bool Packed = false>
+__global__ void PairedProject(Work w, Layer l) {
+    int row = 2 * rowId();
+    static_assert((GDP + Experts + Latent) % 8 == 0 && Sparse % 2 == 0);
+    constexpr int rows = Attention ? Sparse : GDP;
+    if constexpr (Attention) {
+        constexpr int end = QKV + 4 * Index;
+        // Sparse has four trailing elements in its last block.
+        if (row >= rows + (l.gateDown ? Experts + Latent : 0)) return;
+        if (row < end) {
+            auto *x = row < QKV ? w.input : w.indexQ;
+            return pairedRows<N, Hidden, Hidden>(l.project, nullptr, row, end, x, w.projected + row, GDP);
+        }
+        if (row < rows)
+            return pairedRows<N, Hidden, 2 * Hidden>(l.project, nullptr, row, rows, w.shortcut + Hidden,
+                                                      w.projected + row, GDP);
+    } else if (row < rows) {
+        return pairedRows<N, Hidden, Hidden, false, Packed>(l.project, nullptr, row, rows, w.input,
+                                                            w.projected + row, GDP, l.packedProject);
+    }
+    row -= rows;
+    if (row < Experts)
+        pairedRows<N, Hidden, 2 * Hidden>(l.gateDown, nullptr, row, Experts + Latent,
+                                         w.shortcut, w.router + row, Experts);
+    else
+        pairedRows<N, Hidden, 2 * Hidden>(l.gateDown, nullptr, row, Experts + Latent,
+                                         w.shortcut, w.latent + row - Experts, Latent);
+}
+
+template<int N, int Dim>
+__global__ void PairedFinish(Work w, Layer l) {
+    int row = 2 * rowId();
+    if (row < Hidden)
+        pairedRows<N, Dim, DenseDim>(l.down, l.down8, row, Hidden, w.sharedUp, w.update + row, Hidden);
+    else {
+        row -= Hidden;
+        pairedRows<N, Latent, Latent>(l.raise, nullptr, row, Hidden, w.latent, w.extra + row, Hidden);
+    }
+}
+
+template<int N, int Dim>
+__global__ void PairedUp(Work w, Layer l) {
+    int row = 2 * rowId();
+    pairedRows<N, Hidden, Hidden, true>(l.up, l.up8, row, Dim, w.input, w.sharedUp + row, DenseDim);
+}
+
+template<int N, int Dim>
+__global__ void PairedOutput(Work w, Layer l) {
+    int row = 2 * rowId();
+    pairedRows<N, Dim, Queries>(l.output, l.out8, row, Hidden, w.mix, w.update + row, Hidden);
 }
 
 // Route from the original shortcut concurrently with the final mixer projection.
@@ -104,12 +223,13 @@ __global__ void BatchFinish(Work w, Layer l) {
 // Adaptive MTP restricts only the proposal. Verification still uses the
 // entire target vocabulary, including words absent from this request.
 constexpr int Common = 32768, Recent = 4096;
+static_assert(DraftCommon >= Common && DraftCommon + Recent <= Vocab && DraftCommon % 4 == 0);
 struct Candidates {
     int size;
     int ids[Recent];
 };
 
-__global__ void CollectCandidates(const int *tokens, const int *position, Candidates *list) {
+__global__ void CollectCandidates(const int *tokens, const int *position, Candidates *list, int common = Common) {
     constexpr int Words = (Vocab - Common) / 32;
     __shared__ unsigned seen[Words];
     __shared__ int prefix[16];
@@ -120,8 +240,10 @@ __global__ void CollectCandidates(const int *tokens, const int *position, Candid
     __syncthreads();
     int end = *position + 1;
     for (int i = max(0, end - Recent) + t; i < end; i += 512) {
-        unsigned id = unsigned(tokens[i]) - Common;
-        if (id < Vocab - Common) atomicOr(seen + id / 32, 1u << (id % 32));
+        int token = tokens[i];
+        if (token < common || token >= Vocab) continue;
+        unsigned id = token - Common;
+        atomicOr(seen + id / 32, 1u << (id % 32));
     }
     __syncthreads();
     // Enumerate IDs in order so ties keep the lowest original token ID.
@@ -154,16 +276,17 @@ __global__ void MaskDraft(float *logits) {
 // In a P2P session the common rows are local. Only the distinct recent
 // IDs in the upper half of the vocabulary need a peer weight read.
 __global__ void RecentVocabulary(Work w, VocabHead head, const Candidates *list, VocabHead peer,
-                                  bool sampled = false) {
+                                  bool sampled = false, int common = Common, HeadBounds bounds = {}) {
     int i = rowId(), j = blockIdx.y;
     if (i >= list[j].size) return;
     int id = list[j].ids[i];
-    float *out = w.logits + j * Vocab + (sampled ? id : Common + i);
+    float *out = w.logits + j * Vocab + (sampled ? id : common + i);
     if ((peer.data || peer.plain) && id >= Vocab / 2) {
         head = peer;
         id -= Vocab / 2;
     }
-    if (head.data) packedDot<1>(w.input + j * Hidden, head, id, out, Vocab);
+    if (bounds.delta) headDot<1>(w.input + j * Hidden, bounds, id, out, Vocab);
+    else if (head.data) packedDot<1>(w.input + j * Hidden, head, id, out, Vocab);
     else dotRows<1, Hidden>(head.plain + id * Hidden, w.input + j * Hidden, Hidden, out, Vocab);
 }
 

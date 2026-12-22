@@ -2,9 +2,11 @@
 // Architecture: github.com/mistral/Mistral5-NemoChonk-Preview (16916ca).
 #include "mtp.cuh"
 #include "mtp_sampling.cuh"
+#include "selection.cuh"
+#include "sparse_down.cuh"
+#include "grouped_up.cuh"
 #include "fastnano.h"
 #include "replicas.h"
-#include "adaptive_draft.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,9 +27,10 @@ __device__ inline int warpMin(int x) {
 }
 
 template<bool Shortlist = false>
-__global__ void Greedy(Work w, int *choices = nullptr, float *peaks = nullptr, const Candidates *list = nullptr) {
+__global__ void Greedy(Work w, int *choices = nullptr, float *peaks = nullptr, const Candidates *list = nullptr,
+                       int common = Common) {
     w.logits += blockIdx.x * Vocab;
-    int size = Shortlist ? Common + list[blockIdx.x].size : Vocab;
+    int size = Shortlist ? common + list[blockIdx.x].size : Vocab;
     int t = threadIdx.x;
     float best = -CUDART_INF_F;
     int id = Vocab;
@@ -51,7 +54,7 @@ __global__ void Greedy(Work w, int *choices = nullptr, float *peaks = nullptr, c
         winner = warpMin(maxima[t] == value ? ids[t] : Vocab);
         if (!t) {
             if constexpr (Shortlist)
-                if (winner >= Common && winner < size) winner = list[blockIdx.x].ids[winner - Common];
+                if (winner >= common && winner < size) winner = list[blockIdx.x].ids[winner - common];
             if (choices) choices[blockIdx.x] = winner;
             else w.tokens[*w.position] = winner;
         }
@@ -174,8 +177,8 @@ struct BatchCost {
     }
 };
 
-// Packed prompts have independent spans. Decode lanes have equal width
-// and widths above one always mean speculative verification.
+// Packed prefill uses independent spans. A verification plan maps variable
+// draft prefixes to contiguous target rows without changing graph bindings.
 struct ForwardPass {
     BF *trace = nullptr;
     bool withHead = true;
@@ -184,6 +187,7 @@ struct ForwardPass {
     size_t first = 0, stop = SIZE_MAX;
     bool draftPrefilled = false;
     int checkpointRows = 0;
+    const VerifyPlan *plan = nullptr;
 };
 
 struct WorkspaceSize {
@@ -194,6 +198,22 @@ struct WorkspaceSize {
     }
 };
 
+// Every projection has a single owner. Slots only copy these pointers;
+// a compact projection replaces its source before any graph is built.
+inline void checkWeightLayout(const Layer &l) {
+    auto one = [](const BF *plain, const void *packed) {
+        return bool(plain) != bool(packed);
+    };
+    require(one(l.project, l.packedProject.data) && one(l.output, l.out8),
+            "expected one mixer weight layout");
+    if (l.hasFFN() || l.down || l.down8)
+        require(one(l.up, l.up8) && one(l.down, l.down8), "expected one FFN weight layout");
+    if (l.splitGDP()) require(one(l.peerKeys, l.packedKeys.data), "duplicate peer GDP weights");
+    if (l.splitFFN() || l.peerDown || l.peerDown8)
+        require(one(l.peerUp, l.peerUp8) && one(l.peerDown, l.peerDown8), "expected one peer FFN weight layout");
+    if (l.pairDown) require(l.records && !l.backing && !l.peerRecords, "W2 requires local expert storage");
+}
+
 class Engine {
     std::unique_ptr<TensorParallel> tp;
     int rank = 0;
@@ -201,13 +221,15 @@ class Engine {
     Draft draft{};
     Cache draftCache;
     Sampler sampler;
-    AdaptiveDraftWindow windows[2][4];
-    BatchCost costs[2][4];
+    AdaptiveDraftWindow windows[2][MaxUniformDraftBatch];
+    BatchCost costs[2][MaxUniformDraftBatch];
     DraftStats counters{};
-    std::map<uint64_t, Graph> batchGraphs;
+    using BatchKey = std::array<unsigned char, MaxDecodeBatch + 1>;
+    std::map<BatchKey, Graph> batchGraphs;
     BF *debug = nullptr;
     // A decode round can overwrite at most 4 lanes x (3 drafts + 1) rows.
-    static constexpr int DecodeRows = 4 * (3 + 1);
+    static constexpr int DecodeRows = MaxUniformDraftBatch * (3 + 1);
+    static_assert(DecodeRows >= MaxDecodeBatch && DecodeRows <= HeadBounds::Rows);
     BF *paused = nullptr;
     int *recentTags = nullptr;
     int recentStride = 0;
@@ -235,6 +257,8 @@ class Engine {
     Work w{};
     BF *embedding = nullptr;
     VocabHead head{};
+    HeadBounds bounds{};
+    bool parallelDecode = false;
     Connection final;
     int capacity;
     std::vector<Cache> caches;
@@ -260,7 +284,7 @@ class Engine {
         return row;
     }
 
-    // All possible products of 1-4 lanes and 1-4 verification rows.
+    // Direct decode, compact verification, and uniform 1-4 lane verification.
     // Bound vocabulary tiles by both the packed kernels and peer staging.
     template<class Fn>
     void tiles(int n, Fn fn, int limit = 0) {
@@ -273,10 +297,17 @@ class Engine {
                 case 2: fn(row, std::integral_constant<int, 2>{}); break;
                 case 3: fn(row, std::integral_constant<int, 3>{}); break;
                 case 4: fn(row, std::integral_constant<int, 4>{}); break;
+                case 5: fn(row, std::integral_constant<int, 5>{}); break;
                 case 6: fn(row, std::integral_constant<int, 6>{}); break;
+                case 7: fn(row, std::integral_constant<int, 7>{}); break;
                 case 8: fn(row, std::integral_constant<int, 8>{}); break;
                 case 9: fn(row, std::integral_constant<int, 9>{}); break;
+                case 10: fn(row, std::integral_constant<int, 10>{}); break;
+                case 11: fn(row, std::integral_constant<int, 11>{}); break;
                 case 12: fn(row, std::integral_constant<int, 12>{}); break;
+                case 13: fn(row, std::integral_constant<int, 13>{}); break;
+                case 14: fn(row, std::integral_constant<int, 14>{}); break;
+                case 15: fn(row, std::integral_constant<int, 15>{}); break;
                 case 16: fn(row, std::integral_constant<int, 16>{}); break;
                 default: require(false, "unsupported decode shape");
             }
@@ -302,6 +333,17 @@ class Engine {
                 if (l.splitGDP()) return tp->project<count>(row, l, s);
             }
 #endif
+            if constexpr (!ShortcutOnly && count >= PairedBatch) {
+                if (parallelDecode) {
+                    if (!l.state)
+                        PairedProject<count, true><<<(blocks + 1) / 2, Threads, 0, s>>>(row, l);
+                    else if (l.project)
+                        PairedProject<count, false><<<blocks / 2, Threads, 0, s>>>(row, l);
+                    else
+                        PairedProject<count, false, true><<<blocks / 2, Threads, 0, s>>>(row, l);
+                    return;
+                }
+            }
             projectGrid(blocks, overlap, [&](int grid, int first) {
                 BatchProject<count, ShortcutOnly><<<grid, Threads, 0, s>>>(row, l, first);
             });
@@ -312,6 +354,12 @@ class Engine {
     void output(Layer l, int n, cudaStream_t s) {
         tiles(n, [&](Work row, auto count) {
             int rows = Hidden + (l.gateDown && !l.placement.total ? count * Selected * ExpertDim : 0);
+            if constexpr (count >= PairedBatch) {
+                if (rows == Hidden && parallelDecode) {
+                    PairedOutput<count, Dim><<<rows / (2 * Warps), Threads, 0, s>>>(row, l);
+                    return;
+                }
+            }
             OutputAndExperts<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
         });
     }
@@ -323,7 +371,9 @@ class Engine {
         tiles(n, [&]<int count>(Work row, std::integral_constant<int, count>) {
             row.input += first * Hidden;
             auto launch = [&](Work part, VocabHead weight, cudaStream_t stream, int stride) {
-                if (weight.data)
+                if (bounds.delta)
+                    SplitVocabulary<count><<<blocks, Threads, 0, stream>>>(part, bounds, stride);
+                else if (weight.data)
                     PackedVocabulary<count><<<blocks, Threads, 0, stream>>>(part, weight, stride);
                 else
                     BatchVocabulary<count><<<blocks, Threads, 0, stream>>>(part, weight.plain, stride);
@@ -482,6 +532,12 @@ class Engine {
         constexpr bool moe = Dim == ExpertDim;
         tiles(n, [&](Work row, auto count) {
             int rows = Dim + (moe && !routed && !l.placement.total ? count * Selected * Latent : 0);
+            if constexpr (count >= PairedBatch) {
+                if (rows == Dim && parallelDecode) {
+                    PairedUp<count, Dim><<<rows / (2 * Warps), Threads, 0, s>>>(row, l);
+                    return;
+                }
+            }
             SharedAndDown<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
         });
         if (l.placement.total && !tp->nccl) tp->waitExperts(s);
@@ -489,6 +545,12 @@ class Engine {
         PrepareDown<false><<<dim3(Dim / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
         constexpr int size = (moe ? 2 : 1) * Hidden / Warps;
         tiles(n, [&](Work row, auto count) {
+            if constexpr (count >= PairedBatch) {
+                if (parallelDecode) {
+                    PairedFinish<count, Dim><<<size / 2, Threads, 0, s>>>(row, l);
+                    return;
+                }
+            }
             BatchFinish<count><<<size, Threads, 0, s>>>(row, l);
         });
     }
@@ -506,16 +568,22 @@ class Engine {
         Work d = w;
         auto s = stream.handle;
         if (!blas.planning) DraftInput<<<dim3(2, 1, n), 768, 0, s>>>(w, draft, embedding, hidden, nullptr, tail);
+        projectHistory(n);
+        if (blas.planning) return;
+        d.position = draft.position;
+        DraftCachePosition<<<1, 1, 0, s>>>(d.position, w.position, n + tail);
+        cacheDraft(d, l, n, s);
+    }
+
+    void projectHistory(int n) {
+        auto l = draft.layer;
+        auto s = stream.handle;
         blas.gemm(n, Hidden, 2 * Hidden, draft.linear, w.shortcut, w.residual);
         if (!blas.planning) DraftNorm<0><<<dim3(1, 1, n), 768, 0, s>>>(w, l, l.mixer.norm);
         blas.gemm(n, Head * 2, Hidden, l.project + Queries * Hidden, w.input,
                   w.projected + Queries, Hidden, GDP);
         blas.gemm(n, Index, Hidden, l.project + (QKV + 4 * Index) * Hidden, w.shortcut + Hidden,
                   w.projected + QKV + 4 * Index, 2 * Hidden, GDP);
-        if (blas.planning) return;
-        d.position = draft.position;
-        DraftCachePosition<<<1, 1, 0, s>>>(d.position, w.position, n + tail);
-        cacheDraft(d, l, n, s);
     }
 
     template<bool KeysOnly>
@@ -568,8 +636,8 @@ class Engine {
         transfer(w.extra, 1);
     }
 
-    void body(int n, int end, ForwardPass pass = {}) {
-        auto [trace, withHead, lanes, packed, first, stop, draftPrefilled, split] = pass;
+    void body(int n, int end, ForwardPass pass = {}, bool deferSelection = false) {
+        auto [trace, withHead, lanes, packed, first, stop, draftPrefilled, split, plan] = pass;
         const bool batched = !lanes.empty();
         const bool decode = batched || n == 1;
         dim3 rows(1, 1, n);
@@ -583,7 +651,8 @@ class Engine {
         }
         int stateIndex = 0;
         int batch = batched ? int(lanes.size()) : 1;
-        int width = n / batch;
+        const int pitch = BatchDraft::pitch(batch, depth);
+        int width = plan ? 1 + std::min(depth, BatchDraft::maxDepth(batch)) : n / batch;
         const bool verify = batched && width > 1;
         // A prefill, including a resumed slice, can overwrite any lane's
         // borrowed rows. Keep tags outside the workspace so partial and
@@ -615,9 +684,9 @@ class Engine {
                 }
             } else if (i == 0 && batched && rank != 2) {
                 for (int j = 0; j < batch; ++j) {
-                    Work row = laneWork(lanes[j], j * width);
+                    Work row = laneWork(lanes[j], plan ? 0 : j * width);
                     WideRead<true, false, false><<<dim3(1, 1, width), 768, 0, s>>>(row, prev, l.mixer, l.shortcut,
-                        embedding, nullptr, nullptr, false);
+                        embedding, nullptr, nullptr, false, plan, j);
                 }
             } else if (i == 0 && rank != 2) {
                 WideRead<true, false, false><<<rows, 768, 0, s>>>(w, prev, l.mixer, l.shortcut,
@@ -640,8 +709,35 @@ class Engine {
             }
             const bool localFill = decode && fill && blas.streamExperts();
             const bool syncFill = fill && !asyncExperts && !localFill;
+            const bool parallel = decode && moe && parallelDecode;
+            const bool singleVerify = verify && batch == 1;
+            const bool separateExperts = parallel || localFill;
             bool routed = false;
             Layer mixer = l;
+            // The shortcut is independent of the mixer. Group identical
+            // expert IDs across the active rows and run both projections
+            // alongside attention, output and the shared up projection.
+            // PrepareDown is the first consumer on the main stream.
+            auto residentExperts = [&] {
+                blas.side.fork(s, [&](cudaStream_t stream) {
+                    Placement local{0, 0, 0, l.expertStride};
+                    if (singleVerify) Router<<<n, Experts, 0, stream>>>(w, l);
+                    if (l.pairDown) {
+                        // Group shared W1 reads. Run W2 per route so that
+                        // each warp can skip its own zero activation pairs.
+                        static_assert(DecodeRows * Selected <= DecodeRoutes);
+                        int count = n * Selected;
+                        DecodeJobs<false><<<1, DecodeRoutes, 0, stream>>>(w, local, count);
+                        int jobs = std::min(singleVerify ? 6 : 12, count);
+                        GroupedUp<<<dim3(ExpertDim / 16, jobs), 128, 0, stream>>>(w, l.records);
+                        // Smaller tiles keep enough blocks in flight as requests drain.
+                        if (n < 4 || singleVerify)
+                            SparseDown<4><<<dim3(Latent / 128, count), 512, 0, stream>>>(w, l.records, l.expertStride);
+                        else
+                            SparseDown<8><<<dim3(Latent / 256, count), 512, 0, stream>>>(w, l.records, l.expertStride);
+                    } else decodeExperts<false>(w, l.records, local, n, stream, singleVerify);
+                });
+            };
             if (asyncExperts || localFill) {
                 project<true>(l, n, s);
                 Router<<<n, Experts, 0, s>>>(w, l);
@@ -659,18 +755,26 @@ class Engine {
                 mixer.routerBias = nullptr;
             }
             int routes = mixer.gateDown ? Experts + Latent : 0;
-            int outRows = Hidden + (moe && !tp && !localFill ? Selected * ExpertDim : 0);
+            int outRows = Hidden + (moe && !tp && !separateExperts ? Selected * ExpertDim : 0);
             if (batched) {
                 project(mixer, n, s, localFill);
+                if (parallel) {
+                    if (!singleVerify) Router<<<n, Experts, 0, s>>>(w, l);
+                    residentExperts();
+                    mixer.gateDown = nullptr;
+                    mixer.routerBias = nullptr;
+                    routes = 0;
+                }
                 if (l.state) {
                     DecodeState lanesState{};
-                    lanesState.pitch = Recurrent * depth;
+                    lanesState.pitch = Recurrent * pitch;
+                    lanesState.plan = plan;
                     for (int j = 0; j < batch; ++j) {
                         const auto &layer = sequences[lanes[j]].layers[i];
                         lanesState.history[j] = layer.history;
                         lanesState.state[j] = layer.state;
                     }
-                    int offset = stateIndex++ * depth;
+                    int offset = stateIndex++ * pitch;
                     Convolve<<<dim3((Conv + 255) / 256, 1, batch), 256, 0, s>>>(w, l, width, lanesState,
                         verify ? draft.histories + offset * Conv * 3 : nullptr);
                     if (verify) {
@@ -683,7 +787,8 @@ class Engine {
                     }
                 } else if (batch > 1) {
                     AttentionBatch group{};
-                    group.width = width;
+                    group.width = plan ? 1 : width;
+                    group.plan = plan;
                     for (int j = 0; j < batch; ++j) {
                         auto &seq = sequences[lanes[j]];
                         auto &layer = seq.layers[i];
@@ -696,8 +801,8 @@ class Engine {
                     sparseAttention(laneWork(lanes[0]), lane, width, end, s);
                 }
                 if (syncFill) caches[i].ensure(l, w.routes, Selected * n, s);
-                if (l.state) output<Heads * V>(localFill ? mixer : l, n, s);
-                else output<Queries>(localFill ? mixer : l, n, s);
+                if (l.state) output<Heads * V>(separateExperts ? mixer : l, n, s);
+                else output<Queries>(separateExperts ? mixer : l, n, s);
             } else if (!decode) {
                 if (fill && blas.streamExperts() && !packed) {
                     size_t space = size_t(blas.capacity - n) * Selected * ExpertDim * sizeof(BF);
@@ -756,10 +861,16 @@ class Engine {
                     Project<true><<<grid, Threads, 0, s>>>(w, mixer, first);
                 });
                 DeltaProduct<false><<<Heads + int(routes != 0), Experts, 0, s>>>(w, l, 1);
+                if (parallel) residentExperts();
                 if (syncFill) caches[i].ensure(l, w.routes, Selected, s);
                 OutputAndExperts<Heads * V><<<outRows / Warps, Threads, 0, s>>>(w, l);
             } else {
                 Project<false><<<(Sparse + routes) / Warps, Threads, 0, s>>>(w, l);
+                if (parallel) {
+                    Router<<<1, Experts, 0, s>>>(w, l);
+                    residentExperts();
+                    mixer.routerBias = nullptr;
+                }
                 sparseAttention(w, mixer, 1, end, s);
                 if (syncFill) caches[i].ensure(l, w.routes, Selected, s);
                 OutputAndExperts<Queries><<<outRows / Warps, Threads, 0, s>>>(w, l);
@@ -770,7 +881,7 @@ class Engine {
                 WideRead<false, true, false><<<rows, 768, 0, s>>>(w, l.mixer, l.ffn, {}, nullptr, nullptr, nullptr, false);
                 if (!decode)
                     prefillFFN(blas, w, l, n, s, caches[i], usable, tp.get(), packed, split, routed);
-                else if (moe) ffn<ExpertDim>(l, s, n, localFill);
+                else if (moe) ffn<ExpertDim>(l, s, n, separateExperts);
                 else ffn<DenseDim>(l, s, n);
             }
             prev = l.hasFFN() ? l.ffn : l.mixer;
@@ -785,9 +896,9 @@ class Engine {
             check(cudaGetLastError());
             return;
         }
-        auto finish = [&](Work row, int count) {
+        auto finish = [&](Work row, int count, int lane = 0) {
             WideRead<false, false, false><<<dim3(1, 1, count), 768, 0, s>>>(
-                row, prev, final, {}, nullptr, nullptr, nullptr, extra);
+                row, prev, final, {}, nullptr, nullptr, nullptr, extra, plan, lane);
         };
         if (packed) {
             for (int j = 0; j < packed->size; ++j) {
@@ -797,12 +908,44 @@ class Engine {
             return;
         }
         if (batched) {
-            for (int j = 0; j < batch; ++j) finish(laneWork(lanes[j], j * width), width);
+            for (int j = 0; j < batch; ++j) finish(laneWork(lanes[j], plan ? 0 : j * width), width, j);
         } else finish(w, n);
         if (trace) check(cudaMemcpyAsync(trace + (layers.size()-1) * Streams * Hidden, lastResidual,
             Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
-        if (batched) {
-            vocabulary(n, s);
+        if (deferSelection) return;
+        if (batched || withHead) selectTokens(n, lanes, 0);
+        else if (depth) {
+            if (split) draftPrefill(split, w.input, n - split);
+            draftPrefill(n - split, w.input + split * Hidden);
+        }
+        check(cudaGetLastError());
+    }
+
+    // A single decode graph serves logit export, sampling and greedy calls.
+    // Choose the head after replay. Zero requests the full vocabulary.
+    static int requiredTopK(const Sampling *params, int n) {
+        int k = 1;
+        if (params) for (int i = 0; i < n; ++i) {
+            if (params[i].temperature == 0) continue;
+            if (params[i].topK <= 0 || params[i].topK > HeadBounds::MaxK) return 0;
+            k = std::max(k, params[i].topK);
+        }
+        return k;
+    }
+
+    void boundedHead(int n, int k) {
+        tiles(n, [&]<int count>(Work row, std::integral_constant<int, count>) {
+            boundedScores<count>(row, bounds, k, stream.handle);
+        });
+    }
+
+    void selectTokens(int n, Lanes lanes, int k) {
+        auto s = stream.handle;
+        if (k) boundedHead(n, k);
+        else if (lanes.empty()) vocabulary(1, s, n - 1);
+        else vocabulary(n, s);
+        if (!lanes.empty()) {
+            bool verify = n > int(lanes.size());
             Greedy<<<n, 1024, 0, s>>>(w, verify ? draft.choices : batchChoices);
             if (!verify) {
                 for (int j = 0; j < n; ++j) {
@@ -812,24 +955,20 @@ class Engine {
                     SaveToken<<<1, 1, 0, s>>>(sequences[id].position, sequences[id].tokens, batchChoices + j);
                 }
             }
-        } else if (withHead) {
-            vocabulary(1, s, n - 1);
+        } else {
             Greedy<<<1, 1024, 0, s>>>(w);
             if (depth) {
                 check(cudaMemcpyAsync(draft.hidden + current * Hidden, w.input + (n - 1) * Hidden,
                                       Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
                 if (n > 1) draftPrefill(n - 1, w.input, 1);
             }
-        } else if (depth) {
-            if (split) draftPrefill(split, w.input, n - split);
-            draftPrefill(n - split, w.input + split * Hidden);
         }
         check(cudaGetLastError());
     }
 
-    void capture(Graph &graph, int end, int n, Lanes lanes = {}) {
+    void capture(Graph &graph, int end, int n, Lanes lanes = {}, const VerifyPlan *plan = nullptr) {
         captureGraph(stream.handle, &graph.executable, [&] {
-            body(n, end, {.withHead = n == 1, .lanes = lanes});
+            body(n, end, {.withHead = n == 1, .lanes = lanes, .plan = plan}, bounds.codes && (n == 1 || !lanes.empty()));
         });
     }
 
@@ -988,10 +1127,10 @@ public:
         size_t limitBytes = budget ? std::min(budget, freeBytes) : freeBytes;
         const bool constrained = !rank && replicaFd < 0 && kv.slots == Experts && expertBytes >= limitBytes;
         if (depth) {
-            // A proposal touches at most four top-k sets. Keep the next
+            // A proposal touches at most six top-k sets. Keep the next
             // power-of-two working set and give the rest to the main model.
             constexpr int draftWorkingSet = Experts / 8;
-            static_assert(draftWorkingSet >= 4 * Selected);
+            static_assert(draftWorkingSet >= BatchDraft::MaxLanes * Selected);
             int draftSlots = !tp && constrained ? draftWorkingSet : Experts;
             draft.load(ckpt, gpu, capacity, batch, depth, draftSlots);
             if (draftSlots < Experts) draftCache.init(gpu, draftSlots, stats, draftSlots, nullptr);
@@ -1071,8 +1210,8 @@ public:
         }
         select(0);
         w.scores = gpu.make<unsigned>(size_t(capacity) * ProjectionRows);
-        w.logits = gpu.make<float>(Vocab * (1 + depth) * std::min(batch, 4));
-        if (batch > 1) batchChoices = gpu.make<int>(4);
+        w.logits = gpu.make<float>(Vocab * logitRows(batch));
+        if (batch > 1) batchChoices = gpu.make<int>(std::min(batch, MaxDecodeBatch));
         w.capacity = capacity;
         // Only the packed prompt workspace grows. Budget KV, experts,
         // dense weights and a driver reserve before admitting extra spans.
@@ -1114,7 +1253,7 @@ public:
         blas.init(stream.handle, gpu);
         // A user budget already includes a 1 GiB safety margin. Count
         // physical free space outside that budget towards graph headroom.
-        const int graphs = ((1 << std::min(batch, 4)) - 1) * (depth + 1) * (attentionPlan(capacity) + 1);
+        const int graphs = ((1 << std::min(batch, MaxUniformDraftBatch)) - 1) * (depth + 1) * (attentionPlan(capacity) + 1);
         const bool nccl = tp && tp->nccl;
         auto reserve = [&](bool peer) {
             int mib = nccl ? 768 + 9 * graphs : peer ? 192 + 6 * graphs : 384 + 7 * graphs;
@@ -1197,7 +1336,7 @@ public:
         if (fullBatch) {
             size_t free, total;
             check(cudaMemGetInfo(&free, &total));
-            size_t fixed = kvPool + slots * slotBytes + (2ull << 30) + blas.denseBytes(layers, chunk);
+            size_t fixed = kvPool + slots * slotBytes + (2ull << 30) + blas.denseBytes(chunk);
             for (int n = std::min(batch, 4); n > 1; --n) {
                 WorkspaceSize estimate;
                 Work probe{};
@@ -1367,20 +1506,58 @@ public:
             }
         }
         embedding = ckpt.finish();
+        ckpt.prepareConnections(previous, layers, final);
         if (loan) slots = maxSlots = slots - loan;
         replicas.publish();
-        if (prop.major == 12 && !budget && !compact && slots == Experts && chunk >= 128)
-            blas.prepareDense(gpu, layers, chunk);
+        if (prop.major == 12 && !budget && !compact && slots == Experts && chunk >= 128 &&
+            blas.prepareDense(gpu, chunk))
+            ckpt.compactDense(layers);
+        if (prop.major == 12 && !tp && !rank && !kv.budget && !compact && replicaFd < 0 && slots == Experts) {
+            // The automatic KV plan may have reduced the workspace. Only
+            // reuse retired expert rows when W1/W2 do not overlap prefill.
+            bool compactFFN = budget && chunk >= 1024 && !blas.gdpScratch;
+            ckpt.prepareDecode(layers, blas.projectScratch, compactFFN, batch);
+            size_t free, total;
+            check(cudaMemGetInfo(&free, &total));
+            constexpr size_t headBytes = size_t(Vocab) * Hidden * sizeof(BF);
+            if (free >= reserve(false) + headBytes) {
+                bounds.tiled = batch > 8 && hot == capacity;
+                bounds.init(gpu, head);
+            }
+            if (head.plain && free >= (512ull << 20) + headBytes)
+                ckpt.compactVocab(gpu, head, Vocab);
+            if (!blas.side.stream) blas.side.init();
+            if (batch >= PairedBatch && hot == capacity) {
+                for (auto &l : layers)
+                    if (l.gateDown) prepareDownWeights(l);
+            }
+            parallelDecode = true;
+        }
+        if (rank != 1) {
+            require(int(bool(head.plain)) + int(bool(head.data)) + int(bool(bounds.delta)) == 1 &&
+                    bool(bounds.codes) == bool(bounds.delta), "expected one vocabulary layout");
+        }
+        for (const auto &l : layers) checkWeightLayout(l);
+        if (depth) checkWeightLayout(draft.layer);
         for (int lane = 1; lane < batch; ++lane) {
             for (size_t i = 0; i < layers.size(); ++i) {
                 auto &l = sequences[lane].layers[i];
                 auto &base = layers[i];
+                l.mixer = base.mixer;
+                l.ffn = base.ffn;
+                l.shortcut = base.shortcut;
+                l.project = base.project;
+                l.packedProject = base.packedProject;
+                l.output = base.output;
+                l.up = base.up;
+                l.down = base.down;
                 l.up8 = base.up8;
                 l.down8 = base.down8;
                 l.out8 = base.out8;
                 l.records = base.records;
                 l.peerRecords = base.peerRecords;
                 l.expertStride = base.expertStride;
+                l.pairDown = base.pairDown;
                 l.placement = base.placement;
                 l.backing = base.backing;
                 l.residentSlots = base.residentSlots;
@@ -1483,6 +1660,18 @@ public:
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
+    bool wideDecode() const { return parallelDecode && hot == capacity; }
+
+    int logitRows(int batch) const {
+        const int uniform = (1 + depth) * std::min(batch, MaxUniformDraftBatch);
+        const int selective = depth && batch > MaxUniformDraftBatch ? BatchDraft::maxRows(batch) : 0;
+        return std::max({uniform, selective, std::min(batch, MaxDecodeBatch)});
+    }
+
+    int decodeWidth() const {
+        return std::min(int(sequences.size()), wideDecode() ? MaxDecodeBatch : MaxUniformDraftBatch);
+    }
+
     void propose(Lanes lanes, int step, int maxEnd, bool confidence, const Sampling *params, bool shortlist = false) {
         auto s = stream.handle;
         int batch = int(lanes.size());
@@ -1521,20 +1710,32 @@ public:
         DraftNorm<2><<<rows, 768, 0, s>>>(w, l, draft.norm);
         // A sharded head can use remote rows only over a direct peer link.
         auto list = shortlist && (!tp || !tp->nccl) ? draft.candidates : nullptr;
+        // Reuse the resident head codes to cover more vocabulary per byte.
+        // Sampling still evaluates the original proposal distribution.
+        bool fastDraft = list && !params && bounds.codes;
+        int common = fastDraft ? DraftCommon : Common;
         if (list) {
             if (!step) for (int j = 0; j < batch; ++j) {
                 Work row = laneWork(lanes[j]);
-                CollectCandidates<<<1, 512, 0, s>>>(row.tokens, row.position, list + j);
+                CollectCandidates<<<1, 512, 0, s>>>(row.tokens, row.position, list + j, common);
             }
             if (params) MaskDraft<<<dim3((Vocab - Common + 255) / 256, batch), 256, 0, s>>>(w.logits);
             RecentVocabulary<<<dim3(Recent / Warps, batch), Threads, 0, s>>>(
-                w, head, list, tp ? tp->head : VocabHead{}, params != nullptr);
+                w, head, list, tp ? tp->head : VocabHead{}, params != nullptr, common, bounds);
         }
-        vocabulary(batch, s, 0, list ? Common : Vocab);
+        if (fastDraft) {
+            // The activation planes start after all target rows, even
+            // though the draft reads only a prefix of those rows.
+            BoundVectors<<<batch, 256, 0, s>>>(w.input, bounds, Vocab);
+            tiles(batch, [&](Work, auto count) {
+                if constexpr (count <= BatchDraft::MaxLanes)
+                    scoreBounds<count, Vocab, true>(bounds, w.logits, common, s);
+            });
+        } else vocabulary(batch, s, 0, list ? Common : Vocab);
         auto tokens = draft.proposal + (step + 1) * batch;
         auto peaks = confidence ? draft.peaks : nullptr;
         if (params) sampler.propose(w.logits, tokens, peaks, params, step, depth, batch, s);
-        else if (list) Greedy<true><<<batch, 1024, 0, s>>>(w, tokens, peaks, list);
+        else if (list) Greedy<true><<<batch, 1024, 0, s>>>(w, tokens, peaks, list, common);
         else Greedy<<<batch, 1024, 0, s>>>(w, tokens, peaks);
     }
 
@@ -1544,11 +1745,16 @@ public:
                   const Sampling *params) {
         std::lock_guard<std::mutex> guard(lock);
         const int batch = int(lanes.size());
-        require(depth && limit > 0 && limit <= depth && batch <= 4 &&
+        require(depth && limit > 0 && limit <= depth && batch <= decodeWidth() &&
+                (batch <= MaxUniformDraftBatch || (minP < 0 && !params)) &&
                 (minP == -1.f || (minP >= 0.f && minP <= 1.f)), "invalid speculative round");
         limit = std::min(limit, slots / (Selected * batch) - 1);
         require(limit > 0, "insufficient expert slots for MTP batch");
-        int base[4], longest = 0;
+        const bool selective = minP < 0 && !params && batch > 1 &&
+                               batch <= BatchDraft::MaxLanes && wideDecode();
+        if (selective) limit = std::min(limit, BatchDraft::maxDepth(batch));
+        else if (batch > MaxUniformDraftBatch) limit = 0;
+        int base[MaxDecodeBatch], longest = 0;
         for (int j = 0; j < batch; ++j) {
             int id = lanes[j];
             require(id >= 0 && size_t(id) < sequences.size() && (!j || id > lanes[j-1]), "invalid lane order");
@@ -1559,14 +1765,17 @@ public:
         // A new prompt is waiting for the next group of layers. Keep the
         // gap short without teaching the cost model a forced decision.
         bool interleaved = pausedLane >= 0 && minP < 0 && !params;
-        BatchCost *cost = minP < 0 ? &costs[params != nullptr][batch-1] : nullptr;
+        // Seven or more requests already amortize the target pass. Leave
+        // sampling, manual widths and hybrid models on uniform verification.
+        BatchCost *cost = minP < 0 && !selective && batch <= MaxUniformDraftBatch
+                        ? &costs[params != nullptr][batch-1] : nullptr;
         double started = cost ? nowMs() : 0;
         if (cost && !interleaved) limit = cost->choose(limit, batch == 1);
         if (interleaved || !limit) {
             if (batch == 1) out[0] = run(nullptr, 1, false, nullptr, nullptr, lanes[0], nullptr, 0, params);
             else decodeBatch(lanes, out, params);
             std::fill_n(counts, batch, 1);
-            if (!interleaved) cost->path[0].observe(nowMs() - started, batch);
+            if (cost && !interleaved) cost->path[0].observe(nowMs() - started, batch);
             ++counters.batches[batch-1][0];
             return 0;
         }
@@ -1581,13 +1790,20 @@ public:
             window->Reset(depth);
             window->BeginSequence(batch, nowMs());
         }
-        float peaks[3][4] = {};
+        BatchDraft budget(batch);
+        float peaks[3][BatchDraft::MaxLanes] = {};
         int width = 0;
         for (int step = 0; step < limit; ++step) {
-            propose(lanes, step, longest + step, minP != 0, params, window != nullptr);
+            propose(lanes, step, longest + step, minP != 0, params, selective || window);
             if (minP != 0) {
                 check(cudaMemcpyAsync(peaks[step], draft.peaks, batch * sizeof(float), cudaMemcpyDeviceToHost, s));
                 check(cudaStreamSynchronize(s));
+                if (selective) {
+                    const bool more = budget.extend(step, peaks[step]);
+                    width = budget.width;
+                    if (!more) break;
+                    continue;
+                }
                 if (window) {
                     auto action = window->Step(step, peaks[step], nowMs(), limit);
                     if (action == AdaptiveDraftWindow::Action::Discard && step) break;
@@ -1603,51 +1819,86 @@ public:
             ++width;
         }
         const int rows = width + 1;
+        // Keep the output stride uniform. Only target input, activations
+        // and logits are compacted, in increasing request order.
+        VerifyPlan plan{};
+        for (int j = 0; j < batch; ++j) {
+            int count = selective ? 1 + budget.lengths[j] : rows;
+            plan.offsets[j + 1] = plan.offsets[j] + count;
+            if (selective) std::fill_n(plan.owner + plan.offsets[j], count, j);
+        }
+        const int total = plan.offsets[batch];
+        if (selective) check(cudaMemcpyAsync(draft.plan, &plan, sizeof(plan), cudaMemcpyHostToDevice, s));
         double start = window ? nowMs() : 0;
         for (int j = 0; j < batch; ++j) {
-            reserveContext(base[j] + rows, lanes[j]);
+            int count = plan.size(j);
+            reserveContext(base[j] + count, lanes[j]);
             auto dst = laneWork(lanes[j]).tokens + base[j];
             if (batch == 1) copy(dst, draft.proposal, rows * sizeof(int));
-            else PackProposal<<<1, 32, 0, s>>>(dst, draft.proposal + j, batch, rows);
+            else PackProposal<<<1, 32, 0, s>>>(dst, draft.proposal + j, batch, count);
             if (params) copy(sampler.ids + j * depth, dst + 1, width * sizeof(int));
         }
-        launchBatch(lanes, longest + rows, rows);
-        int proposed[12], acceptedRows[4]{};
-        copy(draft.verified, w.input, batch * rows * Hidden * sizeof(BF));
+        launchBatch(lanes, longest + rows, rows, false, requiredTopK(params, batch), selective ? total : 0);
+        int proposed[3 * MaxUniformDraftBatch], acceptedRows[BatchDraft::MaxLanes]{};
+        copy(draft.verified, w.input, total * Hidden * sizeof(BF));
         if (params) {
             sampler.verify(w.logits, out, acceptedRows, params, batch, width, depth, s);
             check(cudaMemcpyAsync(draft.choices, out, batch * rows * sizeof(int), cudaMemcpyHostToDevice, s));
         } else {
-            check(cudaMemcpyAsync(out, draft.choices, batch * rows * sizeof(int), cudaMemcpyDeviceToHost, s));
+            check(cudaMemcpyAsync(out, draft.choices, total * sizeof(int), cudaMemcpyDeviceToHost, s));
             check(cudaMemcpyAsync(proposed, draft.proposal + batch, batch * width * sizeof(int), cudaMemcpyDeviceToHost, s));
             check(cudaStreamSynchronize(s));
         }
+        if (selective) {
+            for (int j = batch - 1; j > 0; --j)
+                std::memmove(out + j * rows, out + plan.offsets[j], plan.size(j) * sizeof(int));
+        }
+        int historyRows = 0;
+        const int pitch = BatchDraft::pitch(batch, depth);
         for (int j = 0; j < batch; ++j) {
             select(lanes[j]);
+            const int length = plan.size(j) - 1;
             int accepted = acceptedRows[j];
             if (!params) {
-                while (accepted < width && out[j * rows + accepted] == proposed[accepted * batch + j]) ++accepted;
+                while (accepted < length && out[j * rows + accepted] == proposed[accepted * batch + j]) ++accepted;
             }
             int committed = base[j] + accepted + 1;
-            if (accepted < width) {
-                size_t offset = size_t(j) * Recurrent * depth + accepted;
+            if (accepted < length) {
+                size_t offset = size_t(j) * Recurrent * pitch + accepted;
                 constexpr int blocks = (StateVectors + HistoryVectors + 255) / 256;
                 RestoreDraft<<<dim3(blocks, Recurrent), 256, 0, s>>>(sequence().rollback,
-                    draft.states + offset * Heads * V * K, draft.histories + offset * 3 * Conv, depth);
+                    draft.states + offset * Heads * V * K, draft.histories + offset * 3 * Conv, pitch);
             }
-            int *choice = draft.choices + j * rows + accepted;
-            const BF *hidden = draft.verified + j * rows * Hidden;
+            int *choice = draft.choices + plan.offsets[j] + accepted;
+            const BF *hidden = draft.verified + plan.offsets[j] * Hidden;
             DraftPosition<<<1, 1, 0, s>>>(w.position, committed);
             copy(w.tokens + committed, choice, sizeof(int));
             copy(draft.hidden + current * Hidden, hidden + accepted * Hidden, Hidden * sizeof(BF));
-            if (accepted) draftPrefill(accepted + 1, hidden);
+            if (accepted && selective) {
+                DraftInput<<<dim3(2, 1, accepted + 1), 768, 0, s>>>(
+                    laneWork(current, historyRows), draft, embedding, hidden);
+                historyRows += accepted + 1;
+            } else if (accepted) draftPrefill(accepted + 1, hidden);
             sequence().length = committed;
             counts[j] = accepted + 1;
             if (window) window->ObservePrefix({peaks[0][j], peaks[1][j], peaks[2][j]}, width, accepted);
         }
+        if (historyRows) {
+            // Project accepted histories together, then scatter to lane-local KV.
+            projectHistory(historyRows);
+            int first = 0;
+            for (int j = 0; j < batch; ++j) {
+                if (counts[j] == 1) continue;
+                auto row = laneWork(lanes[j], first);
+                DraftCachePosition<<<1, 1, 0, s>>>(draft.position + j, row.position, counts[j]);
+                row.position = draft.position + j;
+                cacheDraft(row, draftLayer(lanes[j]), counts[j], s);
+                first += counts[j];
+            }
+        }
         check(cudaStreamSynchronize(s));
         ++counters.batches[batch-1][width];
-        counters.drafted += batch * width;
+        counters.drafted += total - batch;
         int tokens = 0;
         for (int j = 0; j < batch; ++j) tokens += counts[j];
         counters.accepted += tokens - batch;
@@ -1666,29 +1917,33 @@ public:
         return std::min(capacity, plan == 0 ? Top : plan == 1 ? ParallelSelectionMin : capacity);
     }
 
-    void launchBatch(Lanes lanes, int maxEnd, int width = 1, bool prepare = false) {
+    void launchBatch(Lanes lanes, int maxEnd, int width = 1, bool prepare = false, int k = 0, int packedRows = 0) {
+        const int total = packedRows ? packedRows : int(lanes.size()) * width;
+        auto layout = packedRows ? draft.plan : nullptr;
         // Each graph binds the persistent state pointers of its participant lanes.
         int plan = attentionPlan(maxEnd);
-        uint64_t key = width * 8 + 4 * (active < Experts) + plan;
-        for (int lane : lanes) key = (key << 8) | (lane + 1);
+        // Plans with equal row counts share a graph, even when offsets change.
+        const int shape = packedRows ? packedRows + 4 : width;
+        BatchKey key{};
+        key[0] = 3 * (2 * shape + (active < Experts)) + plan;
+        for (size_t i = 0; i < lanes.size(); ++i) key[i + 1] = lanes[i] + 1;
         auto it = batchGraphs.find(key);
-        if (it == batchGraphs.end()) {
-            if (sealed() || batchGraphs.size() >= 256) {
-                // A warm-up probe has no live request. Never mutate lane
-                // state just because both residency modes filled the cache.
-                if (prepare) return;
-                body(int(lanes.size()) * width, maxEnd, {.lanes = lanes});
-                return;
-            }
+        if (it == batchGraphs.end() && !sealed() && batchGraphs.size() < 256) {
             it = batchGraphs.try_emplace(key).first;
-            capture(it->second, attentionBound(plan), int(lanes.size()) * width, lanes);
+            capture(it->second, attentionBound(plan), total, lanes, layout);
         }
-        if (!prepare) check(cudaGraphLaunch(it->second.executable, stream.handle));
+        // A warm-up probe has no live request, even if the graph cache is full.
+        if (prepare) return;
+        if (it == batchGraphs.end())
+            body(total, maxEnd, {.lanes = lanes, .plan = layout}, bounds.codes != nullptr);
+        else
+            check(cudaGraphLaunch(it->second.executable, stream.handle));
+        if (bounds.codes) selectTokens(total, lanes, k);
     }
 
     void decodeBatch(Lanes lanes, int *out, const Sampling *params) {
         int n = int(lanes.size());
-        require(n >= 2 && n <= 4 && slots >= Selected * n &&
+        require(n >= 2 && n <= decodeWidth() && slots >= Selected * n &&
                 (!second || second->slots >= Selected * n), "invalid decode batch");
         int maxEnd = 0, previousLane = -1;
         for (int id : lanes) {
@@ -1706,7 +1961,7 @@ public:
                 second->reserveContext(end, id);
             }
         }
-        launchBatch(lanes, maxEnd);
+        launchBatch(lanes, maxEnd, 1, false, requiredTopK(params, n));
         if (params && !second) sampleBatch(lanes, params, out);
         if (second) {
             check(cudaStreamSynchronize(stream.handle));
@@ -1736,7 +1991,9 @@ public:
 
     void sampleBatch(Lanes lanes, const Sampling *params, int *out) {
         auto s = stream.handle;
-        sampler.draw(w.logits, params, int(lanes.size()), out, s);
+        // Sampler scratch holds four distributions, independent of decode width.
+        for (int j = 0; j < int(lanes.size()); j += 4)
+            sampler.draw(w.logits + j * Vocab, params + j, std::min(4, int(lanes.size()) - j), out + j, s);
         check(cudaMemcpyAsync(batchChoices, out, lanes.size() * sizeof(int), cudaMemcpyHostToDevice, s));
         saveChoices(lanes);
     }
@@ -1752,7 +2009,7 @@ public:
         return capacity <= SplitIndexRows || hot == capacity || !(blas.streamExperts() || (tp && !tp->nccl));
     }
 
-    void execute(int rows, int end, bool last) {
+    void execute(int rows, int end, bool last, int k = 0) {
         bool captureOK = last;
 #ifndef FASTNANO_SM7X
         captureOK |= rows == chunk && prepared && (active == Experts || slots >= ProjectionRows) &&
@@ -1764,8 +2021,10 @@ public:
                                 : sequence().prefill[active < Experts][end > Top];
             int bound = last ? attentionBound(plan) : prefillBound(end > Top);
             if (!graph.executable && !sealed()) capture(graph, bound, rows);
-            if (graph.executable) check(cudaGraphLaunch(graph.executable, stream.handle));
-            else body(rows, end, {.withHead = last});
+            if (graph.executable) {
+                check(cudaGraphLaunch(graph.executable, stream.handle));
+                if (last && bounds.codes) selectTokens(rows, {}, k);
+            } else body(rows, end, {.withHead = last});
         } else {
             body(rows, end, {.withHead = false});
         }
@@ -1895,7 +2154,7 @@ public:
         } else if (tail > 1) {
             body(tail, end);
         } else {
-            execute(1, end, true);
+            execute(1, end, true, logits ? 0 : requiredTopK(params, 1));
         }
         return readToken(ids, end, saveAt, params, logits);
     }
@@ -2232,7 +2491,7 @@ public:
         if (liveSpan) SetSpan<<<1,1,0,s>>>(liveSpan,slots);
         Sampling cfg[4]={{.8f,20,.9f},{1.f,0,.95f},{},{1.f,1,1.f}};
         int ids[16]{}, accepted[4]{};
-        int peak=std::min(4,int(sequences.size()));
+        const int peak = std::min(MaxUniformDraftBatch, int(sequences.size()));
         check(cudaMemsetAsync(w.logits,0,size_t(peak)*(depth+1)*Vocab*sizeof(float),s));
         // Bind both sort paths even for one lane or a mixed sampling batch.
         sampler.draw(w.logits,cfg,1,ids,s);
@@ -2253,13 +2512,22 @@ public:
                 MaskDraft<<<1,256,0,s>>>(w.logits);
                 for (int size = 1; size <= peak; ++size) projectDraft<true>(size);
                 RestoreDraft<<<1, 256, 0, s>>>(sequence().rollback, draft.states, draft.histories, depth);
-                int subset[]={0,1,2,3};
-                for (int size = 2; size <= peak; ++size)
+                int subset[BatchDraft::MaxLanes];
+                for (int j = 0; j < BatchDraft::MaxLanes; ++j) subset[j] = j;
+                for (int size = 2; size <= std::min(decodeWidth(), BatchDraft::MaxLanes); ++size) {
                     propose(Lanes(subset,size),0,capacity,true,nullptr);
+                    if (bounds.codes) propose(Lanes(subset,size),0,capacity,true,nullptr,true);
+                }
             }
             if (liveSpan) for(size_t i=0;i<caches.size();++i)
                 if (sequence().layers[i].backing) caches[i].resize(sequence().layers[i],maxSlots,s);
             body(2, capacity);
+            if (bounds.codes) {
+                for (int n = 1; n <= logitRows(int(sequences.size())); ++n) {
+                    vocabulary(n, s);
+                    boundedHead(n, 1);
+                }
+            }
 #ifdef FASTNANO_SM7X
             // CUDA 12 binds each templated launch lazily. Exercise 1..4
             // tails, the tiled projection and both cache schedules on both
@@ -2304,7 +2572,12 @@ public:
         });
         sampler.counter=seed;
         int keepActive=active;
-        int lanes[4];
+        int lanes[MaxDecodeBatch];
+        auto selectLanes = [&](int mask) {
+            int n = 0;
+            for (int j = 0; j < peak; ++j) if (mask & (1 << j)) lanes[n++] = j;
+            return n;
+        };
         for (int hybrid=0;hybrid<=1;++hybrid) {
             if (hybrid ? slots==Experts : maxSlots<Experts) continue;
             active=hybrid ? slots : Experts;
@@ -2322,8 +2595,7 @@ public:
 #endif
                 }
                 for(int mask=1;mask<(1<<peak);++mask) {
-                    int n=0;
-                    for(int j=0;j<peak;++j) if(mask&(1<<j)) lanes[n++]=j;
+                    int n = selectLanes(mask);
                     for(int width=(n==1?2:1);width<=depth+1;++width) {
                         if (n*width*Selected<=slots) launchBatch(Lanes(lanes,n),end,width,true);
                     }
@@ -2331,6 +2603,29 @@ public:
             }
         }
         active=keepActive;
+        if (wideDecode()) {
+            // Capture the common contiguous high-concurrency sets first.
+            // Shorter subsets share graphs across all draft prefix lengths.
+            for (int plan = 0; plan <= attentionPlan(capacity); ++plan) {
+                const int end = attentionBound(plan);
+                for (int n = 0; n < decodeWidth(); ++n) lanes[n] = n;
+                for (int n = peak + 1; n <= decodeWidth(); ++n)
+                    launchBatch(Lanes(lanes, n), end, 1, true);
+                if (!depth) continue;
+                auto preparePlan = [&](int n) {
+                    const int maxDepth = std::min(depth, BatchDraft::maxDepth(n));
+                    const int last = std::min(BatchDraft::maxRows(n), n * (1 + maxDepth));
+                    for (int rows = n + 1; rows <= last; ++rows)
+                        launchBatch(Lanes(lanes,n), end, 2, true, 1, rows);
+                };
+                for (int n = peak + 1; n <= std::min(BatchDraft::MaxLanes, decodeWidth()); ++n)
+                    preparePlan(n);
+                for (int mask = 1; mask < (1 << peak); ++mask) {
+                    int n = selectLanes(mask);
+                    if (n > 1) preparePlan(n);
+                }
+            }
+        }
         select(0);
         check(cudaDeviceSynchronize());
         prepared = true;
@@ -2365,6 +2660,7 @@ int idleLane(Engine *m,const int *ids,int count) {
     return m->findIdle(ids,count);
 }
 void release(Engine *m,int lane) { DeviceGuard guard(m->device); m->release(lane); }
+int decodeWidth(const Engine *m) { return m->decodeWidth(); }
 DraftStats draftStats(Engine *m) { return m->draftStats(); }
 Stats stats(Engine *m) {
     DeviceGuard guard(m->device);
@@ -2391,13 +2687,13 @@ bool prefillSlice(Engine *m,Prompt &prompt) {
 }
 void batch(Engine *m,int n,const int *lanes,int *out,const Sampling *params) {
     DeviceGuard guard(m->device);
-    require(lanes && out && n>=2 && n<=4,"invalid batch");
+    require(lanes && out && n>=2 && n<=MaxDecodeBatch,"invalid batch");
     std::lock_guard locked(m->lock);
     m->decodeBatch(Lanes(lanes,n),out,params);
 }
 int speculate(Engine *m,int n,const int *lanes,int limit,float minP,int *out,int *counts,const Sampling *params) {
     DeviceGuard guard(m->device);
-    require(lanes && out && counts && n>=1 && n<=4,"invalid MTP batch");
+    require(lanes && out && counts && n>=1 && n<=MaxDecodeBatch,"invalid MTP batch");
     return m->speculate(Lanes(lanes,n),limit,minP,out,counts,params);
 }
 } // namespace fastnano

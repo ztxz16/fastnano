@@ -1,5 +1,6 @@
 #pragma once
 #include "packing.cuh"
+#include "dot.cuh"
 
 namespace fastnano {
 
@@ -7,22 +8,15 @@ namespace fastnano {
 // same three streams. In particular the router reads the PRE-mixer shortcut.
 template <bool Embed, bool Quant, bool IndexNorm>
 __global__ void WideRead(Work batch, Connection prev, Connection read, Connection shortcut,
-                         const BF *embedding, const BF *qw, const BF *qb, bool addExtra) {
-    const Work w = batch.row(blockIdx.z);
+                         const BF *embedding, const BF *qw, const BF *qb, bool addExtra,
+                         const VerifyPlan *plan = nullptr, int seq = 0) {
+    int count = plan ? plan->size(seq) : gridDim.z;
+    if (plan && blockIdx.z >= count) return;
+    const Work w = batch.row((plan ? plan->offsets[seq] : 0) + blockIdx.z);
     constexpr int N = 768;
     float x[Hidden / N], y[Hidden / N];
     float ss = 0, sy = 0;
     int id = Embed ? w.tokens[*w.position + blockIdx.z] : 0;
-    float keep[Streams], write[Streams], readA[Streams], readB[Streams];
-    #pragma unroll
-    for (int s = 0; s < Streams; ++s) {
-        if (!Embed) {
-            keep[s] = fmaf(-.1f, sigmoid(-float(prev.retain[s])), 1.f);
-            write[s] = 2.f * sigmoid(float(prev.write[s]));
-        }
-        readA[s] = rounded(sigmoid(float(read.read[s])));
-        if (shortcut.read) readB[s] = rounded(sigmoid(float(shortcut.read[s])));
-    }
     #pragma unroll
     for (int t = 0; t < Hidden / N; ++t) {
         int i = t * N + threadIdx.x;
@@ -34,10 +28,10 @@ __global__ void WideRead(Work batch, Connection prev, Connection read, Connectio
             if (Embed) {
                 r = id < 0 ? (*w.images)[size_t(-id - 1) * Hidden + i] : embedding[id * Hidden + i];
             } else {
-                r = BF(fmaf(u, write[s], float(r) * keep[s]));
+                r = BF(fmaf(u, prev.gains.write[s], float(r) * prev.gains.keep[s]));
             }
-            a = fmaf(readA[s], float(r), a);
-            if (shortcut.read) b = fmaf(readB[s], float(r), b);
+            a = fmaf(read.gains.read[s], float(r), a);
+            if (shortcut.read) b = fmaf(shortcut.gains.read[s], float(r), b);
         }
         x[t] = rounded(a);
         ss += x[t] * x[t];
@@ -46,8 +40,21 @@ __global__ void WideRead(Work batch, Connection prev, Connection read, Connectio
             sy += y[t] * y[t];
         }
     }
-    float inv = rsqrtf(blockSum(ss) / Hidden + Eps);
-    float invY = shortcut.read ? rsqrtf(blockSum(sy) / Hidden + Eps) : 0.f;
+    // Both norms use the same reduction tree. Publish both warp sums
+    // before the barrier so the shortcut needs no extra block sync.
+    __shared__ float sums[2][N / 32];
+    int lane = threadIdx.x & 31;
+    ss = warpSum(ss);
+    if (shortcut.read) sy = warpSum(sy);
+    if (!lane) {
+        sums[0][threadIdx.x / 32] = ss;
+        if (shortcut.read) sums[1][threadIdx.x / 32] = sy;
+    }
+    __syncthreads();
+    ss = warpSum(lane < N / 32 ? sums[0][lane] : 0.f);
+    if (shortcut.read) sy = warpSum(lane < N / 32 ? sums[1][lane] : 0.f);
+    float inv = rsqrtf(ss / Hidden + Eps);
+    float invY = shortcut.read ? rsqrtf(sy / Hidden + Eps) : 0.f;
     float sum = 0.f;
     #pragma unroll
     for (int t = 0; t < Hidden / N; ++t) {
@@ -74,7 +81,7 @@ __global__ void WideRead(Work batch, Connection prev, Connection read, Connectio
             w.indexQ[i] = activation8(rounded(x[t] * norm * float(qw[i]) + float(qb[i])));
         }
     }
-    if (!read.write && !threadIdx.x && !blockIdx.z) *w.position += gridDim.z;
+    if (!read.write && !threadIdx.x && !blockIdx.z) *w.position += count;
 }
 
 __device__ inline float vocabValue(unsigned code) {
@@ -112,19 +119,23 @@ __global__ void ExpandRows(PackedRows packed, int first, BF *dst) {
     reinterpret_cast<Vec8 *>(dst + blockIdx.x * Hidden)[threadIdx.x] = a;
 }
 
-template<int N, class T>
+template<int N, int Dim = Hidden, int Pitch = Dim, class T>
 __device__ inline void packedDot(const BF *input, PackedRows head, int row, T *out, int stride) {
+    static_assert(Hidden % Dim == 0 && Dim % 256 == 0 && Pitch >= Dim);
+    // Narrow matrix rows share a layout entry but never a 256-value block.
+    constexpr int RowsPerSpan = Hidden / Dim;
     int lane = threadIdx.x & 31;
-    auto meta = head.rows[row];
+    auto meta = head.rows[row / RowsPerSpan];
+    int offset = row % RowsPerSpan * (Dim / 256);
     float sum[N] = {};
     // Larger verification blocks already have enough independent sums.
     #pragma unroll (N >= 8 ? 1 : 4)
-    for (int b = 0; b < PackedRows::Blocks; ++b) {
+    for (int b = 0; b < Dim / 256; ++b) {
         float weight[8];
-        unpackBlock(head, meta, b, lane, weight);
+        unpackBlock(head, meta, b + offset, lane, weight);
         #pragma unroll
         for (int j = 0; j < N; ++j) {
-            Vec8 x = reinterpret_cast<const Vec8 *>(input + j * Hidden)[b * 32 + lane];
+            Vec8 x = reinterpret_cast<const Vec8 *>(input + j * Pitch)[b * 32 + lane];
             #pragma unroll
             for (int k = 0; k < 8; ++k) sum[j] = fmaf(weight[k], float(x.a[k]), sum[j]);
         }
@@ -251,8 +262,9 @@ __global__ void PrepareGDP(Work w, Layer l) {
 // A z slice owns one lane. Rollback slots use the configured depth
 // regardless of the current verification width.
 struct DecodeState {
-    float *state[4];
-    BF *history[4];
+    const VerifyPlan *plan;
+    float *state[MaxDecodeBatch];
+    BF *history[MaxDecodeBatch];
     int pitch;
 };
 
@@ -260,6 +272,10 @@ constexpr int RowsPerBlock = 4;
 template<bool Verify>
 __global__ void DeltaProduct(Work batch, Layer l, int count, const __grid_constant__ DecodeState lanes = {}, float *saved = nullptr) {
     int seq = blockIdx.z, first = seq * count;
+    if (Verify && lanes.plan) {
+        first = lanes.plan->offsets[seq];
+        count = lanes.plan->size(seq);
+    }
     int h = blockIdx.x;
     if (h == Heads) {
         route(batch.row(first), l.routerBias);

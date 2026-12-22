@@ -31,8 +31,11 @@ struct Prompt {
 struct Stats {
     uint64_t hits, misses, gpuBytes, hostBytes, slots, reused, baseSlots, elastic, backend;
 };
+// Larger batches use ordinary decode or adaptive greedy verification.
+inline constexpr int MaxUniformDraftBatch = 4;
+inline constexpr int MaxDecodeBatch = 16;
 struct DraftStats {
-    uint64_t drafted, accepted, batches[4][4]; // [batch-1][draft width], 0 is ordinary decode
+    uint64_t drafted, accepted, batches[MaxDecodeBatch][4]; // [batch-1][maximum draft width], 0 is ordinary decode
 };
 class Engine;
 Engine *open(const Config &);
@@ -54,7 +57,12 @@ int prefill(Engine *, Prompt *prompts, int count);
 // keep the prompt unchanged and resume it before starting any other Prefill.
 // release(m, prompt.lane) cancels a suspended prompt.
 bool prefillSlice(Engine *, Prompt &prompt);
-// Lanes must be unique, ascending, active. Output is request-major (stride width+1).
+// Maximum group for batch() and adaptive greedy speculate(). Prefill stays at four.
+int decodeWidth(const Engine *);
+// Lanes must be unique, ascending, active. Speculation returns the maximum
+// draft width. Read counts[j] tokens at out + j * (width + 1) per request.
+// batch() also supports sampling at decodeWidth(). Only sampled or
+// fixed-width speculate() calls are limited to MaxUniformDraftBatch.
 void batch(Engine *, int count, const int *lanes, int *out, const Sampling *sampling = nullptr);
 int speculate(Engine *, int count, const int *lanes, int limit, float minP, int *out, int *counts,
               const Sampling *sampling = nullptr);

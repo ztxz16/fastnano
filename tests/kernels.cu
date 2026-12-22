@@ -1,6 +1,10 @@
 // Standalone checks for the fused fastnano kernels, without a model checkpoint.
 #include "attention.cuh"
 #include "batch.cuh"
+#include "selection.cuh"
+#include "sparse_down.cuh"
+#include "grouped_up.cuh"
+#include <cstring>
 #include "grouped.cuh"
 #include "routes.cuh"
 #include "lru.cuh"
@@ -17,12 +21,6 @@
 #include <vector>
 
 using namespace fastnano;
-
-#ifndef FASTNANO_SM7X
-static void check(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-}
-#endif
 
 static void expect(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
@@ -171,7 +169,6 @@ static void testParallelSelection() {
     }
 }
 
-#ifdef FASTNANO_SM7X
 static void testPackedIndex() {
     constexpr int width = 3, rows = 6, cap = Top + 113;
     Buffers b;
@@ -188,9 +185,10 @@ static void testPackedIndex() {
     std::mt19937 rng(730);
     auto value = [&] { return BF(float(int(rng() % 65536) - 32768) / 32768.f); };
     for (int i = 0; i < rows * GDP; ++i) w.projected[i] = value();
-    BF *packed[2];
+    BF *packed[2], *plain[2];
     for (int i = 0; i < 2; ++i) {
         auto *keys = b.make<BF>(cap * Index);
+        plain[i] = keys;
         packed[i] = b.make<BF>(cap * Index);
         batch.spans[i] = {pos + i, keys, nullptr};
         for (int j = 0; j < cap * Index; ++j) {
@@ -203,14 +201,43 @@ static void testPackedIndex() {
     IndexScores<<<dim3(16, 1, rows), 128>>>(w, nullptr, 0, batch);
     check(cudaDeviceSynchronize());
     std::vector<unsigned> reference(w.scores, w.scores + rows * cap);
+    check(cudaMemset(w.scores, 0, rows * cap * sizeof(unsigned)));
+    TiledIndex<1><<<dim3(width, 32, 2), 128>>>(w, nullptr, 0, width, batch);
+    check(cudaDeviceSynchronize());
+    expect(std::equal(reference.begin(), reference.end(), w.scores), "multi-lane index scores");
     for (int i = 0; i < 2; ++i) batch.spans[i].index = packed[i];
     check(cudaMemset(w.scores, 0, rows * cap * sizeof(unsigned)));
     TiledIndex<2, GDP, true><<<dim3(2, 32, 2), 128>>>(w, nullptr, 0, width, batch);
     check(cudaDeviceSynchronize());
     expect(std::equal(reference.begin(), reference.end(), w.scores), "packed multi-lane index scores");
+    // The same grid handles different per-request prefix lengths. Compare
+    // with independently launched, uncompressed single-request lookups.
+    auto *plan = b.make<VerifyPlan>(1);
+    batch.width = 1;
+    batch.plan = plan;
+    for (int split : {3, 5, 4}) {
+        // On Windows the CPU cannot read managed memory during a launch.
+        VerifyPlan local{};
+        local.offsets[1] = split;
+        local.offsets[2] = rows;
+        for (int j = 0; j < rows; ++j) local.owner[j] = int(j >= split);
+        *plan = local;
+        check(cudaMemset(w.scores, 0, rows * cap * sizeof(unsigned)));
+        for (int j = 0; j < 2; ++j) {
+            Work part = w;
+            part.position = pos + j;
+            part.projected += local.offsets[j] * GDP;
+            part.scores += local.offsets[j] * cap;
+            IndexScores<<<dim3(16, 1, local.size(j)), 128>>>(part, plain[j], 0);
+        }
+        check(cudaDeviceSynchronize());
+        std::copy_n(w.scores, rows * cap, reference.begin());
+        check(cudaMemset(w.scores, 0, rows * cap * sizeof(unsigned)));
+        TiledIndex<1, GDP, true><<<dim3(1, 32, rows), 128>>>(w, nullptr, 0, 1, batch);
+        check(cudaDeviceSynchronize());
+        expect(std::equal(reference.begin(), reference.end(), w.scores), "variable-width index scores");
+    }
 }
-#endif
-
 template<int N, int Dim>
 __global__ void checkPackedDot(BF *w, unsigned char *packed, BF *out, int rows) {
     int r = rowId();
@@ -348,7 +375,7 @@ static void testPrefillAttention() {
 #ifdef FASTNANO_SM7X
         if (tensor) TiledIndex<3><<<dim3((n + 2) / 3, 128), 128>>>(w, l.index, 0, n);
 #else
-        if (tensor) PrefillIndex<<<dim3(5, (n + 3) / 4), 128>>>(w, l.index, 0, n);
+        if (tensor) PrefillIndex<<<dim3(5, indexGroups(n)), 128>>>(w, l.index, 0, n);
 #endif
         else IndexScores<<<dim3(5, 1, n), 128>>>(w, l.index, 0);
         SelectPositions<<<dim3(1, 1, n), 256>>>(w);
@@ -492,6 +519,28 @@ static void testIndexBatch() {
     for (int i = 0; i < capacity * Index; ++i) keys[i] = BF(float(int(rng() % 7) - 3));
     for (int t = first; t < first + span; ++t)
         for (int i = QKV; i < Sparse; ++i) w.projected[t * GDP + i] = BF(float(int(rng() % 9) - 4));
+#ifndef FASTNANO_SM7X
+    // Compare both halves of the warp tile with four-token launches.
+    // With all-negative mixing weights, a zero ReLU output produces
+    // negative zero in the MMA path. Preserve its exact score key.
+    int negative = first + IndexTokens;
+    std::fill_n(w.projected + negative * GDP + QKV, 4 * Index, BF(0.f));
+    std::fill_n(w.projected + negative * GDP + QKV + 5 * Index, 4, BF(-1.f));
+    auto score = [&](int group) {
+        check(cudaMemset(w.scores, 0, span * capacity * sizeof(unsigned)));
+        for (int offset = 0; offset < span; offset += group) {
+            Work part = w;
+            part.scores += offset * capacity;
+            int n = std::min(group, span - offset);
+            PrefillIndex<<<dim3(8, indexGroups(n)), 128>>>(part, keys, first + offset, n);
+        }
+        check(cudaDeviceSynchronize());
+    };
+    score(4);
+    std::vector<unsigned> scores(w.scores, w.scores + span * capacity);
+    score(span);
+    expect(std::equal(scores.begin(), scores.end(), w.scores), "index scores across warp tiles");
+#endif
     auto run = [&](int group) {
         check(cudaMemset(w.indices, 0xff, (first + span) * Top * sizeof(int)));
         for (int at = first; at < first + span; at += group) {
@@ -499,7 +548,7 @@ static void testIndexBatch() {
 #ifdef FASTNANO_SM7X
             TiledIndex<3><<<dim3((n + 2) / 3, 128), 128>>>(w, keys, at, n);
 #else
-            PrefillIndex<<<dim3(8, (n + 3) / 4), 128>>>(w, keys, at, n);
+            PrefillIndex<<<dim3(8, indexGroups(n)), 128>>>(w, keys, at, n);
 #endif
             SelectPositions<<<dim3(1, 1, n), 256>>>(w, at);
         }
@@ -529,7 +578,7 @@ static void testIndexBatch() {
     TiledIndex<2, pitch, true><<<dim3((span + 1) / 2, 128), 128>>>(w, packed, first, span);
 #else
     w.projected = queries;
-    PrefillIndex<pitch><<<dim3(8, (span + 3) / 4), 128>>>(w, keys, first, span);
+    PrefillIndex<pitch><<<dim3(8, indexGroups(span)), 128>>>(w, keys, first, span);
 #endif
     SelectPositions<<<dim3(1, 1, span), 256>>>(w, first);
     check(cudaDeviceSynchronize());
@@ -575,6 +624,21 @@ static void testRouterAndCache() {
     }
     for (int i = 0; i < CacheRow; ++i)
         expect(float(l.kv[i]) == (i < 2 * Head ? 1.f : -.5f), "sparse KV or normalized index key");
+
+    // Two zero scores in different warps, followed by tied negative
+    // scores. Non-finite corrected scores are excluded from both groups.
+    std::fill_n(w.router, Experts, 0.f);
+    std::fill_n(l.routerBias, Experts, -1.5f);
+    l.routerBias[0] = NAN;
+    l.routerBias[1] = INFINITY;
+    l.routerBias[8] = l.routerBias[137] = -.5f;
+    SparseCache<<<10, Experts>>>(w, l);
+    check(cudaDeviceSynchronize());
+    int expected[] = {8, 137, 2, 3, 4, 5, 6, 7, 9, 10};
+    for (int j = 0; j < Selected; ++j) {
+        expect(w.routes[j] == expected[j], "negative router scores and ties");
+        expect(std::abs(w.weights[j] - 3.16f / Selected) < 1.e-6f, "tied router weights");
+    }
 }
 
 __global__ void expertRow(const unsigned char *w, const unsigned char *s, const BF *x, float *y) {
@@ -798,7 +862,53 @@ static void testJobCapacity() {
     }
 }
 
-static void testGrouped(bool direct) {
+__global__ void referenceUp(Work w, Layer l) {
+    int id = blockIdx.y, row = rowId();
+    const auto &rec = l.expert(w.routes[id]);
+    float v = expertDot<Latent>(rec.w1, rec.s1, w.latent + id / Selected * Latent, row);
+    if (!(threadIdx.x & 31)) w.expertUp[id * ExpertDim + row] = clampRelu2(v);
+}
+
+static void testGroupedUp(Buffers &b, Work w, Layer l, int routes) {
+    // Use a copy of the work view. Prefill still needs the original W1
+    // activations and the tensor-tile permutation after this test.
+    const size_t count = size_t(routes) * ExpertDim;
+    w.expertUp = b.make<BF>(count);
+    w.jobs = b.make<Job>(routes);
+    w.numJobs = b.make<int>(1);
+    int jobs = 0;
+    for (int e : {0, 1}) {
+        std::vector<int> ids;
+        for (int i = 0; i < routes; ++i)
+            if (w.routes[i] == e) ids.push_back(i);
+        // Exercise every job width, the padded third row, and IDs >=128.
+        for (int i = 0; i < int(ids.size()); ) {
+            int n = std::min(1 + jobs % 4, int(ids.size()) - i);
+            unsigned packed = 0;
+            for (int j = 0; j < n; ++j) packed |= unsigned(ids[i++]) << (8 * j);
+            w.jobs[jobs++] = {e * l.expertStride, n, int(packed)};
+        }
+    }
+    *w.numJobs = jobs;
+    referenceUp<<<dim3(ExpertDim / 4, routes), 128>>>(w, l);
+    check(cudaDeviceSynchronize());
+    std::vector<BF> reference(w.expertUp, w.expertUp + count);
+    for (int grid : {6, 12}) {
+        check(cudaMemset(w.expertUp, 0xff, count * sizeof(BF)));
+        GroupedUp<<<dim3(ExpertDim / 16, grid), 128>>>(w, l.records);
+        check(cudaDeviceSynchronize());
+        expect(!std::memcmp(reference.data(), w.expertUp, count * sizeof(BF)), "grouped decode W1");
+    }
+}
+
+__global__ void referenceDown(Work w, Layer l) {
+    int id = blockIdx.y, row = rowId();
+    const auto &rec = l.expert(w.routes[id]);
+    float value = expertDot<ExpertDim>(rec.w2, rec.s2, w.expertUp + id * ExpertDim, row);
+    if (!(threadIdx.x & 31)) w.expertDown[id * Latent + row] = BF(value);
+}
+
+static void testGrouped(bool direct, bool sparse = false) {
     Buffers b;
     // Two distinct experts, a full tile plus a tail, and non-contiguous slots.
     constexpr int n = 13, routes = n * Selected;
@@ -810,16 +920,18 @@ static void testGrouped(bool direct) {
     w.latent = b.make<BF>(n * Latent);
     w.expertUp = b.make<BF>(routes * ExpertDim);
     w.expertDown = b.make<BF>(routes * Latent);
-    l.records = b.make<Expert>(2);
-    l.expertStride = 1;
+    l.records = b.make<Expert>(sparse ? 3 : 2);
+    l.expertStride = sparse ? 2 : 1;
     w.order = b.make<int>(routes);
     w.sorted = b.make<int>(3 * Experts);
     auto *resident = b.make<int>(Experts);
     std::fill_n(resident, Experts, -1);
     resident[1] = 0;
     std::mt19937 rng(321);
-    for (int i = 0; i < routes; ++i) w.routes[i] = rng() % 2;
+    // 33 and 97 rows give both full and short tensor tiles on SM120.
+    for (int i = 0; i < routes; ++i) w.routes[i] = sparse ? i % 4 == 0 : rng() % 2;
     for (int i = 0; i < n * Latent; ++i) w.latent[i] = BF(float(int(rng() % 7) - 3) / 8.f);
+    auto weightsRng = rng;
     for (int e = 0; e < 2; ++e) {
         auto &rec = l.expert(e);
         for (auto &v : rec.w1) v = rng();
@@ -859,6 +971,59 @@ static void testGrouped(bool direct) {
                        "grouped MXFP4 expert, scale or scatter");
             }
         }
+    }
+    if (sparse) {
+        testGroupedUp(b, w, l, routes);
+        constexpr int count = routes * Latent;
+        std::vector<BF> tensor(w.expertDown, w.expertDown + count);
+        // Exact zero, isolated nonzero halves of a pair, and very small
+        // activations must all follow the original FP32 reduction.
+        std::fill_n(w.expertUp, ExpertDim, BF(0.f));
+        w.expertUp[0] = BF(0x1p-40f);
+        w.expertUp[ExpertDim - 1] = BF(3.5f);
+        referenceDown<<<dim3(Latent / 4, routes), 128>>>(w, l);
+        check(cudaDeviceSynchronize());
+        std::vector<BF> reference(w.expertDown, w.expertDown + count);
+        auto *records = l.records;
+        prepareDownWeights(l, 2);
+        check(cudaDeviceSynchronize());
+        expect(l.pairDown && records == l.records, "W2 storage changed");
+        // Regenerate checkpoint bytes without keeping a second weight matrix.
+        // Check all nibbles and scales, including inactive columns and strip edges.
+        for (int e = 0; e < 2; ++e) {
+            const auto &rec = l.expert(e);
+            for (auto v : rec.w1) expect(v == (weightsRng() & 255), "W2 packing changed W1");
+            auto packedRow = [](int row) {
+                return row / 64 * 64 + row % 8 * 8 + row % 64 / 32 * 4 + row % 16 / 8 * 2 + row % 32 / 16;
+            };
+            for (int r = 0; r < Latent; ++r) {
+                int p = packedRow(r);
+                auto *data = rec.w2 + (p / 256) * (256 * ExpertDim / 2) + (p % 256) / 2;
+                for (int k = 0; k < ExpertDim; k += 2) {
+                    int lo = data[k * 128] >> (4 * (p % 2));
+                    int hi = data[(k + 1) * 128] >> (4 * (p % 2));
+                    expect(((lo & 15) | ((hi & 15) << 4)) == (weightsRng() & 255), "W2 packing");
+                }
+            }
+            for (auto v : rec.s1) expect(v == 120 + weightsRng() % 3, "W2 packing changed W1 scales");
+            for (int r = 0; r < Latent; ++r) {
+                int p = packedRow(r);
+                for (int k = 0; k < ExpertDim / 32; ++k)
+                    expect(rec.s2[(p / 256 * 128 + k) * 256 + p % 256] == 120 + weightsRng() % 3, "W2 scale");
+            }
+        }
+        auto compareDown = [&]<int Outputs>() {
+            check(cudaMemset(w.expertDown, 0xff, count * sizeof(BF)));
+            SparseDown<Outputs><<<dim3(Latent / (Outputs * 32), routes), 512>>>(w, l.records, l.expertStride);
+            check(cudaDeviceSynchronize());
+            expect(!std::memcmp(reference.data(), w.expertDown, count * sizeof(BF)), "sparse decode W2");
+        };
+        compareDown.operator()<4>();
+        compareDown.operator()<8>();
+        TensorExpert<true><<<dim3(ExpertDim / TensorColumns, maxJobs(routes)), 128>>>(w, l);
+        TensorExpert<false, true><<<dim3(Latent / PairColumns, maxJobs(routes)), 128>>>(w, l);
+        check(cudaDeviceSynchronize());
+        expect(!std::memcmp(tensor.data(), w.expertDown, count * sizeof(BF)), "transposed prefill W2");
     }
 #if FASTNANO_SM7X == 75
     // Exercise the single-GPU exact fallback with mixed and partial
@@ -972,6 +1137,133 @@ static void testRecurrence() {
     }
 }
 
+// The tiled layout interleaves eight rows. Check the integer scores and
+// stripe maxima directly, so a wrong bound cannot hide behind a rescan.
+template<int Dense>
+static void testHeadBounds(bool checkTiles) {
+    constexpr int rows = 1024, batch = HeadBounds::Rows;
+    Buffers b;
+    auto *weight = b.make<BF>(rows * Hidden);
+    Work ref{}, out{};
+    ref.input = out.input = b.make<BF>(batch * Hidden);
+    ref.logits = b.make<float>(batch * Vocab);
+    out.logits = b.make<float>(batch * Vocab);
+    HeadBounds bounds;
+    bounds.codes = b.make<int>(headCodeWords(rows, Dense) + 2 * batch * (Hidden / 4));
+    bounds.stats = b.make<float4>(rows + batch);
+    bounds.best = b.make<unsigned>(batch * HeadBounds::Stripes);
+    std::mt19937 gen(633);
+    std::normal_distribution<float> normal(0.f, .013f);
+    for (int i = 0; i < rows * Hidden; ++i) weight[i] = BF(normal(gen));
+    for (int i = 0; i < batch * Hidden; ++i) ref.input[i] = BF(normal(gen));
+    // Two tied winners in distinct warps, one nearly identical candidate,
+    // a zero vector and a tiny vector outside the supported scale range.
+    for (int row : {7, 35, 771}) std::copy_n(ref.input, Hidden, weight + row * Hidden);
+    weight[35 * Hidden] = BF(0.f);
+    std::fill_n(ref.input + 2 * Hidden, Hidden, BF(0.f));
+    std::fill_n(ref.input + 3 * Hidden, Hidden, BF(1.e-15f));
+    weight[500 * Hidden] = BF(1.e-14f);
+    std::fill_n(weight + 678 * Hidden, Hidden, BF(0.f));
+    BoundVectors<Dense><<<rows, 256>>>(weight, bounds, 0);
+    BatchVocabulary<batch><<<rows / 4, 128>>>(ref, weight, Vocab);
+    check(cudaDeviceSynchronize());
+    // A proposal only reads a prefix. Activation scratch must not
+    // overwrite the unscored suffix used by the next target verification.
+    constexpr int prefix = rows / 2;
+    auto *suffix = bounds.codes + prefix * (Hidden / 4);
+    std::vector<int> saved(suffix, suffix + 2 * (Hidden / 4));
+    BoundVectors<Dense><<<1, 256>>>(ref.input, bounds, rows);
+    BoundScores<1, rows, true, Dense><<<prefix / 4, 128>>>(bounds, out.logits);
+    check(cudaDeviceSynchronize());
+    expect(std::equal(saved.begin(), saved.end(), suffix), "draft overwrote target codes");
+    expect(std::max_element(out.logits, out.logits + prefix) == out.logits + 7, "draft scores");
+    auto checkSplit = [&](HeadBounds h) {
+        constexpr int blocks = rows * Hidden / (256 * 8);
+        auto *status = b.make<unsigned>(1);
+        h.starts = b.make<unsigned>(rows * Hidden / 256);
+        *status = 0;
+        PackRemainder<Dense, true><<<blocks, 256>>>(h, weight, status);
+        check(cudaDeviceSynchronize());
+        h.high = b.make<unsigned char>(*status);
+        h.delta = b.make<uint2>(rows * Hidden / 8);
+        PackRemainder<Dense, false><<<blocks, 256>>>(h, weight, nullptr);
+        check(cudaMemset(status, 0, sizeof(unsigned)));
+        CheckRemainder<Dense><<<blocks, 256>>>(h, weight, status);
+        SplitVocabulary<batch, Dense><<<rows / 4, 128>>>(out, h, Vocab);
+        check(cudaDeviceSynchronize());
+        expect(!*status, "vocabulary remainder");
+        for (int j = 0; j < batch; ++j)
+            expect(!std::memcmp(ref.logits + j * Vocab, out.logits + j * Vocab, rows * sizeof(float)),
+                   "lossless vocabulary logits");
+        for (int k : {1, 20, HeadBounds::MaxK}) {
+            boundedScores<batch, rows, Dense>(out, h, k, nullptr);
+            check(cudaDeviceSynchronize());
+            for (int j = 0; j < batch; ++j) {
+                float *raw = ref.logits + j * Vocab, *scores = out.logits + j * Vocab;
+                std::vector<float> sorted(raw, raw + rows);
+                std::sort(sorted.begin(), sorted.end());
+                float cutoff = sorted[rows - k];
+                int skipped = 0;
+                for (int i = 0; i < rows; ++i) {
+                    if (scores[i] == -INFINITY) {
+                        ++skipped;
+                        expect(raw[i] < cutoff, "filter lost a possible top-k token");
+                    } else expect(scores[i] == raw[i], "candidate must use the exact dot");
+                }
+                if (j == 0 && k == 1)
+                    expect(skipped > 0 && scores[7] == cutoff && scores[771] == cutoff, "greedy ties");
+                if (j == 2 || j == 3) expect(skipped == 0, "fallback for out-of-range vectors");
+            }
+        }
+    };
+    checkSplit(bounds);
+    if (checkTiles) {
+        HeadBounds tiled = bounds;
+        tiled.tiled = true;
+        tiled.codes = b.make<int>(headCodeWords(rows, Dense) + 2 * batch * (Hidden / 4));
+        tiled.best = b.make<unsigned>(batch * HeadBounds::Stripes);
+        auto *scores = b.make<float>(batch * Vocab);
+        BoundVectors<Dense><<<rows, 256>>>(weight, tiled, 0);
+        auto compare = [&]<int N, bool draft>() {
+            constexpr int n = draft ? prefix : rows;
+            constexpr int stripes = N * HeadBounds::Stripes;
+            for (auto h : {bounds, tiled}) {
+                BoundVectors<Dense><<<N, 256>>>(ref.input, h, rows);
+                check(cudaMemset(h.best, 0, stripes * sizeof(unsigned)));
+                scoreBounds<N, rows, draft, Dense>(h, h.tiled ? scores : out.logits, n, nullptr);
+            }
+            check(cudaDeviceSynchronize());
+            expect(std::equal(bounds.best, bounds.best + stripes, tiled.best), "tiled stripe maxima");
+            for (int j = 0; j < N; ++j)
+                expect(std::equal(scores + j * Vocab, scores + j * Vocab + n, out.logits + j * Vocab),
+                       "tiled integer scores");
+        };
+        compare.template operator()<1, true>();
+        compare.template operator()<6, true>();
+        compare.template operator()<9, false>();
+        compare.template operator()<15, false>();
+        compare.template operator()<16, false>();
+        checkSplit(tiled);
+    }
+}
+
+template<int Dim, int Pitch>
+__global__ void compareProjection(const BF *input, const BF *weights, PackedRows packed, float *out) {
+    int row = rowId(), rows = gridDim.x * 4;
+    dotRows<4, Dim>(weights + row * Dim, input, Pitch, out + row, rows);
+    packedDot<4, Dim, Pitch>(input, packed, row, out + 4 * rows + row, rows);
+}
+
+template<int N>
+__global__ void comparePaired(const BF *input, const BF *weights, PackedRows packed, float *out) {
+    int row = rowId();
+    dotRows<N, Hidden>(weights + row * Hidden, input, 2 * Hidden, out + row, 4);
+    if (row >= 2) return;
+    row *= 2;
+    pairedRows<N, Hidden, 2 * Hidden>(weights, nullptr, row, 4, input, out + 4 * N + row, 4);
+    pairedRows<N, Hidden, 2 * Hidden, false, true>(nullptr, nullptr, row, 4, input, out + 8 * N + row, 4, packed);
+}
+
 static void testVocabulary() {
     constexpr int rows = 4, stride = 9;
     Buffers b;
@@ -999,6 +1291,33 @@ static void testVocabulary() {
     ExpandRows<<<rows, VocabHead::Blocks * 32>>>({nullptr, layout, data}, 0, reinterpret_cast<BF *>(restored));
     check(cudaDeviceSynchronize());
     expect(std::equal(bits, bits + rows * Hidden, restored), "lossless projection including signed zeros");
+    auto projection = [&]<int Dim, int Pitch>() {
+        constexpr int count = rows * Hidden / Dim;
+        auto *input = b.make<BF>(4 * Pitch);
+        auto *out = b.make<float>(8 * count);
+        for (int i = 0; i < 4 * Pitch; ++i) input[i] = BF(float(i % 73 - 36) / 32);
+        compareProjection<Dim, Pitch><<<count / 4, 128>>>(input, reinterpret_cast<BF *>(bits),
+                                                         {nullptr, layout, data}, out);
+        check(cudaDeviceSynchronize());
+        expect(std::equal(out, out + 4 * count, out + 4 * count), "packed verification projection");
+    };
+    projection.operator()<Heads * V, Queries>();
+    projection.operator()<Hidden, 2 * Hidden>();
+    projection.operator()<Latent, Latent>();
+    auto wide = [&]<int N>() {
+        auto *input = b.make<BF>(N * 2 * Hidden);
+        auto *out = b.make<float>(N * 3 * rows);
+        for (int i = 0; i < N * 2 * Hidden; ++i) input[i] = BF(float(i % 167 - 83) / 63);
+        comparePaired<N><<<1, 128>>>(input, reinterpret_cast<BF *>(bits), {nullptr, layout, data}, out);
+        check(cudaDeviceSynchronize());
+        for (int j : {1, 2})
+            expect(!std::memcmp(out, out + j * rows * N, rows * N * sizeof(float)), "paired projection tree");
+    };
+    wide.operator()<8>();
+    wide.operator()<9>();
+    wide.operator()<12>();
+    wide.operator()<15>();
+    wide.operator()<16>();
     auto compare = [&]<int N>() {
         BatchVocabulary<N><<<1, rows * 32>>>(ref, reinterpret_cast<BF *>(bits), stride);
         PackedVocabulary<N><<<1, rows * 32>>>(packed, {nullptr, layout, data}, stride);
@@ -1016,10 +1335,12 @@ static void testVocabulary() {
     auto *list = b.make<Candidates>(1);
     list->size = rows;
     for (int i = 0; i < rows; ++i) list->ids[i] = Vocab / 2 + i;
-    packed.logits = b.make<float>(Common + rows);
-    RecentVocabulary<<<1, rows * 32>>>(packed, {}, list, {nullptr, layout, data});
-    check(cudaDeviceSynchronize());
-    expect(std::equal(ref.logits, ref.logits + rows, packed.logits + Common), "peer draft row mapping");
+    packed.logits = b.make<float>(DraftCommon + rows);
+    for (int common : {Common, DraftCommon}) {
+        RecentVocabulary<<<1, rows * 32>>>(packed, {}, list, {nullptr, layout, data}, false, common);
+        check(cudaDeviceSynchronize());
+        expect(std::equal(ref.logits, ref.logits + rows, packed.logits + common), "peer draft row mapping");
+    }
     // Sampled proposals use full-vocabulary coordinates, including on the
     // second shard. A stale high logit outside the list must be invisible.
     packed.logits = b.make<float>(Vocab);
@@ -1039,9 +1360,9 @@ static void testCandidates() {
     auto *tokens = buffers.make<int>(Recent + 2);
     auto *position = buffers.make<int>(1);
     auto *list = buffers.make<Candidates>(1);
-    auto collect = [&](int last) {
+    auto collect = [&](int last, int common = Common) {
         *position = last;
-        CollectCandidates<<<1, 512>>>(tokens, position, list);
+        CollectCandidates<<<1, 512>>>(tokens, position, list, common);
         check(cudaDeviceSynchronize());
     };
     int inputs[] = {-1, Common - 1, Vocab, Common + 19, Common, Vocab - 1, Common};
@@ -1051,6 +1372,11 @@ static void testCandidates() {
     collect(6);
     expect(list->size == 3 && list->ids[0] == Common && list->ids[1] == Common + 19 &&
            list->ids[2] == Vocab - 1, "distinct draft candidates in token order");
+    tokens[2] = DraftCommon - 1;
+    tokens[3] = DraftCommon;
+    collect(6, DraftCommon);
+    expect(list->size == 2 && list->ids[0] == DraftCommon && list->ids[1] == Vocab - 1,
+           "expanded shortlist excludes duplicate recent IDs");
     tokens[0] = Common;
     tokens[1] = Vocab - 1;
     for (int i = 0; i < Recent; ++i) tokens[i + 2] = Common + (Recent - i) * 53;
@@ -1074,12 +1400,14 @@ int main() try {
     testParallelSelection();
 #ifdef FASTNANO_SM7X
     testRepair();
-    testPackedIndex();
 #endif
+    testPackedIndex();
     testExpertWaves();
     testDensePack();
     testCandidates();
     testVocabulary();
+    testHeadBounds<DraftCommon>(prop.major >= 8);
+    testHeadBounds<512>(prop.major >= 8);
     testPeerPrefix();
     testPrefillAttention();
     testColdBatch();
@@ -1091,7 +1419,7 @@ int main() try {
     testHybridRoutes();
     testJobCapacity();
     testGrouped(false);
-    testGrouped(true);
+    testGrouped(true, prop.major == 12);
     testRecurrence();
     std::cout << "PASS fastnano\n";
     return 0;

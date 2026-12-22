@@ -62,15 +62,16 @@ struct Buffer {
 };
 
 struct Batch {
-    int lanes[4]{},count=0,remaining=0, sizes[4]{},tokens[16]{},stride=1;
-    Sampling params[4]{};
+    int lanes[MaxDecodeBatch]{},count=0,remaining=0,sizes[MaxDecodeBatch]{},stride=1;
+    int tokens[MaxDecodeBatch * 4]{};
+    Sampling params[MaxDecodeBatch]{};
     void push(int lane,int left,Sampling cfg) {
         remaining=count?std::min(left,remaining):left;
         lanes[count]=lane;params[count]=cfg;sizes[count]=1;++count;
     }
     void run(Engine *model,const Options &options) {
         auto sample=std::any_of(params,params+count,[](auto s){return s.temperature>0;}) ? params : nullptr;
-        if(options.config.mtp && remaining>1) {
+        if(options.config.mtp && remaining>1 && (count<=MaxUniformDraftBatch || (!sample && options.draft<0))) {
             stride=1+speculate(model,count,lanes,std::min(options.config.mtp,remaining-1),
                                options.draft,tokens,sizes,sample);
         } else if(count==1) tokens[0]=step(model,lanes[0],nullptr,1,false,sample);

@@ -18,18 +18,18 @@ static double seconds(Clock::time_point t) {
 }
 struct Case {
     int len, count;
-    int input[4], output[4];
-    int ids[4][4096];
-    int answer[4][193]{};
-    double times[4][193]{};
+    int input[MaxDecodeBatch], output[MaxDecodeBatch];
+    int ids[MaxDecodeBatch][4096];
+    int answer[MaxDecodeBatch][193]{};
+    double times[MaxDecodeBatch][193]{};
     void run(Engine *m, int depth, int rep) {
         auto before=draftStats(m);
-        int pos[4]{};
+        int pos[MaxDecodeBatch]{};
         auto start=Clock::now();
-        Prompt prompts[4];
+        Prompt prompts[MaxDecodeBatch];
         for (int i=0;i<count;++i) prompts[i]={ids[i],input[i],{},i};
         for (int first=0;first<count;) {
-            int n=prefill(m,prompts+first,count-first);
+            int n=prefill(m,prompts+first,std::min(4,count-first));
             double stamp=seconds(start);
             for (int i=first;i<first+n;++i) {
                 answer[i][0]=prompts[i].token;
@@ -39,8 +39,9 @@ struct Case {
             first+=n;
         }
         while(true) {
-            int n=0,remaining=193,lanes[4],out[16]{},sizes[4]={1,1,1,1},stride=1;
+            int n=0,remaining=193,lanes[MaxDecodeBatch],out[4*MaxDecodeBatch],sizes[MaxDecodeBatch],stride=1;
             for(int i=0;i<count;++i) if(pos[i]<output[i]) {
+                sizes[n]=1;
                 lanes[n++]=i;
                 remaining=std::min(remaining,output[i]-pos[i]);
             }
@@ -84,26 +85,28 @@ struct Case {
 };
 int main(int argc,char **argv) try {
     setvbuf(stdout,nullptr,_IONBF,0);
-    if(argc<3) { puts("fastnano_bench MODEL prompts.json [readers] [mtp] [rounds]");return 2; }
+    if(argc<3) { puts("fastnano_bench MODEL prompts.json [readers] [mtp] [rounds] [batch]");return 2; }
     Config cfg{};
     cfg.directory=argv[1]; cfg.batch=4; cfg.maxTokens=6144;
     if(argc>3) cfg.readers=atoi(argv[3]);
     if(argc>4) cfg.mtp=atoi(argv[4]);
     int reps=argc>5 ? atoi(argv[5]) : 5;
+    if(argc>6) cfg.batch=atoi(argv[6]);
+    if(cfg.batch<1 || cfg.batch>MaxDecodeBatch) throw std::runtime_error("invalid decode batch size");
     std::ifstream file(argv[2]);
     std::string blob((std::istreambuf_iterator<char>(file)),{});
     rapidjson::Document prompts;
     prompts.ParseInsitu(blob.data());
     if(!prompts.IsObject()) throw std::runtime_error("expected a JSON prompt map");
     std::vector<Case> cases;
-    for(int c=1;c<=4;++c) for(int s : {1024,4096,0}) {
-        if(!s && c!=4) continue;
+    for(int c=argc>6?cfg.batch:1;c<=cfg.batch;++c) for(int s : {1024,4096,0}) {
+        if(!s && c%4) continue;
         int lengths[]={1024,4096,2048,3072}, limits[]={65,193,129,129};
         Case &x=cases.emplace_back();
         x.len=s; x.count=c;
         for(int i=0;i<c;++i) {
-            x.input[i]=s?s:lengths[i];
-            x.output[i]=s?129:limits[i];
+            x.input[i]=s?s:lengths[i%4];
+            x.output[i]=s?129:limits[i%4];
             auto col=prompts.FindMember(std::to_string(x.input[i]).c_str());
             if(col==prompts.MemberEnd() || !col->value.IsArray() || col->value.Size()<=unsigned(i))
                 throw std::runtime_error("missing prompt");
@@ -118,6 +121,7 @@ int main(int argc,char **argv) try {
     auto start=Clock::now();
     std::unique_ptr<Engine,decltype(&fastnano::close)> engine(open(cfg),fastnano::close);
     auto m=engine.get();
+    if(cfg.batch>decodeWidth(m)) throw std::runtime_error("batch exceeds this engine's decode width");
     printf("load %.4f s readers %d gpuBytes %lu hostBytes %lu\n",seconds(start),cfg.readers,
            stats(m).gpuBytes,stats(m).hostBytes);
     start=Clock::now();
@@ -127,7 +131,7 @@ int main(int argc,char **argv) try {
     for(int rep=-1;rep<reps;++rep) {
         for(size_t i=0;i<cases.size();++i) {
             auto &x=cases[rep>=0 && rep%2 ? cases.size()-1-i : i];
-            int saved[4];
+            int saved[MaxDecodeBatch];
             if(rep<0) for(int j=0;j<x.count;++j) {saved[j]=x.output[j];x.output[j]=12;}
             x.run(m,cfg.mtp,rep);
             if(rep<0) for(int j=0;j<x.count;++j) x.output[j]=saved[j];

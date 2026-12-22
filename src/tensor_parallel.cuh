@@ -97,7 +97,7 @@ __global__ void DecodeJobs(Work w, Placement placement, int routes, const int *d
     if (!i) *w.numJobs = total | (pending << 16);
 }
 
-template<bool Up, int N>
+template<bool Up, int N, bool SingleVerify>
 __device__ __forceinline__ void decodeRows(Work w, const Expert &rec, Job job) {
     int row = rowId();
     constexpr int D = Up ? Latent : ExpertDim;
@@ -109,7 +109,7 @@ __device__ __forceinline__ void decodeRows(Work w, const Expert &rec, Job job) {
         ids[t] = (unsigned(job.first) >> (t < job.count ? 8 * t : 0)) & 255;
         inputs[t] = Up ? w.latent + ids[t] / Selected * D : w.expertUp + ids[t] * D;
     }
-    expertRows<D, N>(Up ? rec.w1 : rec.w2, Up ? rec.s1 : rec.s2, inputs, row, sum);
+    expertRows<D, N, false, SingleVerify>(Up ? rec.w1 : rec.w2, Up ? rec.s1 : rec.s2, inputs, row, sum);
     if (!(threadIdx.x & 31)) {
 #pragma unroll
         for (int t = 0; t < N; ++t) if (t < job.count) {
@@ -119,15 +119,15 @@ __device__ __forceinline__ void decodeRows(Work w, const Expert &rec, Job job) {
     }
 }
 
-template<bool Up>
+template<bool Up, bool SingleVerify = false>
 __global__ void DecodeExperts(Work w, const Expert *records, int back) {
     int count = (unsigned(*w.numJobs) >> (back ? 16 : 0)) & 65535;
     for (int i = blockIdx.y; i < count; i += gridDim.y) {
         Job job = w.jobs[back ? back - 1 - i : i];
         auto &rec = records[job.expert];
-        if (job.count == 1) decodeRows<Up, 1>(w, rec, job);
-        else if (job.count == 2) decodeRows<Up, 2>(w, rec, job);
-        else decodeRows<Up, 4>(w, rec, job);
+        if (job.count == 1) decodeRows<Up, 1, SingleVerify>(w, rec, job);
+        else if (job.count == 2) decodeRows<Up, 2, SingleVerify>(w, rec, job);
+        else decodeRows<Up, 4, SingleVerify>(w, rec, job);
     }
 }
 
@@ -141,7 +141,8 @@ inline void runDecodeJobs(Work w, const Expert *records, int routes, cudaStream_
 }
 
 template<bool Peer>
-inline void decodeExperts(Work w, const Expert *records, Placement placement, int n, cudaStream_t s) {
+inline void decodeExperts(Work w, const Expert *records, Placement placement, int n, cudaStream_t s,
+                          bool singleVerify = false) {
     int routes = n * Selected;
     if (n == 1 || routes > DecodeRoutes) {
         LocalExpert<true, Peer><<<dim3(ExpertDim / 4, routes), 128, 0, s>>>(w, records, placement);
@@ -149,7 +150,13 @@ inline void decodeExperts(Work w, const Expert *records, Placement placement, in
         return;
     }
     DecodeJobs<Peer><<<1, DecodeRoutes, 0, s>>>(w, placement, routes);
-    runDecodeJobs(w, records, routes, s);
+    if (singleVerify) {
+        // Bound both grids while the mixer is active on the other stream.
+        // Even W2 has 192 CTAs per job. Each grid strides over all jobs.
+        constexpr int jobs = 6;
+        DecodeExperts<true, true><<<dim3(ExpertDim / 4, jobs), 128, 0, s>>>(w, records, 0);
+        DecodeExperts<false, true><<<dim3(Latent / 4, jobs), 128, 0, s>>>(w, records, 0);
+    } else runDecodeJobs(w, records, routes, s);
 }
 
 __global__ void ReturnExperts(Work w, BF *dst) {

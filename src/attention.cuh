@@ -38,7 +38,7 @@ __global__ void SparseCache(Work batch, const __grid_constant__ Layer l, const _
     BF q = fp8(x, scale8(warpMax((i & 31) < 4 ? partial[i & 31] : 0.f)));
     int pos = lanes.position(w, blockIdx.z);
     if (group == 8) {
-        BF *index = lanes.width ? lanes.spans[blockIdx.z / lanes.width].index : l.index;
+        BF *index = lanes.width ? lanes.spans[lanes.plane(blockIdx.z)].index : l.index;
 #ifdef FASTNANO_SM7X
         // One 8-lane group scores a key. Store the four terms of each
         // original lane consecutively, including the draft and replay KV.
@@ -71,7 +71,7 @@ __global__ void IndexScores(Work batch, const BF *cache, int first, const __grid
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
     int r = rowId(), pos = lanes.position(w, token);
-    if (lanes.width) cache = lanes.spans[token / lanes.width].index;
+    if (lanes.width) cache = lanes.spans[lanes.plane(token)].index;
     if (pos < Top || r > pos) return;
     int lane = threadIdx.x & 31;
     const BF *p = w.projected + QKV;
@@ -106,7 +106,7 @@ __global__ void TiledIndex(Work batch, const BF *cache, int first, int count,
     int last = min(Tokens, count - token);
     int base = blockIdx.z * count;
     int pos = lanes.position(batch, first + base + token);
-    if (lanes.width) cache = lanes.spans[blockIdx.z].index;
+    if (lanes.width) cache = lanes.spans[lanes.plane(first + base + token)].index;
     int key = (blockIdx.y * blockDim.x + threadIdx.x) / Lanes;
     if (pos + last <= Top || (key & ~(Width - 1)) >= pos + last) return;
     int lane = threadIdx.x & (Lanes - 1);
@@ -837,35 +837,43 @@ __global__ void PrefillAttention(Work batch, Layer l, int first) {
 #endif
 }
 
-// One warp scores eight index keys against four queries of each of
-// four consecutive tokens. Share K reads and skip all fully masked tiles.
+// Reuse eight index keys across two groups of four tokens. Each group
+// keeps the original MMA order for all four queries of each token.
+constexpr int IndexTokens = 8;
+constexpr int indexGroups(int rows) { return (rows + IndexTokens - 1) / IndexTokens; }
+
 template<int Pitch = GDP>
 __global__ void PrefillIndex(Work batch, const BF *cache, int first, int count) {
 #if __CUDA_ARCH__ >= 800
-    static_assert(Index == 128);
-    int token = first + blockIdx.y * 4;
+    static_assert(Index == 128 && IndexTokens % 4 == 0);
+    int token = first + blockIdx.y * IndexTokens;
     int pos = *batch.position + token;
     int key = rowId() * 8;
-    int last = min(3, first + count - 1 - token);
+    int last = min(IndexTokens - 1, first + count - 1 - token);
     if (pos + last < Top || key > pos + last) return;
     int lane = threadIdx.x % 32, r = lane / 4, sub = lane % 4;
     const BF *queries = batch.projected + (Pitch == GDP ? QKV : 0);
-    const BF *q = queries + (token + min(r / 4, last)) * Pitch;
-    const BF *q1 = queries + (token + min(r / 4 + 2, last)) * Pitch;
+    const BF *q[IndexTokens / 2];
+    #pragma unroll
+    for (int b = 0; b < IndexTokens / 2; ++b)
+        q[b] = queries + (token + min(r / 4 + b * 2, last)) * Pitch;
     for (; key <= pos + last; key += gridDim.x * 32) {
         const BF *k = cache + min(key + r, pos + last) * Index;
-        float a[4] = {};
+        float a[IndexTokens / 4][4] = {};
         #pragma unroll
         for (int i = sub * 8; i < Index; i += 32) {
-            uint4 x = *reinterpret_cast<const uint4 *>(q + (r % 4) * Index + i);
-            uint4 y = *reinterpret_cast<const uint4 *>(q1 + (r % 4) * Index + i);
             uint4 z = *reinterpret_cast<const uint4 *>(k + i);
-            mma16x8(a, make_uint2(x.x, x.y), make_uint2(y.x, y.y), z.x, z.y);
-            mma16x8(a, make_uint2(x.z, x.w), make_uint2(y.z, y.w), z.z, z.w);
+            #pragma unroll
+            for (int b = 0; b < IndexTokens / 4; ++b) {
+                uint4 x = *reinterpret_cast<const uint4 *>(q[2 * b] + (r % 4) * Index + i);
+                uint4 y = *reinterpret_cast<const uint4 *>(q[2 * b + 1] + (r % 4) * Index + i);
+                mma16x8(a[b], make_uint2(x.x, x.y), make_uint2(y.x, y.y), z.x, z.y);
+                mma16x8(a[b], make_uint2(x.z, x.w), make_uint2(y.z, y.w), z.z, z.w);
+            }
         }
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float v = fmaxf(0.f, a[i]) * float((i < 2 ? q : q1)[5 * Index + r % 4]);
+        for (int i = 0; i < IndexTokens; ++i) {
+            float v = fmaxf(0.f, a[i / 4][i % 4]) * float(q[i / 2][5 * Index + r % 4]);
             v += __shfl_xor_sync(0xffffffff, v, 4);
             v += __shfl_xor_sync(0xffffffff, v, 8);
             int t = r / 4 + (i / 2) * 2, id = key + sub * 2 + i % 2;

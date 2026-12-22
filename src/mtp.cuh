@@ -2,6 +2,7 @@
 
 #include "prefill.cuh"
 #include "batch.cuh"
+#include "adaptive_draft.h"
 
 namespace fastnano {
 
@@ -19,6 +20,7 @@ struct Draft {
     BF *embeddingNorm, *hiddenNorm, *linear, *norm;
     BF *hidden, *verified;
     int *position, *proposal, *choices;
+    VerifyPlan *plan;
     float *peaks;
     Candidates *candidates;
     float *states;
@@ -35,14 +37,18 @@ struct Draft {
         hiddenNorm = ckpt.bf("mtp_norm_h.weight", Hidden);
         norm = ckpt.bf("mtp_norm.weight", Hidden);
         linear = ckpt.draftProjection();
-        int lanes = std::min(batch, 4);
-        position = gpu.make<int>(lanes);
+        int lanes = std::min(batch, BatchDraft::MaxLanes);
+        // Wide batches only verify one extra token. Share their rollback
+        // storage with the deeper uniform verification shapes.
+        int saved = std::max(lanes, std::min(batch, MaxUniformDraftBatch) * depth);
+        position = gpu.make<int>(std::min(batch, MaxDecodeBatch));
         proposal = gpu.make<int>((depth + 1) * lanes);
         choices = gpu.make<int>((depth + 1) * lanes);
         peaks = gpu.make<float>(lanes);
+        plan = gpu.make<VerifyPlan>(1);
         candidates = gpu.make<Candidates>(lanes);
-        states = gpu.make<float>(size_t(Recurrent) * lanes * depth * Heads * V * K);
-        histories = gpu.make<BF>(size_t(Recurrent) * lanes * depth * Conv * 3);
+        states = gpu.make<float>(size_t(Recurrent) * saved * Heads * V * K);
+        histories = gpu.make<BF>(size_t(Recurrent) * saved * Conv * 3);
         hidden = gpu.make<BF>(batch * Hidden);
         verified = gpu.make<BF>(lanes * (depth + 1) * Hidden);
         layer.kvStride = 2 * Head;

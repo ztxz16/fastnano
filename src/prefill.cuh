@@ -21,12 +21,16 @@ namespace fastnano {
 __global__ void Convolve(Work batch, Layer l, int count, const __grid_constant__ DecodeState lanes, BF *saved) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= Conv) return;
-    int seq = blockIdx.z;
+    int seq = blockIdx.z, first = seq * count;
+    if (lanes.plan) {
+        first = lanes.plan->offsets[seq];
+        count = lanes.plan->size(seq);
+    }
     BF *history = lanes.history[seq] + i * 3;
     float a = float(history[0]), b = float(history[1]), c = float(history[2]);
     const BF *f = l.filter + i * 4;
     for (int j = 0; j < count; ++j) {
-        BF &x = batch.projected[(seq * count + j) * GDP + i];
+        BF &x = batch.projected[(first + j) * GDP + i];
         float d = float(x);
         x = convolve4(f, a, b, c, d);
         a = b;
@@ -96,9 +100,10 @@ struct Blas {
     cublasHandle_t handle = nullptr;
     SideStream side, experts;
     BF *gdpScratch = nullptr;
+    BF *projectScratch = nullptr;
 
-    // BF16 remains available for short tails and cuBLASLt plan misses.
-    // Both Prefill and Decode read the packed weights when available.
+    // One shared BF16 expansion buffer serves short tails, Lt plan
+    // misses and compact GDP projections, all on the main stream.
 #if CUDART_VERSION >= 12080
     fastnano_lt::State lt;
     unsigned char *input8 = nullptr;
@@ -109,7 +114,7 @@ struct Blas {
     static void denseMatrices(std::vector<Layer> &layers, Fn visit) {
         for (Layer &l : layers) {
             if (!l.state) visit(l.out8, l.output, Hidden, Queries);
-            if (l.up) {
+            if (l.hasFFN()) {
                 int d = l.gateDown ? ExpertDim : DenseDim;
                 visit(l.up8, l.up, d, Hidden);
                 visit(l.down8, l.down, Hidden, d);
@@ -117,40 +122,36 @@ struct Blas {
         }
     }
 
-    static size_t denseBytes(std::vector<Layer> &layers, int chunk) {
-        size_t bytes = packedBytes(chunk, DenseDim);
-        denseMatrices(layers, [&](unsigned char *&, const BF *, int rows, int k) { bytes += packedBytes(rows, k); });
-        return bytes;
+    static size_t denseBytes(int chunk) {
+        static_assert(GDP >= DenseDim);
+        return packedBytes(chunk, DenseDim) + size_t(GDP) * Hidden * sizeof(BF);
     }
 
-    void prepareDense(Storage &gpu, std::vector<Layer> &layers, int chunk) {
+    bool prepareDense(Storage &gpu, int chunk) {
 #if CUDART_VERSION >= 12080
-        size_t bytes = denseBytes(layers, chunk);
         size_t free, total;
         check(cudaMemGetInfo(&free, &total));
-        if (free < bytes + workspaceBytes + (1ull << 30) ||
-            !fastnano_lt::Supported(cublasLtCreate(&lt.handle))) return;
+        if (free < denseBytes(chunk) + workspaceBytes + (1ull << 30) ||
+            !fastnano_lt::Supported(cublasLtCreate(&lt.handle))) return false;
         workspace = gpu.make<unsigned char>(workspaceBytes);
-        input8 = gpu.make<unsigned char>(bytes);
-        auto *next = input8 + packedBytes(chunk, DenseDim);
-        denseMatrices(layers, [&](unsigned char *&dst, const BF *src, int rows, int k) {
-            dst = next;
-            next += packedBytes(rows, k);
-            PackDense<<<(rows * k / 8 + 255) / 256, 256>>>(src, dst, rows, k);
-            check(cudaGetLastError());
-        });
+        input8 = gpu.make<unsigned char>(packedBytes(chunk, DenseDim));
+        projectScratch = gpu.make<BF>(size_t(GDP) * Hidden);
+        return true;
+#else
+        return false;
 #endif
     }
 
     void dense(int n, int rows, int k, BF *weight, BF *src, BF *out, unsigned char *packed, cudaStream_t s) {
-        if (!replay(weight,src,out,n,rows,k,[&](int m){denseOp(m,rows,k,weight,src,out,packed,s);}))
+        const void *key = packed ? static_cast<const void *>(packed) : weight;
+        if (!replay(key,src,out,n,rows,k,[&](int m){denseOp(m,rows,k,weight,src,out,packed,s);}))
             denseOp(n,rows,k,weight,src,out,packed,s);
     }
     void denseOp(int n, int rows, int k, BF *weight, BF *src, BF *out, unsigned char *packed, cudaStream_t s) {
 #if CUDART_VERSION >= 12080
         // Prefix snapshots are aligned to 64 tokens. Keep that first tile
         // on the same arithmetic path as the rest of an extended prompt.
-        if (packed && n >= ProjectionRows) {
+        if (packed && input8 && n >= ProjectionRows && n <= chunk) {
             auto *a = packed + rows * k, *b = input8 + n * k;
             cudaStreamCaptureStatus capture;
             check(cudaStreamIsCapturing(s, &capture));
@@ -161,6 +162,11 @@ struct Blas {
             }
         }
 #endif
+        if (!weight) {
+            require(packed && projectScratch, "missing dense fallback");
+            weight = projectScratch;
+            ExpandDense<<<rows * k / (8 * 256), 256, 0, s>>>(packed, weight, rows, k, 0, rows);
+        }
         multiply(n,rows,k,weight,src,out,0,0);
     }
 
@@ -273,9 +279,8 @@ inline void projectSpans(const PrefillBatch &batch, BF *src, int stride, T *out,
 
 inline void denseRows(Blas &blas, Work w, int n, int rows, int k, BF *weight, BF *src, BF *out,
                       unsigned char *packed, cudaStream_t s, const PrefillBatch *batch) {
-    // Lossless storage drops the BF16 allocation. Expand once per
-    // projection into the retired expert plane.
-    if (!weight) {
+    // Constrained engines have no Lt workspace and reuse the retired expert plane.
+    if (!weight && !blas.projectScratch) {
         require(packed, "missing dense weight");
         weight = w.expertUp;
         if (!blas.planning)
@@ -358,8 +363,8 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             }
 #endif
             BF *weight = l.project;
-            if (l.packedProject.data) {
-                weight = w.sharedUp;
+            if (!weight && l.packedProject.data) {
+                weight = blas.projectScratch ? blas.projectScratch : w.sharedUp;
                 if (!blas.planning)
                     ExpandRows<<<GDP, PackedRows::Blocks * 32, 0, s>>>(l.packedProject, 0, weight);
             }

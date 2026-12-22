@@ -91,7 +91,7 @@ struct IndexPipeline {
         TiledIndex<2, Stride, true><<<dim3((rows + 1) / 2, blocks), 128, 0, s>>>(w, index, first, rows);
 #else
         int blocks = std::min(256, (limit + 31) / 32);
-        PrefillIndex<Stride><<<dim3(blocks, (rows + 3) / 4), 128, 0, s>>>(w, index, first, rows);
+        PrefillIndex<Stride><<<dim3(blocks, indexGroups(rows)), 128, 0, s>>>(w, index, first, rows);
         if (limit >= 2 * SplitIndexRows) return selectTiles<true>(w, limit, s, first, rows);
 #endif
         if (limit > PeerSelectionMin) selectTiles(w, limit, s, first, rows);
@@ -236,9 +236,16 @@ void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bo
                 TiledIndex<2, GDP, true><<<dim3((width + 1) / 2, blocks, span / width), 128, 0, s>>>(
                     w, l.index, start, width, lanes);
 #else
-            int blocks = std::min(2048, (maxPosition + 3) / 4);
-            if (prefill) PrefillIndex<<<dim3((blocks + 7) / 8, (span + 3) / 4), 128, 0, s>>>(w, l.index, start, span);
-            else IndexScores<<<dim3(blocks, 1, count), 128, 0, s>>>(w, l.index, start, lanes);
+            if (prefill) {
+                int blocks = std::min(256, (maxPosition + 31) / 32);
+                PrefillIndex<<<dim3(blocks, indexGroups(span)), 128, 0, s>>>(w, l.index, start, span);
+            } else {
+                // Eight lanes per key retain the FP32 reduction tree and
+                // keep each query in registers across the entire scan.
+                int width = lanes.width ? lanes.width : span;
+                int blocks = std::min(512, (maxPosition + 15) / 16);
+                TiledIndex<1><<<dim3(width, blocks, span / width), 128, 0, s>>>(w, l.index, start, width, lanes);
+            }
 #endif
             if (prefill && workspaceRows && maxPosition >= 2 * SplitIndexRows)
                 selectTiles<true>(w, maxPosition, s, start, span, lanes);
