@@ -42,23 +42,25 @@ struct RecentKV {
     __device__ BF *row(int pos) const { return data + size_t(pos % rows) * 2 * Head; }
 };
 
-// The consolidated BF16 weights have a narrow exponent distribution.
-// A warp reads 256 values per iteration. Store the sign and all seven
-// mantissa bits, plus the exponent relative to a common base. A single
-// outlier makes the entire block raw BF16, including zeros and subnormals.
+// A warp reads 256 BF16 values at a time. The main plane holds
+// the sign, all seven mantissa bits and a four-bit exponent offset.
+// A block outside the common range also stores four correction bits
+// per value, preserving the original bits even for signed zeros.
 struct PackedRows {
     static constexpr unsigned MinExponent = 108; // Biased exponents 108..123.
     static constexpr int Blocks = Hidden / 256;
     static_assert(Hidden % 256 == 0 && Blocks <= 32);
     struct Row {
-        unsigned raw, offset; // Mask and starting offset in 128-byte units.
-        __device__ unsigned start(int block) const {
-            return 32 * (offset + 3 * block + __popc(raw & ((1u << block) - 1)));
+        unsigned exceptions, offset; // Mask and starting offset in 128-byte units.
+        // All blocks have a 12-bit plane at a fixed stride. Only blocks
+        // with exceptions need corrections, stored at the end of the row.
+        __device__ unsigned start(int block) const { return 32 * (offset + 3 * block); }
+        __device__ unsigned correction(int block) const {
+            return start(Blocks) + 32 * __popc(exceptions & ((1u << block) - 1));
         }
-        // A packed block takes three units, a raw block takes four.
         unsigned place(unsigned units) {
             offset = units;
-            for (unsigned mask = raw; mask; mask &= mask - 1) ++units;
+            for (unsigned mask = exceptions; mask; mask &= mask - 1) ++units;
             return units + 3 * Blocks;
         }
     };

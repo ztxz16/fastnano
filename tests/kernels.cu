@@ -1137,6 +1137,29 @@ static void testRecurrence() {
     }
 }
 
+// Check every index in every byte position, including negative codes
+// next to zero. The sign plane must never carry into an adjacent byte.
+static __global__ void checkHeadCodes(int *errors) {
+    __shared__ unsigned packed[HeadBounds::GroupWords];
+    int lane = threadIdx.x;
+    uint4 codes{};
+    int expected[16];
+    for (int j = 0; j < 16; ++j) {
+        int index = (lane + 7 * j) % 32;
+        int value = headLevel(index % 16) * (index < 16 ? 1 : -1);
+        int q = 0;
+        int code = encodeMagnitude(float(value), q);
+        if (q != value || (value == 0 && code)) atomicExch(errors, 1);
+        reinterpret_cast<unsigned char *>(&codes)[j] = code;
+        expected[j] = value;
+    }
+    storeCodes5(packed, codes, lane);
+    __syncwarp();
+    int4 values = loadCodes5(packed, lane);
+    for (int j = 0; j < 16; ++j)
+        if (reinterpret_cast<signed char *>(&values)[j] != expected[j]) atomicExch(errors, 1);
+}
+
 // The tiled layout interleaves eight rows. Check the integer scores and
 // stripe maxima directly, so a wrong bound cannot hide behind a rescan.
 template<int Dense>
@@ -1184,7 +1207,8 @@ static void testHeadBounds(bool checkTiles) {
         *status = 0;
         PackRemainder<Dense, true><<<blocks, 256>>>(h, weight, status);
         check(cudaDeviceSynchronize());
-        h.high = b.make<unsigned char>(*status);
+        h.high = b.make<unsigned char>(*status + HeadBounds::Padding);
+        check(cudaMemset(h.high + *status, 0, HeadBounds::Padding));
         h.delta = b.make<uint2>(rows * Hidden / 8);
         PackRemainder<Dense, false><<<blocks, 256>>>(h, weight, nullptr);
         check(cudaMemset(status, 0, sizeof(unsigned)));
@@ -1264,6 +1288,35 @@ __global__ void comparePaired(const BF *input, const BF *weights, PackedRows pac
     pairedRows<N, Hidden, 2 * Hidden, false, true>(nullptr, nullptr, row, 4, input, out + 8 * N + row, 4, packed);
 }
 
+// Exercise all 65,536 BF16 patterns, including subnormals, infinities
+// and NaNs, as raw bits. Also check the guard against corrupt payloads.
+static void testPackedRows() {
+    constexpr int rows = (65536 + Hidden - 1) / Hidden;
+    constexpr int threads = PackedRows::Blocks * 32;
+    Buffers b;
+    auto *bits = b.make<unsigned short>(rows * Hidden);
+    auto *restored = b.make<unsigned short>(rows * Hidden);
+    auto *layout = b.make<PackedRows::Row>(rows);
+    auto *failed = b.make<unsigned>(1);
+    for (int i = 0; i < rows * Hidden; ++i) bits[i] = static_cast<unsigned short>(i * 257);
+    InspectVocab<<<rows, 256>>>(bits, layout);
+    check(cudaDeviceSynchronize());
+    unsigned units = 0;
+    for (int i = 0; i < rows; ++i) units = layout[i].place(units);
+    auto *data = b.make<unsigned>(32 * units);
+    PackedRows packed{nullptr, layout, data};
+    *failed = 0;
+    PackVocab<<<rows, threads>>>(bits, layout, data);
+    CheckRows<<<rows, threads>>>(bits, packed, failed);
+    ExpandRows<<<rows, threads>>>(packed, 0, reinterpret_cast<BF *>(restored));
+    check(cudaDeviceSynchronize());
+    expect(!*failed && std::equal(bits, bits + rows * Hidden, restored), "BF16 bit patterns");
+    data[32 * units - 1] ^= 1;
+    CheckRows<<<rows, threads>>>(bits, packed, failed);
+    check(cudaDeviceSynchronize());
+    expect(*failed == 1, "corrupt packed rows");
+}
+
 static void testVocabulary() {
     constexpr int rows = 4, stride = 9;
     Buffers b;
@@ -1276,8 +1329,8 @@ static void testVocabulary() {
     auto *layout = b.make<VocabHead::Row>(rows);
     InspectVocab<<<rows, 256>>>(bits, layout);
     check(cudaDeviceSynchronize());
-    expect(!layout[0].raw && layout[1].raw == 1 && layout[2].raw == 2 &&
-           layout[3].raw == (1u << VocabHead::Blocks) - 1, "BF16 block masks");
+    expect(!layout[0].exceptions && layout[1].exceptions == 1 && layout[2].exceptions == 2 &&
+           layout[3].exceptions == (1u << VocabHead::Blocks) - 1, "BF16 block masks");
     unsigned units = 0;
     for (int r = 0; r < rows; ++r) units = layout[r].place(units);
     auto *data = b.make<unsigned>(32 * units);
@@ -1405,6 +1458,15 @@ int main() try {
     testExpertWaves();
     testDensePack();
     testCandidates();
+    {
+        Buffers b;
+        auto *errors = b.make<int>(1);
+        *errors = 0;
+        checkHeadCodes<<<1, 32>>>(errors);
+        check(cudaDeviceSynchronize());
+        expect(!*errors, "five-bit vocabulary index");
+    }
+    testPackedRows();
     testVocabulary();
     testHeadBounds<DraftCommon>(prop.major >= 8);
     testHeadBounds<512>(prop.major >= 8);

@@ -58,7 +58,7 @@ public:
     void compact(std::vector<Layer> &layers, int workspace);
     void compactVocab(Storage &owner, VocabHead &head, int rows);
     void compactDense(std::vector<Layer> &layers);
-    void prepareDecode(std::vector<Layer> &layers, BF *&projectScratch, bool compactFFN, int batch);
+    void prepareDecode(std::vector<Layer> &layers, BF *&projectScratch, bool compactFFN);
     static void prepareConnections(Connection &first, std::vector<Layer> &layers, Connection &last);
     void flush() { reader.flush(readers); }
     BF *finish();

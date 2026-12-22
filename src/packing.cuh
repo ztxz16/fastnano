@@ -77,19 +77,54 @@ static __global__ void PackVocab(const unsigned short *input, const VocabHead::R
     auto meta = layout[row];
     unsigned *dst = data + meta.start(block);
     const auto *src = input + row * Hidden + block * 256 + lane * 8;
-    if (meta.raw & (1u << block)) {
-        reinterpret_cast<uint4 *>(dst)[lane] = *reinterpret_cast<const uint4 *>(src);
-        return;
-    }
-    // Two coalesced planes per warp. Each lane packs two groups of four
-    // 12-bit codes, with the upper 16 bits of each group in the last plane.
-    unsigned v[8];
+    // Keep the low byte and encode the three low exponent bits of the
+    // high byte relative to the common range. The signs occupy bits 7
+    // and 3. For outliers, the remaining four bits are a lossless XOR.
+    constexpr unsigned bias = VocabHead::MinExponent / 2;
+    unsigned lo = 0, hi = 0, codes = 0, extra = 0;
     #pragma unroll
-    for (int i = 0; i < 8; ++i)
-        v[i] = ((src[i] & 0x7fff) - (VocabHead::MinExponent << 7)) | ((src[i] & 0x8000) >> 4);
-    reinterpret_cast<uint2 *>(dst)[lane] = make_uint2(v[0] | (v[1] << 12) | (v[2] << 24),
-                                                     v[4] | (v[5] << 12) | (v[6] << 24));
-    dst[64 + lane] = (v[2] >> 8) | (v[3] << 4) | ((v[6] >> 8) << 16) | (v[7] << 20);
+    for (int i = 0; i < 4; ++i) {
+        unsigned a = src[i], b = src[i + 4];
+        lo |= (a & 255) << (8 * i);
+        hi |= (b & 255) << (8 * i);
+        a >>= 8;
+        b >>= 8;
+        unsigned x = ((a - bias) & 7) | (a & 128);
+        unsigned y = ((b - bias) & 7) | (b & 128);
+        codes |= (x | ((y & 7) << 4) | ((y & 128) >> 4)) << (8 * i);
+        extra |= (((a ^ (x + bias)) >> 3) | ((b ^ (y + bias)) << 1)) << (8 * i);
+    }
+    reinterpret_cast<uint2 *>(dst)[lane] = make_uint2(lo, hi);
+    dst[64 + lane] = codes;
+    if (meta.exceptions & (1u << block)) data[meta.correction(block) + lane] = extra;
+}
+
+// Restore four high bytes per word without carries across byte boundaries.
+// The two main loads depend only on the row offset, even for outliers.
+__device__ inline uint4 rowPairs(PackedRows head, PackedRows::Row meta, int block, int lane) {
+    static_assert(PackedRows::MinExponent % 2 == 0 && PackedRows::MinExponent <= 240);
+    constexpr unsigned bias = (PackedRows::MinExponent / 2) * 0x01010101u;
+    const unsigned *src = head.data + meta.start(block);
+    uint2 low = reinterpret_cast<const uint2 *>(src)[lane];
+    unsigned codes = src[64 + lane];
+    unsigned a = (codes & 0x87878787u) + bias;
+    unsigned b = (((codes >> 4) & 0x07070707u) | ((codes << 4) & 0x80808080u)) + bias;
+    if (meta.exceptions & (1u << block)) {
+        unsigned extra = head.data[meta.correction(block) + lane];
+        a ^= (extra << 3) & 0x78787878u;
+        b ^= (extra >> 1) & 0x78787878u;
+    }
+    return make_uint4(__byte_perm(low.x, a, 0x5140), __byte_perm(low.x, a, 0x7362),
+                      __byte_perm(low.y, b, 0x5140), __byte_perm(low.y, b, 0x7362));
+}
+
+// Validate the exact decoder used by both projection and expansion
+// before retiring the source. Do not materialize another BF16 matrix.
+static __global__ void CheckRows(const unsigned short *input, PackedRows packed, unsigned *failed) {
+    int b = threadIdx.x / 32, lane = threadIdx.x & 31;
+    uint4 x = rowPairs(packed, packed.rows[blockIdx.x], b, lane);
+    uint4 ref = reinterpret_cast<const uint4 *>(input + blockIdx.x * Hidden)[threadIdx.x];
+    if (x.x != ref.x || x.y != ref.y || x.z != ref.z || x.w != ref.w) atomicExch(failed, 1u);
 }
 
 } // namespace fastnano

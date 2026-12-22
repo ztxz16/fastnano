@@ -5,10 +5,10 @@
 namespace fastnano {
 
 // The greedy draft reads the same int8 prefix as before. Only the target
-// filter reads the six-bit suffix. Activation planes follow both regions.
+// filter reads the five-bit suffix. Activation planes follow both regions.
 __host__ __device__ constexpr int headCodeWords(int rows, int dense = DraftCommon) {
     int prefix = rows < dense ? rows : dense;
-    return prefix * (Hidden / 4) + (rows - prefix) * (Hidden * 3 / 16);
+    return prefix * (Hidden / 4) + (rows - prefix) * (Hidden * 5 / 32);
 }
 
 // Eliminate rows that cannot reach the requested top k. All contenders,
@@ -16,6 +16,7 @@ __host__ __device__ constexpr int headCodeWords(int rows, int dense = DraftCommo
 // logits, unbounded sampling distributions or MTP proposals.
 struct HeadBounds {
     static constexpr int Rows = 16, Stripes = 256, MaxK = 32;
+    static constexpr int GroupWords = 32 * 16 * 5 / 32; // 16 five-bit codes per lane.
     static constexpr int Words = headCodeWords(Vocab) + 2 * Rows * (Hidden / 4);
     static constexpr size_t Bytes = size_t(Words) * sizeof(int) +
                                     size_t(Vocab + Rows) * sizeof(float4) +
@@ -26,27 +27,74 @@ struct HeadBounds {
     unsigned *best = nullptr;
     uint2 *delta = nullptr;
     unsigned *starts = nullptr;
+    // Three aligned words cover up to eight consecutive exception
+    // bytes at any alignment, including the last or an empty group.
+    static constexpr unsigned Padding = 12;
     unsigned char *high = nullptr;
     void init(Storage &gpu, VocabHead &head);
 };
 
-// Each lane packs 16 biased codes into 12 bytes. The high two bits of
-// each byte in x, y and z carry successive pairs of bits from w.
-__device__ inline void storeCodes6(unsigned *p, uint4 v, int lane) {
-    unsigned x = v.x | ((v.w & 0x03030303u) << 6);
-    unsigned y = v.y | ((v.w & 0x0c0c0c0cu) << 4);
-    unsigned z = v.z | ((v.w & 0x30303030u) << 2);
-    reinterpret_cast<uint2 *>(p)[lane] = make_uint2(x, y);
-    p[64 + lane] = z;
+// Each lane packs 16 magnitudes as four-bit selectors, followed by
+// one sign bit per value. Use finer spacing around zero where most
+// weights fall. The error bound uses the actual decoded integer.
+__host__ __device__ constexpr int headLevel(int i) {
+    constexpr int levels[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 25, 32, 40};
+    return levels[i];
 }
 
-__device__ inline int4 loadCodes6(const unsigned *p, int lane) {
-    uint2 xy = reinterpret_cast<const uint2 *>(p)[lane];
-    unsigned z = p[64 + lane];
-    unsigned w = ((xy.x >> 6) & 0x03030303u) | ((xy.y >> 4) & 0x0c0c0c0cu) | ((z >> 2) & 0x30303030u);
-    // Subtract 32 in each byte without a carry between DP4A lanes.
-    auto extend = [](unsigned x) { return int(((x & 0x3f3f3f3fu) + 0x60606060u) ^ 0x80808080u); };
-    return make_int4(extend(xy.x), extend(xy.y), extend(z), extend(w));
+__device__ constexpr unsigned levelBytes(int i) {
+    return headLevel(i) | (headLevel(i + 1) << 8) | (headLevel(i + 2) << 16) | (headLevel(i + 3) << 24);
+}
+
+__device__ inline int encodeMagnitude(float x, int &q) {
+    int index = 0;
+    q = 0;
+    #pragma unroll
+    for (int i = 1; i < 16; ++i) {
+        if (fabsf(x) > .5f * (headLevel(i - 1) + headLevel(i))) {
+            index = i;
+            q = headLevel(i);
+        }
+    }
+    if (x < 0) q = -q;
+    return index | (q < 0 ? 16 : 0);
+}
+
+__device__ inline void storeCodes5(unsigned *p, uint4 v, int lane) {
+    unsigned signs = 0;
+    auto pack = [&](unsigned x, int shift) {
+        unsigned n = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            n |= ((x >> (8 * j)) & 15) << (4 * j);
+            signs |= ((x >> (8 * j + 4)) & 1) << (shift + j);
+        }
+        return n;
+    };
+    unsigned a = pack(v.x, 0), b = pack(v.y, 4), c = pack(v.z, 8), d = pack(v.w, 12);
+    reinterpret_cast<uint2 *>(p)[lane] = make_uint2(a | (b << 16), c | (d << 16));
+    reinterpret_cast<unsigned short *>(p + 64)[lane] = signs;
+}
+
+__device__ inline int decodeCodes5(unsigned n, unsigned signs) {
+    unsigned lo = __byte_perm(levelBytes(0), levelBytes(4), n);
+    unsigned hi = __byte_perm(levelBytes(8), levelBytes(12), n);
+    // Generic PRMT sign-replicates for selectors 8..15, mapping
+    // each nibble to 1 (low table) or 0 (high table).
+    unsigned low;
+    asm("prmt.b32 %0, %1, %1, %2;" : "=r"(low) : "r"(0x01010101), "r"(n));
+    unsigned mask = low * 255;
+    unsigned q = (lo & mask) | (hi & ~mask);
+    // Spread the four sign bits to byte lanes. Zero has no sign.
+    unsigned neg = (((signs & 15) * 0x10204080u) >> 7) & 0x01010101;
+    return (q ^ (neg * 255)) + neg;
+}
+
+__device__ inline int4 loadCodes5(const unsigned *p, int lane) {
+    uint2 codes = reinterpret_cast<const uint2 *>(p)[lane];
+    unsigned signs = reinterpret_cast<const unsigned short *>(p + 64)[lane];
+    return make_int4(decodeCodes5(codes.x, signs), decodeCodes5(codes.x >> 16, signs >> 4),
+                     decodeCodes5(codes.y, signs >> 8), decodeCodes5(codes.y >> 16, signs >> 12));
 }
 
 // For v and its integer approximation u, store the scale, an upper
@@ -72,7 +120,7 @@ __global__ void BoundVectors(const BF *src, HeadBounds b, int offset) {
     // NaN or an infinity, and no dependence on denormal handling.
     bool invalid = m < 1.e-12f || m > 1.e12f;
     bool narrow = !offset && row >= Dense;
-    float scale = invalid ? 1.f : m / (narrow ? 31.f : 127.f);
+    float scale = invalid ? 1.f : m / (narrow ? float(headLevel(15)) : 127.f);
     float inv = 1.f / scale, norm = 0, error = 0;
     __shared__ uint4 codes[Hidden / 16];
     const bool tile = b.tiled && !offset;
@@ -80,8 +128,10 @@ __global__ void BoundVectors(const BF *src, HeadBounds b, int offset) {
                        : reinterpret_cast<signed char *>(b.codes + headCodeWords(offset, Dense)) + row * Hidden;
     #pragma unroll
     for (int i = 0; i < Items; ++i) {
-        int q = invalid ? 0 : __float2int_rn(x[i] * inv);
-        dst[t + Threads * i] = static_cast<signed char>(narrow ? q + 32 : q);
+        float value = invalid ? 0.f : x[i] * inv;
+        int q = __float2int_rn(value);
+        int stored = narrow ? encodeMagnitude(value, q) : q;
+        dst[t + Threads * i] = static_cast<signed char>(stored);
         // A second plane for the few activation rows tightens the bound
         // without reading any additional vocabulary weights. Both codes
         // combine exactly in FP32 before evaluating the residual.
@@ -105,7 +155,7 @@ __global__ void BoundVectors(const BF *src, HeadBounds b, int offset) {
             int block = tile ? t / 4 : t / 32;
             int lane = tile ? (row % 8) * 4 + t % 4 : t % 32;
             auto *p = reinterpret_cast<unsigned *>(b.codes) + headCodeWords(tile ? row & ~7 : row, Dense);
-            if (narrow) storeCodes6(p + block * 96, codes[t], lane);
+            if (narrow) storeCodes5(p + block * HeadBounds::GroupWords, codes[t], lane);
             else reinterpret_cast<uint4 *>(p)[block * 32 + lane] = codes[t];
         }
     }
@@ -145,7 +195,7 @@ __device__ inline uint2 headCodes(HeadBounds b, int row, int first) {
     int lane = b.tiled ? (row % 8) * 4 + t % 4 : t % 32;
     auto *base = reinterpret_cast<const unsigned *>(b.codes) + headCodeWords(b.tiled ? row & ~7 : row, Dense);
     if (row >= Dense) {
-        int4 v = loadCodes6(base + block * 96, lane);
+        int4 v = loadCodes5(base + block * HeadBounds::GroupWords, lane);
         return (first & 8) ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y);
     }
     return reinterpret_cast<const uint2 *>(base)[(block * 32 + lane) * 2 + ((first / 8) % 2)];
@@ -196,13 +246,20 @@ __device__ inline Vec8 headValues(HeadBounds b, int row, int first) {
     uint2 code = headCodes<Dense>(b, row, first);
     uint2 residual = b.delta[i];
     unsigned at = b.starts[i / 32] + zeroPrefix(code);
+    auto *p = reinterpret_cast<const unsigned *>(b.high + (at & ~3u));
+    unsigned shift = (at % 4) * 8;
+    unsigned lo = __funnelshift_r(p[0], p[1], shift);
+    unsigned hi = __funnelshift_r(p[1], p[2], shift);
+    unsigned zeros = 0;
     Vec8 x;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         int q = reinterpret_cast<signed char *>(&code)[k];
         int d = reinterpret_cast<signed char *>(&residual)[k];
         int bits = __bfloat16_as_ushort(BF(float(q) * b.stats[row].x)) + d;
-        if (!q) bits = (int(b.high[at++]) << 8) | (d & 255);
+        // Each zero code consumes one of the eight aligned bytes.
+        if (!q) bits = ((__byte_perm(lo, hi, zeros) & 255) << 8) | (d & 255);
+        zeros += !q;
         x.a[k] = __ushort_as_bfloat16(bits);
     }
     return x;
@@ -232,9 +289,11 @@ inline void HeadBounds::init(Storage &gpu, VocabHead &head) {
     PackRemainder<DraftCommon, true><<<blocks, 256>>>(*this, head.plain, status);
     unsigned size;
     check(cudaMemcpy(&size, status, sizeof(unsigned), cudaMemcpyDeviceToHost));
+    size += Padding;
     if (Bytes + count + size <= count * sizeof(BF)) {
         delta = gpu.make<uint2>(count / 8);
-        if (size) high = gpu.make<unsigned char>(size);
+        high = gpu.make<unsigned char>(size);
+        check(cudaMemset(high + size - Padding, 0, Padding));
         PackRemainder<DraftCommon, false><<<blocks, 256>>>(*this, head.plain, nullptr);
         check(cudaMemset(status, 0, sizeof(unsigned)));
         CheckRemainder<DraftCommon><<<blocks, 256>>>(*this, head.plain, status);
@@ -244,7 +303,7 @@ inline void HeadBounds::init(Storage &gpu, VocabHead &head) {
             gpu.release(head.plain, count);
             return;
         }
-        if (high) gpu.release(high, size);
+        gpu.release(high, size);
         gpu.release(delta, count / 8);
     }
     // An atypical distribution can make the remainder too large.
@@ -258,7 +317,7 @@ template<int N, int Dense = DraftCommon>
 __device__ inline void headDot(const BF *input, HeadBounds b, int row, float *out, int stride) {
     int lane = threadIdx.x & 31;
     float sum[N] = {};
-    #pragma unroll 1
+    #pragma unroll (N == 1 ? 2 : 1)
     for (int i = lane * 8; i < Hidden; i += 256) {
         Vec8 w = headValues<Dense>(b, row, i);
         #pragma unroll
@@ -303,12 +362,12 @@ __global__ void BoundScores(HeadBounds b, float *scores) {
     int row = rowId(), lane = threadIdx.x & 31;
     int sum[N] = {}, residual[N] = {};
     static_assert(Hidden * 127 * 127 < (1 << 26));
-    #pragma unroll (N <= 4 ? 6 : 1)
+    #pragma unroll (Proposal && N <= 4 ? 6 : 1)
     for (int k = 0; k < Hidden / 512; ++k) {
         int4 w;
         if (!Proposal && row >= Dense) {
             auto *p = reinterpret_cast<const unsigned *>(b.codes) + headCodeWords(row, Dense);
-            w = loadCodes6(p + k * 96, lane);
+            w = loadCodes5(p + k * HeadBounds::GroupWords, lane);
         } else {
             w = reinterpret_cast<const int4 *>(b.codes)[row * (Hidden / 16) + k * 32 + lane];
         }
@@ -347,13 +406,14 @@ __global__ void TiledScores(HeadBounds b, float *scores) {
     int i = lane / 4, part = lane % 4;
     int sums[groups][2][4] = {};
     auto *input = reinterpret_cast<const int4 *>(b.codes + headCodeWords(Count, Dense));
-    #pragma unroll 8
+    // Limit live unpacked operands for the wider two-group MMA.
+    #pragma unroll (groups == 1 ? 6 : 3)
     for (int k = 0; k < Hidden / 64; ++k) {
         int4 w[2];
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             auto *src = reinterpret_cast<const unsigned *>(b.codes) + headCodeWords(row + j * 8, Dense);
-            if (row >= Dense) w[j] = loadCodes6(src + k * 96, lane);
+            if (row >= Dense) w[j] = loadCodes5(src + k * HeadBounds::GroupWords, lane);
             else w[j] = reinterpret_cast<const int4 *>(src)[k * 32 + lane];
         }
         int4 lo = make_int4(w[0].x, w[1].x, w[0].y, w[1].y);

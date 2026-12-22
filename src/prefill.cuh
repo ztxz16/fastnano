@@ -52,6 +52,20 @@ __global__ void Router(Work w, Layer l) {
     route(w.row(blockIdx.x), l.routerBias);
 }
 
+// Test the cuBLAS reduction order before enabling a smaller row panel.
+// Use signed, varying BF16 inputs so cancellation exposes split-K changes.
+static __global__ void ProjectionProbe(BF *input) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned x = i * 2654435761u;
+    x ^= x >> 16;
+    input[i] = __ushort_as_bfloat16((x & 0x83ffu) | 0x3c00u);
+}
+
+static __global__ void CheckProjection(const BF *a, const BF *b, int *different) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (__bfloat16_as_ushort(a[i]) != __bfloat16_as_ushort(b[i])) atomicExch(different, 1);
+}
+
 struct Blas {
 #ifdef FASTNANO_SM7X
     MatrixEngine engine;
@@ -101,6 +115,10 @@ struct Blas {
     SideStream side, experts;
     BF *gdpScratch = nullptr;
     BF *projectScratch = nullptr;
+
+    // Indexed by the number of input rows after GEMM bucketing.
+    // Missing shapes keep the full projection and its reduction order.
+    std::map<int, int> projectPanels;
 
     // One shared BF16 expansion buffer serves short tails, Lt plan
     // misses and compact GDP projections, all on the main stream.
@@ -168,6 +186,42 @@ struct Blas {
             ExpandDense<<<rows * k / (8 * 256), 256, 0, s>>>(packed, weight, rows, k, 0, rows);
         }
         multiply(n,rows,k,weight,src,out,0,0);
+    }
+
+    // Reuse the start of the expansion buffer. The panel is small
+    // enough for GEMM to consume its rows while they are still in L2.
+    // Merge a short tail so cuBLAS does not switch to a tiny split-K GEMM.
+    void projectRows(PackedRows packed, BF *src, BF *dst, int n, int panel, cudaStream_t s) {
+        for (int first = 0; first < GDP;) {
+            int rows = GDP - first < panel + panel / 2 ? GDP - first : panel;
+            if (!planning)
+                ExpandRows<<<rows, PackedRows::Blocks * 32, 0, s>>>(packed, first, projectScratch);
+            gemm(n, rows, Hidden, projectScratch, src, dst + first, Hidden, GDP);
+            first += rows;
+        }
+    }
+
+    void preparePanels(PackedRows packed, Work w) {
+        // Check one real GDP matrix on this device before graph capture.
+        // Both output buffers and the status word are idle prefill scratch.
+        static_assert(Selected * ExpertDim >= GDP && GDP % 32 == 0 && Hidden % 256 == 0);
+        // SM12 measurements favor a smaller weight panel as the input
+        // grows. From 2K onward the full GEMM wins over these panels.
+        constexpr int shapes[][2] = {{128, 6656}, {256, 5120}, {512, 4096}, {768, 2816},
+                                     {1024, 2048}, {1280, 1664}, {1536, 1408}};
+        for (auto [n, panel] : shapes) {
+            if (n > capacity || bucket(n) != n) continue;
+            ProjectionProbe<<<n * Hidden / 256, 256, 0, main>>>(w.input);
+            ExpandRows<<<GDP, PackedRows::Blocks * 32, 0, main>>>(packed, 0, projectScratch);
+            gemm(n, GDP, Hidden, projectScratch, w.input, w.expertUp);
+            projectRows(packed, w.input, w.projected, n, panel, main);
+            check(cudaMemsetAsync(w.order, 0, sizeof(int), main));
+            CheckProjection<<<n * GDP / 256, 256, 0, main>>>(w.expertUp, w.projected, w.order);
+            int different;
+            check(cudaMemcpyAsync(&different, w.order, sizeof(int), cudaMemcpyDeviceToHost, main));
+            check(cudaStreamSynchronize(main));
+            if (!different) projectPanels.emplace(n, panel);
+        }
     }
 
     void overlap(BF *temp) {
@@ -364,6 +418,12 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
 #endif
             BF *weight = l.project;
             if (!weight && l.packedProject.data) {
+                if (!blas.projectPanels.empty()) {
+                    int size = blas.planning || sealed() ? blas.bucket(m) : m;
+                    auto it = blas.projectPanels.find(size);
+                    if (it != blas.projectPanels.end())
+                        return blas.projectRows(l.packedProject, src, out, m, it->second, s);
+                }
                 weight = blas.projectScratch ? blas.projectScratch : w.sharedUp;
                 if (!blas.planning)
                     ExpandRows<<<GDP, PackedRows::Blocks * 32, 0, s>>>(l.packedProject, 0, weight);

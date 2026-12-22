@@ -101,8 +101,15 @@ static PackedRows packRows(Storage &owner, const BF *matrix, int rows) {
         check(cudaMemcpy(index, layout.data(), bytes, cudaMemcpyHostToDevice));
         PackVocab<<<rows, PackedRows::Blocks * 32>>>(input, index, data);
         check(cudaGetLastError());
-        check(cudaStreamSynchronize(nullptr));
-        return {nullptr, index, data};
+        auto *failed = tmp.make<unsigned>(1);
+        check(cudaMemset(failed, 0, sizeof(unsigned)));
+        PackedRows packed{nullptr, index, data};
+        CheckRows<<<rows, PackedRows::Blocks * 32>>>(input, packed, failed);
+        unsigned bad;
+        check(cudaMemcpy(&bad, failed, sizeof(unsigned), cudaMemcpyDeviceToHost));
+        if (!bad) return packed;
+        owner.release(data, units * 32);
+        owner.release(index, rows);
     }
     return {};
 }
@@ -268,14 +275,12 @@ void Checkpoint::compactDense(std::vector<Layer> &layers) {
     }
 }
 
-void Checkpoint::prepareDecode(std::vector<Layer> &layers, BF *&projectScratch, bool compactFFN, int batch) {
+void Checkpoint::prepareDecode(std::vector<Layer> &layers, BF *&projectScratch, bool compactFFN) {
     size_t free, total;
     check(cudaMemGetInfo(&free, &total));
     constexpr size_t matrix = size_t(GDP) * Hidden;
     if (free < (512ull << 20) + 2 * matrix * sizeof(BF)) return;
     if (compactFFN) compactRank(layers, gpu, false, false);
-    // Wide decode and prefill both prefer the original BF16 projection.
-    if (batch >= 12) return;
     for (auto &l : layers) if (l.state) {
         l.packedProject = packRows(gpu, l.project, GDP);
         if (l.packedProject.data) {

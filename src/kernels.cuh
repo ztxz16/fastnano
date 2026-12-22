@@ -84,39 +84,20 @@ __global__ void WideRead(Work batch, Connection prev, Connection read, Connectio
     if (!read.write && !threadIdx.x && !blockIdx.z) *w.position += count;
 }
 
-__device__ inline float vocabValue(unsigned code) {
-    unsigned magnitude = (code & 0x7ff) + (PackedRows::MinExponent << 7);
-    return __uint_as_float(((code & 0x800) << 20) | (magnitude << 16));
-}
-
 __device__ inline void unpackBlock(PackedRows head, PackedRows::Row meta, int b, int lane, float *weight) {
-    const unsigned *src = head.data + meta.start(b);
-    if (meta.raw & (1u << b)) {
-        Vec8 raw = reinterpret_cast<const Vec8 *>(src)[lane];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) weight[k] = float(raw.a[k]);
-    } else {
-        uint2 low = reinterpret_cast<const uint2 *>(src)[lane];
-        unsigned high = src[64 + lane];
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            unsigned lo = i ? low.y : low.x, hi = high >> (16 * i);
-            weight[4 * i] = vocabValue(lo);
-            weight[4 * i + 1] = vocabValue(lo >> 12);
-            weight[4 * i + 2] = vocabValue((lo >> 24) | (hi << 8));
-            weight[4 * i + 3] = vocabValue(hi >> 4);
-        }
+    uint4 pairs = rowPairs(head, meta, b, lane);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        unsigned p = reinterpret_cast<const unsigned *>(&pairs)[j];
+        weight[2 * j] = __uint_as_float(p << 16);
+        weight[2 * j + 1] = __uint_as_float(p & 0xffff0000u);
     }
 }
 
 __global__ void ExpandRows(PackedRows packed, int first, BF *dst) {
     int b = threadIdx.x / 32, lane = threadIdx.x & 31;
-    float v[8];
-    unpackBlock(packed, packed.rows[first + blockIdx.x], b, lane, v);
-    Vec8 a;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) a.a[i] = BF(v[i]);
-    reinterpret_cast<Vec8 *>(dst + blockIdx.x * Hidden)[threadIdx.x] = a;
+    reinterpret_cast<uint4 *>(dst + blockIdx.x * Hidden)[threadIdx.x] =
+        rowPairs(packed, packed.rows[first + blockIdx.x], b, lane);
 }
 
 template<int N, int Dim = Hidden, int Pitch = Dim, class T>

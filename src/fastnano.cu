@@ -1516,12 +1516,12 @@ public:
             // The automatic KV plan may have reduced the workspace. Only
             // reuse retired expert rows when W1/W2 do not overlap prefill.
             bool compactFFN = budget && chunk >= 1024 && !blas.gdpScratch;
-            ckpt.prepareDecode(layers, blas.projectScratch, compactFFN, batch);
+            ckpt.prepareDecode(layers, blas.projectScratch, compactFFN);
             size_t free, total;
             check(cudaMemGetInfo(&free, &total));
             constexpr size_t headBytes = size_t(Vocab) * Hidden * sizeof(BF);
             if (free >= reserve(false) + headBytes) {
-                bounds.tiled = batch > 8 && hot == capacity;
+                bounds.tiled = batch > 4 && hot == capacity;
                 bounds.init(gpu, head);
             }
             if (head.plain && free >= (512ull << 20) + headBytes)
@@ -2466,6 +2466,12 @@ public:
         if (tp) {
             tp->prepare(stream.handle);
             tuneDecode();
+        }
+        if (parallelDecode && blas.projectScratch) {
+            for (const auto &l : sequence().layers) if (l.packedProject.data) {
+                blas.preparePanels(l.packedProject, w);
+                break;
+            }
         }
         // Walk the same projections as execution, skipping non-GEMM work.
         // Adding a projection now also prebuilds its replay automatically.
