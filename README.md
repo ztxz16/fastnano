@@ -29,7 +29,7 @@ MODEL=/data/NemoChonk-Nano-95B-A7B-Preview
 在 x64 MSVC 开发者 PowerShell 中使用 CMake 和 Ninja。以下示例对应 SM120、CUDA 12.9 和 MSVC 14.43。`C:/deps` 下需要 `include/rapidjson/document.h`、`include/stb/stb_image.h`、`include/pcre2.h` 和启用 JIT 的静态库 `lib/pcre2-8-static.lib`。本次使用 PCRE2 10.45 和 NVIDIA CCCL 3.1.1 源码目录。工具包自带的 CUB 能编译采样器时可省略 `FASTNANO_CCCL_DIR`。
 
 ```powershell
-cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTNANO_ARCH=120 -DCMAKE_CUDA_ARCHITECTURES=120 `
+cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTNANO_ARCH=120 `
   "-DCMAKE_PREFIX_PATH=C:/deps" "-DFASTNANO_CCCL_DIR=C:/deps/cccl-3.1.1"
 cmake --build build-win --target fastnano test_mapped test_loader test_kernels test_sampling
 ctest --test-dir build-win --output-on-failure
