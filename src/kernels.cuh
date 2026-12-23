@@ -283,8 +283,8 @@ __global__ void PrepareGDP(Work w, Layer l) {
     }
 }
 
-// A z slice owns one lane. Rollback slots use the configured depth
-// regardless of the current verification width.
+// A z slice owns one lane. The pitch is the configured depth for
+// uniform batches and one for single-proposal verification.
 struct DecodeState {
     const VerifyPlan *plan;
     float *state[MaxDecodeBatch];

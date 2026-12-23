@@ -145,6 +145,7 @@ __global__ __launch_bounds__(128) void WideProject(Work w, Layer l, int n) {
 
 // Choose a common tile shape per launch, including partially filled batches.
 inline void wideProject(Work w, Layer l, int n, cudaStream_t s) {
+    static_assert(WideVerifyRows == 5 * 16 && MaxVerifyRows == 6 * 16);
     const int blocks = (GDP + (l.gateDown ? Experts + Latent : 0)) / 32;
     if (n == 32) WideProject<2, 16, true><<<blocks * 2, 128, 0, s>>>(w, l, n);
     else if (n <= 36) WideProject<3, 12><<<blocks * 3, 128, 0, s>>>(w, l, n);
@@ -153,9 +154,10 @@ inline void wideProject(Work w, Layer l, int n, cudaStream_t s) {
     else if (n < 48) WideProject<3, 16><<<blocks * 3, 128, 0, s>>>(w, l, n);
     else if (n <= 56) WideProject<4, 14><<<blocks * 4, 128, 0, s>>>(w, l, n);
     else if (n == 64) WideProject<4, 16, true><<<blocks * 4, 128, 0, s>>>(w, l, n);
-    else if (n == 80) WideProject<5, 16, true><<<blocks * 5, 128, 0, s>>>(w, l, n);
-    else if (n == 96) WideProject<6, 16, true><<<blocks * 6, 128, 0, s>>>(w, l, n);
-    else WideProject<4, 16><<<blocks * 4, 128, 0, s>>>(w, l, n);
+    else if (n < 64) WideProject<4, 16><<<blocks * 4, 128, 0, s>>>(w, l, n);
+    else if (n == WideVerifyRows) WideProject<5, 16, true><<<blocks * 5, 128, 0, s>>>(w, l, n);
+    else if (n == MaxVerifyRows) WideProject<6, 16, true><<<blocks * 6, 128, 0, s>>>(w, l, n);
+    else require(false, "unsupported wide projection shape");
 }
 
 template<int N, bool Attention, bool Packed = false, int Rows = ProjectionTile<N>>
@@ -198,8 +200,7 @@ __global__ void PairedFinish(Work w, Layer l) {
     }
 }
 
-// Full groups of 16 requests can share a single grid, including batches
-// with three groups. Adjacent warps read the same eight output rows.
+// Adjacent warps reuse the same eight output rows across 16-token tiles.
 __global__ __launch_bounds__(128, 2) void WideOutput(Work w, Layer l, int tiles) {
     int id = rowId(), row = id / tiles * 8, token = id % tiles * 16;
     pairedRows<16, Heads * V, Queries, false, false, 8, RowLoad::Stream>(l.output, nullptr, row, Hidden,

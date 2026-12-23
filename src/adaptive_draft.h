@@ -1,5 +1,6 @@
 #pragma once
 #include "fastnano.h"
+#include "shape.h"
 
 #include <algorithm>
 #include <array>
@@ -13,13 +14,9 @@ namespace fastnano {
 class BatchDraft {
 public:
     static constexpr int SmallLanes = 6;
-    static constexpr int MaxLanes = MaxDecodeBatch;
     static constexpr int RegularLanes = 48;
-    // Rollback must fit every smaller batch too. A 49-lane batch
-    // can need more proposals than a 63-lane batch.
-    static constexpr int maxExtra(int batch) {
-        if (batch > RegularLanes) return 32;
-        return batch > 24 ? 16 : 12;
+    static constexpr int laneLimit(int workspace) {
+        return workspace >= MaxVerifyRows ? MaxDecodeBatch : RegularLanes;
     }
     // Above four lanes only one extra row per request can be verified.
     static constexpr int pitch(int batch, int depth) { return batch > MaxUniformDraftBatch ? 1 : depth; }
@@ -27,17 +24,25 @@ public:
         if (batch <= SmallLanes) return batch > MaxUniformDraftBatch ? 9 : 8;
         // Keep the largest verification grids on full 16-row tiles.
         // Allocate 17..31 proposals for 49..63 requests, 32 for 64.
-        if (batch > RegularLanes) return batch == MaxLanes ? 96 : 80;
-        if (batch > 24) return batch + maxExtra(batch);
-        const int extra = batch <= 14 ? 8 : maxExtra(batch);
-        return batch + std::min({batch, extra, 32 - batch});
+        if (batch > RegularLanes) return batch == MaxDecodeBatch ? MaxVerifyRows : WideVerifyRows;
+        if (batch > 24) return batch + 16;
+        return batch + std::min({batch, batch <= 14 ? 8 : 12, 32 - batch});
+    }
+    static constexpr int rollbackRows(int lanes, int depth) {
+        if (!depth) return 0;
+        // Uniform verification uses depth slots per lane. Small selective
+        // batches address slots by lane, wide batches by proposal rank.
+        int rows = std::max(std::min(lanes, MaxUniformDraftBatch) * depth, std::min(lanes, SmallLanes));
+        // Account for shrinking batches. 49 lanes need more slots than 63.
+        for (int n = SmallLanes + 1; n <= lanes; ++n) rows = std::max(rows, maxRows(n) - n);
+        return rows;
     }
     static constexpr int maxDepth(int batch) { return batch > MaxUniformDraftBatch ? 1 : 2; }
 private:
     int lanes, remaining;
-    float score[MaxLanes]{};
+    float score[MaxDecodeBatch]{};
 public:
-    int lengths[MaxLanes]{};
+    int lengths[MaxDecodeBatch]{};
     int width = 0;
 
     explicit BatchDraft(int batch) : lanes(batch), remaining(maxRows(batch) - batch) {}

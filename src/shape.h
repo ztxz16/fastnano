@@ -22,6 +22,8 @@ constexpr int IndexPitch = (Sparse - QKV + 7) / 8 * 8; // aligned BF16 peer quer
 constexpr int Latent = 768, Experts = 512, Selected = 10, ExpertDim = 4096, DenseDim = 12288;
 constexpr int Splits = 32, Tile = Top / Splits;
 constexpr int ProjectionRows = 64;
+// Wide speculative passes include the required token for every lane.
+constexpr int WideVerifyRows = 80, MaxVerifyRows = 96;
 constexpr int MaxPrefill = 4096;
 static_assert(MaxPrefill * Heads * V <= ProjectionRows * AttnHeads * Splits * (Head + 2));
 constexpr size_t MatrixSize = ExpertDim * Latent;

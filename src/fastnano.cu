@@ -228,7 +228,7 @@ class Engine {
     Sampler sampler;
     AdaptiveDraftWindow windows[2][MaxUniformDraftBatch];
     BatchCost costs[2][MaxUniformDraftBatch];
-    BatchCost wideCosts[3][BatchDraft::MaxLanes - BatchDraft::SmallLanes];
+    BatchCost wideCosts[3][MaxDecodeBatch - BatchDraft::SmallLanes];
     DraftStats counters{};
     using BatchKey = std::array<unsigned char, MaxDecodeBatch + 1>;
     std::map<BatchKey, Graph> batchGraphs;
@@ -244,7 +244,7 @@ class Engine {
     static constexpr int HeadRows = HeadBounds::Rows;
     static_assert(MaxDecodeBatch <= 2 * DecodeRows);
 #endif
-    static_assert(BatchDraft::maxRows(BatchDraft::MaxLanes) == MaxVerifyRows);
+    static_assert(3 * MaxUniformDraftBatch <= MaxDecodeBatch);
     static_assert(BatchDraft::maxRows(BatchDraft::RegularLanes) == MaxDecodeBatch);
     static_assert(DecodeRows >= VerifyRows && MaxDecodeBatch <= ProjectionRows);
     // Cold KV and the paused prefill share the tail of the expert buffer.
@@ -303,8 +303,8 @@ class Engine {
         return row;
     }
 
-    // Fill the first projection tile while leaving at least 16 rows
-    // for the second. A tiny tail would also read the entire matrix.
+    // Avoid a tiny second projection tile. The wider 80/96-row
+    // verification shapes already end in a complete 16/32-row tile.
     template<int Rows = VerifyRows, class Fn>
     void tiles(int n, Fn fn, int limit = Rows) {
         require(limit > 0 && limit <= Rows, "invalid decode tile");
@@ -617,7 +617,7 @@ class Engine {
     void projectDraft(int batch) {
         auto s = stream.handle;
         auto l = draft.layer;
-        constexpr int limit = KeysOnly ? VerifyRows : std::min(DecodeRows, BatchDraft::MaxLanes);
+        constexpr int limit = KeysOnly ? VerifyRows : DecodeRows;
         const bool wide = !KeysOnly && batch > BatchDraft::SmallLanes;
         tiles<limit>(batch, [&](Work row, auto count) {
             // DraftLinear writes one stream per row. Keep later tiles
@@ -768,6 +768,7 @@ class Engine {
         const bool verify = batched && width > 1;
         const bool readLanes = batched && ((!verify && n >= PairedBatch) ||
                                           (plan && batch > BatchDraft::SmallLanes));
+        const LaneData inputs = readLanes ? laneData(lanes) : LaneData{};
         // A prefill, including a resumed slice, can overwrite any lane's
         // borrowed rows. Keep tags outside the workspace so partial and
         // cancelled passes cannot expose stale data to the next graph.
@@ -798,7 +799,7 @@ class Engine {
                 }
             } else if (i == 0 && readLanes) {
                 WideRead<true, false, false><<<rows, 768, 0, s>>>(w, prev, l.mixer, l.shortcut,
-                    embedding, nullptr, nullptr, false, plan, 0, laneData(lanes));
+                    embedding, nullptr, nullptr, false, plan, 0, inputs);
             } else if (i == 0 && batched && rank != 2) {
                 for (int j = 0; j < batch; ++j) {
                     Work row = laneWork(lanes[j], plan ? 0 : j * width);
@@ -1015,7 +1016,7 @@ class Engine {
         }
         auto finish = [&](Work row, int count, int lane = 0) {
             WideRead<false, false, false><<<dim3(1, 1, count), 768, 0, s>>>(
-                row, prev, final, {}, nullptr, nullptr, nullptr, extra, plan, lane);
+                row, prev, final, {}, nullptr, nullptr, nullptr, extra, plan, lane, inputs);
         };
         if (packed) {
             for (int j = 0; j < packed->size; ++j) {
@@ -1024,10 +1025,7 @@ class Engine {
             }
             return;
         }
-        if (readLanes) {
-            WideRead<false, false, false><<<rows, 768, 0, s>>>(w, prev, final, {}, nullptr, nullptr, nullptr,
-                                                               extra, plan, 0, laneData(lanes));
-        } else if (batched) {
+        if (batched && !readLanes) {
             for (int j = 0; j < batch; ++j) finish(laneWork(lanes[j], plan ? 0 : j * width), width, j);
         } else finish(w, n);
         if (trace) check(cudaMemcpyAsync(trace + (layers.size()-1) * Streams * Hidden, lastResidual,
@@ -1248,14 +1246,14 @@ public:
         size_t expertBytes = std::count(stagePattern.begin(), stagePattern.end(), 'E') * Experts * ExpertBytes;
         size_t limitBytes = budget ? std::min(budget, freeBytes) : freeBytes;
         const bool constrained = !rank && replicaFd < 0 && kv.slots == Experts && expertBytes >= limitBytes;
-        int rollbackRows = 0;
+        int draftLanes = 0;
         if (depth) {
             // A hybrid proposal touches at most six top-k sets. Keep the next
             // power-of-two working set and give the rest to the main model.
             constexpr int draftWorkingSet = Experts / 8;
             static_assert(draftWorkingSet >= BatchDraft::SmallLanes * Selected);
             int draftSlots = !tp && constrained ? draftWorkingSet : Experts;
-            rollbackRows = draft.load(ckpt, gpu, capacity, batch, depth, draftSlots);
+            draftLanes = draft.load(ckpt, gpu, capacity, batch, depth, draftSlots);
             if (draftSlots < Experts) draftCache.init(gpu, draftSlots, stats, draftSlots, nullptr);
         }
         if (rank != 2) ckpt.loadEmbedding(replicaFd < 0 && expertBytes >= limitBytes);
@@ -1379,6 +1377,8 @@ public:
             // is paused between layers. Budget the larger of the two.
             const size_t prefill = !tp && !budget && kv.slots == Experts
                                  ? size_t(workspace) * Heads * sizeof(GdpInputs) : 0;
+            const int lanes = std::min(draftLanes, BatchDraft::laneLimit(workspace));
+            const int rollbackRows = BatchDraft::rollbackRows(lanes, depth);
             const size_t states = size_t(Recurrent) * rollbackRows * Heads * V * K;
             const size_t histories = size_t(Recurrent) * rollbackRows * Conv * 3;
             const size_t rollback = states * sizeof(float) + histories * sizeof(BF);
@@ -1822,18 +1822,15 @@ public:
 
     bool wideDecode() const { return parallelDecode && hot == capacity; }
 
-    // A small workspace can hold a full direct batch but not its
-    // proposals. Apply the same limit to allocation, warm-up and replay.
-    int draftLimit() const {
-        return chunk >= MaxVerifyRows ? BatchDraft::MaxLanes : BatchDraft::RegularLanes;
+    int draftWidth() const {
+        const int limit = draft.layer.pairDown ? BatchDraft::laneLimit(chunk) : BatchDraft::SmallLanes;
+        return std::min(decodeWidth(), limit);
     }
-
-    int draftWidth() const { return std::min(decodeWidth(), draftLimit()); }
 
     int logitRows(int batch) const {
         const int uniform = (1 + depth) * std::min(batch, MaxUniformDraftBatch);
         const int selective = depth && batch > MaxUniformDraftBatch
-                            ? BatchDraft::maxRows(std::min(batch, draftLimit())) : 0;
+                            ? BatchDraft::maxRows(std::min(batch, BatchDraft::laneLimit(chunk))) : 0;
         return std::max({uniform, selective, std::min(batch, MaxDecodeBatch)});
     }
 
@@ -1846,8 +1843,10 @@ public:
         int batch = int(lanes.size());
         auto l = draft.layer;
         const bool wide = batch > BatchDraft::SmallLanes;
+        LaneData data{};
         if (wide) {
-            DraftInput<<<dim3(2, 1, batch), 768, 0, s>>>(w, draft, embedding, nullptr, draft.proposal, 0, laneData(lanes));
+            data = laneData(lanes);
+            DraftInput<<<dim3(2, 1, batch), 768, 0, s>>>(w, draft, embedding, nullptr, draft.proposal, 0, data);
         } else for (int j = 0; j < batch; ++j) {
             int id = lanes[j];
             // Proposal storage is step-major. Each active request reads its
@@ -1897,7 +1896,7 @@ public:
         bool fastDraft = list && !params && bounds.codes;
         int common = fastDraft ? DraftCommon : Common;
         if (list) {
-            if (wide) CollectCandidates<<<batch, 512, 0, s>>>(nullptr, nullptr, list, common, laneData(lanes));
+            if (wide) CollectCandidates<<<batch, 512, 0, s>>>(nullptr, nullptr, list, common, data);
             else if (!step) for (int j = 0; j < batch; ++j) {
                 Work row = laneWork(lanes[j]);
                 CollectCandidates<<<1, 512, 0, s>>>(row.tokens, row.position, list + j, common);
@@ -1911,8 +1910,8 @@ public:
             // though the draft reads only a prefix of those rows.
             BoundVectors<<<batch, 256, 0, s>>>(w.input, bounds, Vocab);
             // The two activation planes have the full draft batch as
-            // their pitch, even when DraftLinear needed two launches.
-            tiles<BatchDraft::MaxLanes>(batch, [&](Work, auto count) {
+            // their pitch, even when DraftLinear needed multiple launches.
+            tiles<MaxDecodeBatch>(batch, [&](Work, auto count) {
                 scoreBounds<count, Vocab, true>(bounds, w.logits, common, s);
             });
         } else vocabulary(batch, s, 0, list ? Common : Vocab);
@@ -1938,7 +1937,7 @@ public:
             require(limit > 0, "insufficient expert slots for MTP batch");
         }
         const bool selective = minP < 0 && !params && batch > 1 &&
-                               batch <= draftWidth() && wideDecode() && (!wide || draft.layer.pairDown);
+                               wideDecode() && batch <= draftWidth();
         if (selective) limit = std::min(limit, BatchDraft::maxDepth(batch));
         else if (batch > MaxUniformDraftBatch) limit = 0;
         int base[MaxDecodeBatch], longest = 0;
@@ -1980,9 +1979,9 @@ public:
             window->BeginSequence(batch, nowMs());
         }
         BatchDraft budget(batch);
-        int progress[BatchDraft::MaxLanes]{};
+        int progress[MaxDecodeBatch]{};
         if (wide) for (int j = 0; j < batch; ++j) progress[j] = sequences[lanes[j]].wideAccepted;
-        float peaks[3][BatchDraft::MaxLanes] = {};
+        float peaks[3][MaxDecodeBatch] = {};
         int width = 0;
         for (int step = 0; step < limit; ++step) {
             propose(lanes, step, longest + step, minP != 0, params, selective || window);
@@ -2036,8 +2035,8 @@ public:
             PackDraftLanes<<<1, batch, 0, s>>>(draft.proposal, draft.plan, data);
         }
         launchBatch(lanes, longest + rows, rows, false, requiredTopK(params, batch), selective ? total : 0);
-        int proposed[std::max(3 * MaxUniformDraftBatch, BatchDraft::MaxLanes)];
-        int acceptedRows[BatchDraft::MaxLanes]{};
+        int proposed[MaxDecodeBatch];
+        int acceptedRows[MaxDecodeBatch]{};
         // Uniform verification may project history before later lanes
         // have consumed their hidden states. Selective repair is batched.
         if (!selective) copy(draft.verified, w.input, total * Hidden * sizeof(BF));
@@ -2102,25 +2101,24 @@ public:
             counts[j] = accepted + 1;
             if (window) window->ObservePrefix({peaks[0][j], peaks[1][j], peaks[2][j]}, width, accepted);
         }
-        if (wide) {
-            CommitDraftLanes<<<batch, 256, 0, s>>>(w.input, draft.choices, draft.position, data, commit);
-            if (historyRows) {
-                DraftInput<<<dim3(2, 1, historyRows), 768, 0, s>>>(w, draft, embedding, nullptr, nullptr, 0, history);
-                projectHistory(historyRows);
+        if (wide) CommitDraftLanes<<<batch, 256, 0, s>>>(w.input, draft.choices, draft.position, data, commit);
+        if (historyRows) {
+            // Project accepted histories together, then scatter to lane-local KV.
+            if (wide) DraftInput<<<dim3(2, 1, historyRows), 768, 0, s>>>(w, draft, embedding, nullptr, nullptr, 0, history);
+            projectHistory(historyRows);
+            if (wide) {
                 cache.width = 1;
                 cacheDraft(w, draft.layer, historyRows, s, cache);
-            }
-        } else if (historyRows) {
-            // Project accepted histories together, then scatter to lane-local KV.
-            projectHistory(historyRows);
-            int first = 0;
-            for (int j = 0; j < batch; ++j) {
-                if (counts[j] == 1) continue;
-                auto row = laneWork(lanes[j], first);
-                DraftCachePosition<<<1, 1, 0, s>>>(draft.position + j, row.position, counts[j]);
-                row.position = draft.position + j;
-                cacheDraft(row, draftLayer(lanes[j]), counts[j] - 1, s);
-                first += counts[j] - 1;
+            } else {
+                int first = 0;
+                for (int j = 0; j < batch; ++j) {
+                    if (counts[j] == 1) continue;
+                    auto row = laneWork(lanes[j], first);
+                    DraftCachePosition<<<1, 1, 0, s>>>(draft.position + j, row.position, counts[j]);
+                    row.position = draft.position + j;
+                    cacheDraft(row, draftLayer(lanes[j]), counts[j] - 1, s);
+                    first += counts[j] - 1;
+                }
             }
         }
         check(cudaStreamSynchronize(s));
@@ -2751,23 +2749,23 @@ public:
                 MaskDraft<<<1,256,0,s>>>(w.logits);
                 for (int size = 1; size <= peak; ++size) projectDraft<true>(size);
                 RestoreDraft<<<1, 256, 0, s>>>(sequence().rollback, draft.states, draft.histories, depth);
-                if (decodeWidth() > BatchDraft::SmallLanes && draft.layer.pairDown) {
+                const int width = draftWidth();
+                if (width > BatchDraft::SmallLanes) {
                     // The graph cache may fill before the last verification
                     // shapes. Bind both wide projections before seal().
-                    if (draftWidth() > BatchDraft::RegularLanes) {
+                    if (width > BatchDraft::RegularLanes) {
                         const auto &l = sequence().layers.front();
                         if (l.project) {
-                            wideProject(w, l, 80, s);
-                            if (draftWidth() == BatchDraft::MaxLanes) wideProject(w, l, MaxVerifyRows, s);
+                            wideProject(w, l, WideVerifyRows, s);
+                            if (width == MaxDecodeBatch) wideProject(w, l, MaxVerifyRows, s);
                         }
                     }
                     PackDraftLanes<<<1, 1, 0, s>>>(nullptr, nullptr, {});
                     CommitDraftLanes<<<1, 1, 0, s>>>(nullptr, nullptr, nullptr, {}, {});
                 }
-                int subset[BatchDraft::MaxLanes];
-                for (int j = 0; j < BatchDraft::MaxLanes; ++j) subset[j] = j;
-                for (int size = 2; size <= draftWidth(); ++size) {
-                    if (size > BatchDraft::SmallLanes && !draft.layer.pairDown) break;
+                int subset[MaxDecodeBatch];
+                for (int j = 0; j < width; ++j) subset[j] = j;
+                for (int size = 2; size <= width; ++size) {
                     if (size <= BatchDraft::SmallLanes) propose(Lanes(subset,size),0,capacity,true,nullptr);
                     if (bounds.codes) propose(Lanes(subset,size),0,capacity,true,nullptr,true);
                 }
@@ -2884,7 +2882,6 @@ public:
                 auto preparePlan = [&](int n) {
                     const int maxDepth = std::min(depth, BatchDraft::maxDepth(n));
                     const int last = std::min(BatchDraft::maxRows(n), n * (1 + maxDepth));
-                    if (n > BatchDraft::SmallLanes && !draft.layer.pairDown) return;
                     for (int rows = n > BatchDraft::SmallLanes ? last : n + 1; rows <= last; ++rows)
                         launchBatch(Lanes(lanes,n), end, 2, true, 1, rows);
                 };

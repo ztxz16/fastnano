@@ -3,6 +3,8 @@
 只运行 **NemoChonk Nano 95B A7B Preview** 原始四分片权重。Linux 和 Windows 提供原生命令行和 C++20 接口。Linux 还提供进程内 HTTP 服务和多副本调度。构建和推理不需要 FastLLM、Python、PyTorch 或在线下载。
 
 
+C++ 接口的 `MaxDecodeBatch` 从 16 增至 64，`DraftStats::batches` 的大小随之变化。升级时请用同一版本的 `fastnano.h` 重新编译调用方和库。每个模型的实际解码上限由 `decodeWidth(model)` 返回。
+
 ## 快速运行
 
 以下命令面向 Linux x86-64、glibc 和 NVIDIA GPU。需要 CUDA 工具包（含 cuBLAS、CUB）和 NCCL 开发包。其余依赖可从系统安装。
@@ -153,7 +155,7 @@ cmake -S . -B build-dev -G Ninja -DFASTNANO_ARCH=75 -DFASTNANO_QUICK=ON -DBUILD_
 ninja -C build-dev -j8 fastnano_micro && ./build-dev/fastnano_micro
 # 改加载、调度或服务时，直接构建应用
 ninja -C build-dev -j8 fastnano
-# 无权重测试
+# 无权重测试，含草稿行数和回滚容量检查
 ninja -C build -j8
 ctest --test-dir build --output-on-failure
 # 实权重测试，双卡变体需要能看到设备 0 和 1

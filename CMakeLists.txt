@@ -93,6 +93,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_loader PRIVATE fastnano_loader)
     add_test(NAME loader COMMAND test_loader)
     fastnano_program(test_runtime tests/runtime.cpp)
+    add_test(NAME draft COMMAND test_runtime draft)
     add_executable(test_kernels tests/kernels.cu)
     # Use the same host linker as fastnano when nvcc has its own sysroot.
     set_target_properties(test_kernels PROPERTIES LINKER_LANGUAGE CXX)

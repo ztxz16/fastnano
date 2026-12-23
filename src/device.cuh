@@ -71,9 +71,6 @@ struct PackedRows {
 
 using VocabHead = PackedRows;
 
-// A verification row can be a request token or a selected proposal.
-constexpr int MaxVerifyRows = MaxDecodeBatch + 32;
-
 struct VerifyPlan {
     int offsets[MaxDecodeBatch + 1];
     int owner[MaxVerifyRows];

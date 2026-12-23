@@ -238,16 +238,20 @@ static void checkBatchDraft() {
     confidence[11] = .5f;
     balanced.extend(0, confidence, progress);
     expect(!balanced.lengths[0] && balanced.lengths[8] && !balanced.lengths[11], "bounded draft balance");
+    expect(BatchDraft::laneLimit(64) == 48 && BatchDraft::laneLimit(128) == 64, "draft workspace limit");
+    expect(BatchDraft::rollbackRows(64, 0) == 0 && BatchDraft::rollbackRows(4, 3) == 12 &&
+           BatchDraft::rollbackRows(6, 1) == 6, "uniform and small-batch rollback");
     int peakExtra = 0;
-    for (int n = BatchDraft::SmallLanes + 1; n <= BatchDraft::MaxLanes; ++n) {
+    for (int n = BatchDraft::SmallLanes + 1; n <= MaxDecodeBatch; ++n) {
         BatchDraft plan(n);
-        float scores[BatchDraft::MaxLanes];
+        float scores[MaxDecodeBatch];
         for (int i = 0; i < n; ++i) scores[i] = float(i + 1) / n;
         expect(!plan.extend(0, scores) && plan.width == 1, "one wide draft step");
         int extra = n > 24 ? 16 : std::min({n, n <= 14 ? 8 : 12, 32 - n});
         if (n > 48) extra = (n == 64 ? 96 : 80) - n;
         peakExtra = std::max(peakExtra, extra);
-        expect(peakExtra <= BatchDraft::maxExtra(n), "wide rollback capacity");
+        for (int depth = 1; depth <= 3; ++depth)
+            expect(BatchDraft::rollbackRows(n, depth) == std::max(4 * depth, peakExtra), "wide rollback capacity");
         for (int i = 0; i < n; ++i) expect(plan.lengths[i] == int(i >= n - extra), "ranked wide draft");
     }
 }
@@ -275,7 +279,7 @@ static void checkWideDecode(Engine *m,const int *prompt) {
         auto before=draftStats(m);
         int width=speculate(m,n,ids,3,-1,out,counts);
         auto after=draftStats(m);
-        expect(width<=(n<=BatchDraft::MaxLanes?1:0),"large batch width");
+        expect(width<=1,"large batch width");
         auto drafted=after.drafted-before.drafted;
         expect(drafted==unsigned(width?BatchDraft::maxRows(n)-n:0),"large batch verification budget");
         for(int j=0;j<n;++j) {
@@ -336,6 +340,7 @@ static void checkWideDecode(Engine *m,const int *prompt) {
 
 int main(int argc,char **argv) try {
     checkBatchDraft();
+    if (argc == 2 && !strcmp(argv[1], "draft")) return 0;
     setvbuf(stdout,nullptr,_IONBF,0);
     if(argc<3) return 2;
     Config c{};
