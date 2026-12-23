@@ -37,7 +37,7 @@ constexpr int SplitIndexRows = 64 * 1024;
 
 struct PeerStream;
 
-void cacheDraft(Work w, Layer l, int rows, cudaStream_t s);
+void cacheDraft(Work w, Layer l, int rows, cudaStream_t s, const AttentionBatch &lanes = {});
 void bindStaging(Work w, Layer l, int hot, cudaStream_t s);
 void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bool prefill = false,
                      AttentionBatch lanes = {}, PeerStream *tp = nullptr, int workspaceRows = 0, int reserved = 0);

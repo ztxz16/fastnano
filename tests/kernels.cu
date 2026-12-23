@@ -391,6 +391,18 @@ static void testPrefillAttention() {
     run(false);
     std::vector<unsigned> scores(w.scores, w.scores + n * capacity);
     std::vector<BF> mix(w.mix, w.mix + n * Queries);
+#ifndef FASTNANO_SM7X
+    // Production Decode uses one CTA for all heads on wide batches.
+    // Compare the FP32 partials, before the final BF16 and E4M3 rounds.
+    {
+        constexpr int size = n * AttnHeads * Splits * (Head + 2);
+        std::vector<float> parts(w.parts, w.parts + size);
+        check(cudaMemset(w.parts, 0xff, size * sizeof(float)));
+        SharedAttention<AttnHeads, 128><<<dim3(Splits, 1, n), 128>>>(w, l, 0);
+        check(cudaDeviceSynchronize());
+        expect(!std::memcmp(parts.data(), w.parts, size * sizeof(float)), "wide attention partials");
+    }
+#endif
     run(true);
     expect(std::equal(scores.begin(), scores.end(), w.scores), "tensor index or causal mask");
     double error = 0, power = 0;
@@ -892,34 +904,48 @@ __global__ void referenceUp(Work w, Layer l) {
     if (!(threadIdx.x & 31)) w.expertUp[id * ExpertDim + row] = clampRelu2(v);
 }
 
-static void testGroupedUp(Buffers &b, Work w, Layer l, int routes) {
+static void testGroupedUp(Buffers &b, Work w, Layer l) {
     // Use a copy of the work view. Prefill still needs the original W1
     // activations and the tensor-tile permutation after this test.
+    constexpr int routes = MaxVerifyRows * Selected;
     const size_t count = size_t(routes) * ExpertDim;
+    w.routes = b.make<int>(routes);
+    w.order = b.make<int>(routes);
+    w.latent = b.make<BF>(MaxVerifyRows * Latent);
+    for (int i = 0; i < MaxVerifyRows * Latent; ++i) w.latent[i] = BF(float(i % 137 - 68) / 39.f);
     w.expertUp = b.make<BF>(count);
     w.jobs = b.make<Job>(routes);
     w.numJobs = b.make<int>(1);
-    int jobs = 0;
-    for (int e : {0, 1}) {
-        std::vector<int> ids;
-        for (int i = 0; i < routes; ++i)
-            if (w.routes[i] == e) ids.push_back(i);
-        // Exercise every job width, the padded third row, and IDs >=128.
-        for (int i = 0; i < int(ids.size()); ) {
-            int n = std::min(1 + jobs % 4, int(ids.size()) - i);
-            unsigned packed = 0;
-            for (int j = 0; j < n; ++j) packed |= unsigned(ids[i++]) << (8 * j);
-            w.jobs[jobs++] = {e * l.expertStride, n, int(packed)};
-        }
-    }
-    *w.numJobs = jobs;
-    referenceUp<<<dim3(ExpertDim / 4, routes), 128>>>(w, l);
+    // Maximize the number of jobs without dereferencing the two-expert
+    // fixture. The permutation must cover the routes beyond thread 511.
+    static_assert(routes >= Experts);
+    for (int i = 0; i < routes; ++i) w.routes[i] = i < Experts ? i : 0;
+    UpJobs<<<1, upThreads(routes)>>>(w, routes, l.expertStride);
     check(cudaDeviceSynchronize());
-    std::vector<BF> reference(w.expertUp, w.expertUp + count);
-    for (int grid : {6, 12}) {
-        check(cudaMemset(w.expertUp, 0xff, count * sizeof(BF)));
-        GroupedUp<<<dim3(ExpertDim / 16, grid), 128>>>(w, l.records);
+    expect(*w.numJobs == Experts + (routes - Experts) / 4, "maximum grouped W1 job count");
+
+    // The two experts get complementary tails of one and three or two
+    // and two. The final routes no longer fit in an unsigned byte.
+    for (int tail : {1, 2}) {
+        for (int i = 0; i < routes; ++i) w.routes[i] = i < 2 * tail ? 1 : i % 2;
+        referenceUp<<<dim3(ExpertDim / 4, routes), 128>>>(w, l);
         check(cudaDeviceSynchronize());
+        std::vector<BF> reference(w.expertUp, w.expertUp + count);
+        check(cudaMemset(w.expertUp, 0xff, count * sizeof(BF)));
+        UpJobs<<<1, upThreads(routes)>>>(w, routes, l.expertStride);
+        if (tail == 1) GroupedUp<32><<<dim3(ExpertDim, 2), 128>>>(w, l.records);
+        else GroupedUp<><<<dim3(ExpertDim / 16, 12), 128>>>(w, l.records);
+        check(cudaDeviceSynchronize());
+        expect(*w.numJobs == routes / 4 + 1, "grouped W1 job count");
+        bool seen[routes]{};
+        int groups = 0;
+        for (int i = 0; i < routes; ++i) {
+            int id = w.order[i];
+            expect(id >= 0 && id < routes && !seen[id], "decode route permutation");
+            seen[id] = true;
+            if (!i || w.routes[id] != w.routes[w.order[i - 1]]) ++groups;
+        }
+        expect(groups == 2, "W2 visits each expert in a single group");
         expect(!std::memcmp(reference.data(), w.expertUp, count * sizeof(BF)), "grouped decode W1");
     }
 }
@@ -996,7 +1022,7 @@ static void testGrouped(bool direct, bool sparse = false) {
         }
     }
     if (sparse) {
-        testGroupedUp(b, w, l, routes);
+        testGroupedUp(b, w, l);
         constexpr int count = routes * Latent;
         std::vector<BF> tensor(w.expertDown, w.expertDown + count);
         // Exact zero, isolated nonzero halves of a pair, and very small
@@ -1392,6 +1418,8 @@ static void testHeadBounds(bool checkTiles) {
         compare.template operator()<9, false>();
         compare.template operator()<15, false>();
         compare.template operator()<16, false>();
+        compare.template operator()<33, false>();
+        compare.template operator()<MaxDecodeBatch, false>();
         checkSplit(tiled);
     }
 }
@@ -1407,10 +1435,113 @@ template<int N>
 __global__ void comparePaired(const BF *input, const BF *weights, PackedRows packed, float *out) {
     int row = rowId();
     dotRows<N, Hidden>(weights + row * Hidden, input, 2 * Hidden, out + row, 4);
-    if (row >= 2) return;
-    row *= 2;
-    pairedRows<N, Hidden, 2 * Hidden>(weights, nullptr, row, 4, input, out + 4 * N + row, 4);
-    pairedRows<N, Hidden, 2 * Hidden, false, true>(nullptr, nullptr, row, 4, input, out + 8 * N + row, 4, packed);
+    constexpr int tile = ProjectionTile<N>;
+    if (row >= 4 / tile) return;
+    row *= tile;
+    pairedRows<N, Hidden, 2 * Hidden, false, false, tile>(weights, nullptr, row, 4, input, out + 4 * N + row, 4);
+    pairedRows<N, Hidden, 2 * Hidden, false, true, tile>(nullptr, nullptr, row, 4, input, out + 8 * N + row, 4, packed);
+}
+
+// A distinct input and shortcut per lane expose wrong offsets in both
+// branches of WideProject. Poison the unused tail to catch extra stores.
+static void testWideProject() {
+    Buffers b;
+    auto data = [&](int count) {
+        auto *p = b.make<BF>(count);
+        for (int i = 0; i < count; ++i) p[i] = BF(float(int(i * 2654435769u >> 22) - 512) / 327.f);
+        return p;
+    };
+    Layer l{};
+    l.project = data(GDP * Hidden);
+    l.gateDown = data((Experts + Latent) * Hidden);
+    Work ref{}, w{};
+    ref.input = w.input = data(MaxVerifyRows * Hidden);
+    ref.shortcut = w.shortcut = data(MaxVerifyRows * 2 * Hidden);
+    for (Work *v : {&ref, &w}) {
+        v->projected = b.make<BF>(MaxVerifyRows * GDP);
+        v->latent = b.make<BF>(MaxVerifyRows * Latent);
+        v->router = b.make<float>(MaxVerifyRows * Experts);
+    }
+    for (int i = 0; i < MaxVerifyRows; i += 16) {
+        Work row = ref;
+        row.input += i * Hidden;
+        row.shortcut += i * 2 * Hidden;
+        row.projected += i * GDP;
+        row.latent += i * Latent;
+        row.router += i * Experts;
+        PairedProject<16, false><<<(GDP + Experts + Latent) / 16, 128>>>(row, l);
+    }
+    check(cudaDeviceSynchronize());
+    for (int n : {32, 33, 36, 37, 42, 43, 48, 49, 56, 57, 63, 64, 80, 96}) {
+        check(cudaMemset(w.projected, 0xff, MaxVerifyRows * GDP * sizeof(BF)));
+        check(cudaMemset(w.latent, 0xff, MaxVerifyRows * Latent * sizeof(BF)));
+        check(cudaMemset(w.router, 0xff, MaxVerifyRows * Experts * sizeof(float)));
+        wideProject(w, l, n, nullptr);
+        check(cudaDeviceSynchronize());
+        auto compare = [&](auto *actual, auto *expected, int width) {
+            size_t size = size_t(width) * sizeof(*actual);
+            expect(!std::memcmp(actual, expected, n * size), "wide projection bits");
+            auto *bytes = reinterpret_cast<unsigned char *>(actual);
+            expect(std::all_of(bytes + n * size, bytes + MaxVerifyRows * size,
+                               [](unsigned char x) { return x == 0xff; }), "wide projection tail");
+        };
+        compare(w.projected, ref.projected, GDP);
+        compare(w.latent, ref.latent, Latent);
+        compare(w.router, ref.router, Experts);
+    }
+
+    // Use the largest verification grid for the packed FFN. Check
+    // the padding after each shared row as well as the activations.
+    constexpr int n = MaxVerifyRows, tiles = n / 16;
+    static_assert(GDP >= DenseDim + Heads * V);
+    l.output = l.project;
+    l.raise = l.gateDown;
+    ref.mix = w.mix = data(n * Queries);
+    ref.latent = w.latent = data(n * Latent);
+    for (Work *v : {&ref, &w}) {
+        v->update = b.make<BF>(n * Hidden);
+        v->extra = b.make<BF>(n * Hidden);
+        v->sharedUp = b.make<BF>(n * DenseDim);
+    }
+    auto slice = [&](int i) {
+        Work row = ref;
+        row.input += i * Hidden;
+        row.mix += i * Queries;
+        row.update += i * Hidden;
+        row.extra += i * Hidden;
+        row.latent += i * Latent;
+        row.sharedUp += i * DenseDim;
+        return row;
+    };
+    for (int i = 0; i < n; i += 16)
+        PairedOutput<16, Heads * V><<<Hidden / 16, 128>>>(slice(i), l);
+    WideOutput<<<Hidden / 32 * tiles, 128>>>(w, l, tiles);
+    check(cudaDeviceSynchronize());
+    expect(!std::memcmp(w.update, ref.update, n * Hidden * sizeof(BF)), "wide GDP output bits");
+
+    l.up8 = b.make<unsigned char>(packedBytes(DenseDim, Hidden));
+    l.down8 = b.make<unsigned char>(packedBytes(Hidden, DenseDim));
+    auto ffn = [&]<int Dim>() {
+        constexpr int rows = Dim == ExpertDim ? 2 * Hidden : Hidden;
+        constexpr int blocks = Dim * Hidden / (8 * 256);
+        PackDense<<<blocks, 256>>>(l.project, l.up8, Dim, Hidden);
+        PackDense<<<blocks, 256>>>(l.project + Heads * V * Hidden, l.down8, Hidden, Dim);
+        check(cudaMemset(ref.sharedUp, 0xff, n * DenseDim * sizeof(BF)));
+        check(cudaMemset(w.sharedUp, 0xff, n * DenseDim * sizeof(BF)));
+        for (int i = 0; i < n; i += 16) {
+            PairedUp<16, Dim><<<Dim / 16, 128>>>(slice(i), l);
+            PairedFinish<16, Dim><<<rows / 16, 128>>>(slice(i), l);
+        }
+        WideUp<Dim><<<Dim / 16 * tiles, 64>>>(w, l, tiles);
+        WideFinish<Dim><<<rows / 16 * tiles, 64>>>(w, l, tiles);
+        check(cudaDeviceSynchronize());
+        expect(!std::memcmp(w.sharedUp, ref.sharedUp, n * DenseDim * sizeof(BF)), "wide FFN activation bits");
+        expect(!std::memcmp(w.update, ref.update, n * Hidden * sizeof(BF)), "wide FFN output bits");
+        if constexpr (Dim == ExpertDim)
+            expect(!std::memcmp(w.extra, ref.extra, n * Hidden * sizeof(BF)), "wide expert output bits");
+    };
+    ffn.template operator()<ExpertDim>();
+    ffn.template operator()<DenseDim>();
 }
 
 // Exercise all 65,536 BF16 patterns, including subnormals, infinities
@@ -1440,6 +1571,22 @@ static void testPackedRows() {
     CheckRows<<<rows, threads>>>(bits, packed, failed);
     check(cudaDeviceSynchronize());
     expect(*failed == 1, "corrupt packed rows");
+
+    // Include rows with zero, one and twelve corrections in the same grid.
+    for (int i = 0; i < 2 * Hidden; ++i) bits[i] = 0x3b00u | (i & 255);
+    bits[Hidden + 257] = 0x8000;
+    std::copy_n(bits, rows * Hidden, restored);
+    InspectVocab<true><<<rows, 256>>>(restored, layout);
+    auto *words = reinterpret_cast<unsigned *>(restored);
+    PackedRows fixed{nullptr, layout, words};
+    check(cudaMemset(failed, 0, sizeof(unsigned)));
+    for (int i = 0; i < 4; ++i) {
+        PackVocab<true><<<rows, threads>>>(restored, layout, words);
+        CheckRows<<<rows, threads>>>(bits, fixed, failed);
+        ExpandRows<true><<<rows, threads>>>(fixed, 0, reinterpret_cast<BF *>(restored));
+        check(cudaDeviceSynchronize());
+        expect(!*failed && std::equal(bits, bits + rows * Hidden, restored), "in-place GDP round trip");
+    }
 }
 
 static void testVocabulary() {
@@ -1496,6 +1643,10 @@ static void testVocabulary() {
     wide.operator()<12>();
     wide.operator()<15>();
     wide.operator()<16>();
+    wide.operator()<17>();
+    wide.operator()<24>();
+    wide.operator()<31>();
+    wide.operator()<32>();
     auto compare = [&]<int N>() {
         BatchVocabulary<N><<<1, rows * 32>>>(ref, reinterpret_cast<BF *>(bits), stride);
         PackedVocabulary<N><<<1, rows * 32>>>(packed, {nullptr, layout, data}, stride);
@@ -1592,6 +1743,7 @@ int main() try {
         expect(!*errors, "five-bit vocabulary index");
     }
     testPackedRows();
+    testWideProject();
     testVocabulary();
     testHeadBounds<DraftCommon>(prop.major >= 8);
     testHeadBounds<512>(prop.major >= 8);

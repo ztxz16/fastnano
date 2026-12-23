@@ -3,54 +3,6 @@
 
 namespace fastnano {
 
-// Expand four checkpoint E2M1 values with their original E8M0 scale.
-// The portable path looks up the magnitude and copies each sign bit.
-__device__ inline uint2 unpack4(unsigned q, unsigned scale) {
-#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
-    // Both nibbles use the same E8M0 exponent. Convert and scale in one instruction.
-    uint2 v;
-    unsigned short pair = scale * 0x101u;
-    asm("{ .reg .b8 x,y,z,t; "
-        "mov.b32 {x,y,z,t}, %2; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %0,x,%3; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %1,y,%3; }"
-        : "=r"(v.x), "=r"(v.y) : "r"(q), "h"(pair));
-    return v;
-#else
-    scale <<= 7;
-    unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, q);
-    unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, q);
-    unsigned a = __byte_perm(lo, hi, 0x5140) | ((q & 8) << 12) | ((q & 128) << 24);
-    unsigned b = __byte_perm(lo, hi, 0x7362) | ((q & 2048) << 4) | ((q & 32768) << 16);
-    auto mul = [=](unsigned x) {
-        __nv_bfloat162 pair(__ushort_as_bfloat16(x), __ushort_as_bfloat16(x >> 16));
-        __nv_bfloat162_raw v = __hmul2(pair, __bfloat162bfloat162(__ushort_as_bfloat16(scale)));
-        return unsigned(v.x) | (unsigned(v.y) << 16);
-    };
-    return make_uint2(mul(a), mul(b));
-#endif
-}
-
-// Feed both successive K steps from the four bytes of one FP4 word.
-// The scaled conversions can select each source byte directly.
-__device__ __forceinline__ uint4 unpack8(unsigned q, unsigned scale) {
-#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
-    uint4 v;
-    unsigned short pair = scale * 0x101u;
-    asm("{ .reg .b8 x,y,z,t; "
-        "mov.b32 {x,y,z,t}, %4; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %0,x,%5; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %1,y,%5; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %2,z,%5; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %3,t,%5; }"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(q), "h"(pair));
-    return v;
-#else
-    uint2 lo = unpack4(q, scale), hi = unpack4(q >> 16, scale);
-    return make_uint4(lo.x, lo.y, hi.x, hi.y);
-#endif
-}
-
 // Four warps per block. The wide prefill kernels and column-packed W2
 // compute four 16-column fragments per warp. Other paths use two.
 constexpr int PairColumns = 256;

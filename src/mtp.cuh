@@ -26,7 +26,8 @@ struct Draft {
     float *states;
     BF *histories;
 
-    void load(Checkpoint &ckpt, Storage &gpu, int capacity, int batch, int depth, int slots) {
+    // Return the number of rollback rows needed in the shared workspace.
+    int load(Checkpoint &ckpt, Storage &gpu, int capacity, int batch, int depth, int slots) {
         layer = ckpt.load(-1, capacity, capacity, 0, batch);
         layer.draft = true;
         layer.records = gpu.make<Expert>(slots);
@@ -37,22 +38,21 @@ struct Draft {
         hiddenNorm = ckpt.bf("mtp_norm_h.weight", Hidden);
         norm = ckpt.bf("mtp_norm.weight", Hidden);
         linear = ckpt.draftProjection();
-        int lanes = std::min(batch, BatchDraft::MaxLanes);
+        int lanes = std::min(batch, slots == Experts ? BatchDraft::MaxLanes : BatchDraft::SmallLanes);
         // Wide batches only verify one extra token. Share their rollback
         // storage with the deeper uniform verification shapes.
-        int saved = std::max(lanes, std::min(batch, MaxUniformDraftBatch) * depth);
+        int saved = std::max(std::min(lanes, BatchDraft::maxExtra(lanes)), std::min(batch, MaxUniformDraftBatch) * depth);
         position = gpu.make<int>(std::min(batch, MaxDecodeBatch));
         proposal = gpu.make<int>((depth + 1) * lanes);
         choices = gpu.make<int>((depth + 1) * lanes);
         peaks = gpu.make<float>(lanes);
         plan = gpu.make<VerifyPlan>(1);
         candidates = gpu.make<Candidates>(lanes);
-        states = gpu.make<float>(size_t(Recurrent) * saved * Heads * V * K);
-        histories = gpu.make<BF>(size_t(Recurrent) * saved * Conv * 3);
         hidden = gpu.make<BF>(batch * Hidden);
-        verified = gpu.make<BF>(lanes * (depth + 1) * Hidden);
+        verified = gpu.make<BF>(std::min(lanes, MaxUniformDraftBatch) * (depth + 1) * Hidden);
         layer.kvStride = 2 * Head;
         layer.kv = gpu.make<BF>(size_t(capacity) * batch * 2 * Head) + size_t(capacity - 1) * 2 * Head;
+        return saved;
     }
 };
 
@@ -73,11 +73,25 @@ __global__ void RestoreDraft(Rollback dst, const float *states, const BF *histor
 }
 
 __global__ void DraftInput(Work batch, Draft d, const BF *embedding, const BF *hidden,
-                           const int *proposal = nullptr, int tail = 0) {
+                           int *proposal = nullptr, int tail = 0, const __grid_constant__ LaneData data = {}) {
     Work w = batch.row(blockIdx.z);
     int lane = threadIdx.x;
-    int token = proposal ? *proposal : batch.tokens[*batch.position - tail - gridDim.z + blockIdx.z + 1];
-    const BF *src = blockIdx.x ? hidden + blockIdx.z * Hidden :
+    int token;
+    if (data.rows[0].position) {
+        auto &input = data.rows[blockIdx.z];
+        token = input.tokens[*input.position];
+        hidden = input.hidden;
+        if (proposal && !lane && !blockIdx.x) {
+            // A batched first draft takes its input directly from each
+            // lane. Retain that token for the packed target pass.
+            proposal[blockIdx.z] = token;
+            d.position[blockIdx.z] = *input.position - 1;
+        }
+    } else {
+        token = proposal ? *proposal : batch.tokens[*batch.position - tail - gridDim.z + blockIdx.z + 1];
+        hidden += blockIdx.z * Hidden;
+    }
+    const BF *src = blockIdx.x ? hidden :
                     token < 0 ? (*w.images) + size_t(-token - 1) * Hidden : embedding + token * Hidden;
     const BF *norm = blockIdx.x ? d.hiddenNorm : d.embeddingNorm;
     float x[4], ss = 0;
@@ -92,10 +106,26 @@ __global__ void DraftInput(Work batch, Draft d, const BF *embedding, const BF *h
     }
 }
 
+__global__ void StoreLanes(Work w, const int *choices, const __grid_constant__ LaneData data) {
+    int j = blockIdx.x, t = threadIdx.x;
+    auto &lane = data.rows[j];
+    if (!t) lane.tokens[*lane.position] = choices[j];
+    if (lane.hidden) {
+        for (int i = t; i < Hidden / 8; i += blockDim.x)
+            reinterpret_cast<uint4 *>(lane.hidden)[i] = reinterpret_cast<const uint4 *>(w.input + j * Hidden)[i];
+    }
+}
+
 template<int N>
 __global__ void DraftLinear(Work w, const BF *matrix) {
     int row = rowId();
     dotRows<N, 2 * Hidden>(matrix + row * 2 * Hidden, w.shortcut, 2 * Hidden, w.residual + row, Hidden);
+}
+
+template<int N>
+__global__ void PairedDraft(Work w, const BF *matrix) {
+    int row = 2 * rowId();
+    pairedRows<N, 2 * Hidden, 2 * Hidden>(matrix, nullptr, row, Hidden, w.shortcut, w.residual + row, Hidden);
 }
 
 // On an ordinary step only the shifted KV and index key are committed.
@@ -151,6 +181,36 @@ __global__ void DraftNorm(Work batch, Layer l, const BF *norm) {
             w.indexQ[i] = activation8(rounded(x[j] * r * float(l.indexQNorm[i]) + float(l.indexQBias[i])));
         }
     }
+}
+
+// Each wide lane has a required target input and at most one proposal.
+struct DraftCommit {
+    struct Row { int position, choice; } rows[BatchDraft::MaxLanes];
+};
+
+__global__ void PackDraftLanes(const int *proposal, const VerifyPlan *plan, const __grid_constant__ LaneData lanes) {
+    int j = threadIdx.x;
+    if (!lanes.rows[j].position) return;
+    int *dst = lanes.rows[j].tokens + *lanes.rows[j].position;
+    dst[0] = proposal[j];
+    if (plan->size(j) == 2) dst[1] = proposal[blockDim.x + j];
+}
+
+__global__ void CommitDraftLanes(const BF *input, const int *choices, int *positions,
+                                 const __grid_constant__ LaneData lanes, const __grid_constant__ DraftCommit commit) {
+    int j = blockIdx.x;
+    const auto &lane = lanes.rows[j];
+    if (!lane.position) return;
+    auto row = commit.rows[j];
+    if (!threadIdx.x) {
+        *lane.position = row.position;
+        lane.tokens[row.position] = choices[row.choice];
+        // A shifted history row uses the preceding token and writes KV
+        // one position earlier still (SparseCache's batched draft path).
+        positions[j] = row.position - 1;
+    }
+    for (int i = threadIdx.x; i < Hidden / 8; i += blockDim.x)
+        reinterpret_cast<uint4 *>(lane.hidden)[i] = reinterpret_cast<const uint4 *>(input + row.choice * Hidden)[i];
 }
 
 __global__ void PackProposal(int *dst, const int *src, int stride, int count) {

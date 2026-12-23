@@ -268,7 +268,9 @@ struct Service {
         scratch.reset(new char[16*MiB]);
         temp.init(2*MiB);escaped.init(2*MiB);
         for(int i=0;i<o.config.batch;++i) clients[i].init(i,o.config);
-        width=std::min(decodeWidth(model),int(stats(model).baseSlots)/(Selected*(o.config.mtp?2:1)));
+        width=decodeWidth(model);
+        if(width<=MaxUniformDraftBatch)
+            width=std::min(width,int(stats(model).baseSlots)/(Selected*(o.config.mtp?2:1)));
     }
     ~Service() {if(listener>=0) ::close(listener);for(auto &c:clients) if(c.fd>=0) ::close(c.fd);}
     void listenOn() {

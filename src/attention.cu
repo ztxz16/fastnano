@@ -4,8 +4,8 @@
 
 namespace fastnano {
 
-void cacheDraft(Work w, Layer l, int rows, cudaStream_t s) {
-    SparseCache<true><<<dim3(5, 1, rows), 128, 0, s>>>(w, l);
+void cacheDraft(Work w, Layer l, int rows, cudaStream_t s, const AttentionBatch &lanes) {
+    SparseCache<true><<<dim3(5, 1, rows), 128, 0, s>>>(w, l, lanes);
 }
 
 void bindStaging(Work w, Layer l, int hot, cudaStream_t s) {
@@ -262,6 +262,8 @@ void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bo
                 // keep each query in registers across the entire scan.
                 int width = lanes.width ? lanes.width : span;
                 int blocks = std::min(512, (maxPosition + 15) / 16);
+                if (lanes.width == 1 && span >= 16 && maxPosition <= ParallelSelectionMin)
+                    blocks = std::min(blocks, 64);
                 TiledIndex<1><<<dim3(width, blocks, span / width), 128, 0, s>>>(w, l.index, start, width, lanes);
             }
 #endif
@@ -287,6 +289,10 @@ void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_t s, bo
             int rows = std::min(step, count - i);
             if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, shared, lanes);
             if (prefill) prefillAttentionTile(w, rowsLayer, start + i, rows, s, compact);
+            else if (lanes.width == 1 && rows >= 32)
+                SharedAttention<AttnHeads, 128><<<dim3(Splits, 1, rows), 128, 0, s>>>(w, l, start + i, lanes, shared);
+            else if (lanes.width == 1 && rows >= 16)
+                SharedAttention<8, 128><<<dim3(Splits, AttnHeads / 8, rows), 128, 0, s>>>(w, l, start + i, lanes, shared);
             else if (lanes.width && rows >= 4)
                 SharedAttention<4><<<dim3(Splits, AttnHeads / 4, rows), SharedThreads, 0, s>>>(w, l, start + i, lanes, shared);
             else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i, lanes, shared);

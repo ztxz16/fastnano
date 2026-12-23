@@ -37,7 +37,7 @@ __global__ void Convolve(Work batch, Layer l, int count, const __grid_constant__
         b = c;
         c = d;
         if (saved && j + 1 < count) {
-            BF *dest = saved + ((seq * lanes.pitch + j) * Conv + i) * 3;
+            BF *dest = saved + ((lanes.snapshot(seq) * lanes.pitch + j) * Conv + i) * 3;
             dest[0] = BF(a);
             dest[1] = BF(b);
             dest[2] = BF(c);

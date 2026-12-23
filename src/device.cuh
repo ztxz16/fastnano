@@ -71,10 +71,17 @@ struct PackedRows {
 
 using VocabHead = PackedRows;
 
+// A verification row can be a request token or a selected proposal.
+constexpr int MaxVerifyRows = MaxDecodeBatch + 32;
+
 struct VerifyPlan {
     int offsets[MaxDecodeBatch + 1];
-    int owner[MaxDecodeBatch];
+    int owner[MaxVerifyRows];
+    bool compact = false;
     __host__ __device__ int size(int lane) const { return offsets[lane + 1] - offsets[lane]; }
+    // With one proposal per lane, offsets[lane] - lane counts preceding
+    // proposals. A lane without a proposal needs no rollback storage.
+    __host__ __device__ int snapshot(int lane) const { return compact ? offsets[lane] - lane : lane; }
 };
 
 struct Layer {
@@ -157,6 +164,27 @@ __device__ inline float warpSum(float x) {
     return x;
 }
 
+// Reduce one result per lane or pair of lanes. At each stage keep the lower or upper
+// half of the partial sums and exchange the other half with the XOR partner.
+// All outputs follow the same 16, 8, 4, 2, 1 addition tree as warpSum.
+template<int N>
+__device__ __forceinline__ float scatterSum(float (&sum)[N]) {
+    static_assert(N >= 8 && N <= 32);
+    int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int d = 16; d > (N > 16 ? 0 : 1); d >>= 1) {
+        #pragma unroll
+        for (int i = 0; i < (N > 16 ? d : d / 2); ++i) {
+            int j = i + (N > 16 ? d : d / 2);
+            float a = sum[i], b = j < N ? sum[j] : 0.f;
+            float other = __shfl_xor_sync(-1u, lane & d ? a : b, d);
+            sum[i] = (lane & d ? b : a) + other;
+        }
+    }
+    if constexpr (N > 16) return sum[0];
+    return sum[0] + __shfl_xor_sync(-1u, sum[0], 1);
+}
+
 __device__ inline float warpMax(float x) {
     #pragma unroll
     for (int d = 16; d; d >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, d));
@@ -222,6 +250,16 @@ __device__ inline int scaleIndex(int row, int col, int cols) {
 
 // E4M3 and half have the same denormal transition after a shift of
 // eight exponents. Expand two values together, including signed zeros.
+#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
+__device__ __forceinline__ unsigned scaledPair(unsigned short bits, unsigned scale) {
+    unsigned short scales = scale * 0x101u;
+    unsigned pair;
+    asm("cvt.rn.scaled::n2::ue8m0.bf16x2.e4m3x2 %0,%1,%2;"
+        : "=r"(pair) : "h"(bits), "h"(scales));
+    return pair;
+}
+#endif
+
 __device__ inline float2 expandPair(unsigned q, unsigned scale) {
     unsigned u = (q & 255) | ((q & 0xff00) << 8);
     u = ((u & 0x007f007fu) << 7) | ((u & 0x00800080u) << 8);

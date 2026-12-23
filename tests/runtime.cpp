@@ -230,11 +230,31 @@ static void checkBatchDraft() {
     BatchDraft wide(6);
     expect(!wide.extend(0,tied) && wide.width==1 && wide.lengths[0] && wide.lengths[2] &&
            wide.lengths[3] && !wide.lengths[1] && !wide.lengths[4] && !wide.lengths[5],"stable draft ties");
+    BatchDraft balanced(12);
+    int progress[12]{};
+    float confidence[12];
+    std::fill_n(confidence, 12, .9f);
+    progress[0] = 100;
+    confidence[11] = .5f;
+    balanced.extend(0, confidence, progress);
+    expect(!balanced.lengths[0] && balanced.lengths[8] && !balanced.lengths[11], "bounded draft balance");
+    int peakExtra = 0;
+    for (int n = BatchDraft::SmallLanes + 1; n <= BatchDraft::MaxLanes; ++n) {
+        BatchDraft plan(n);
+        float scores[BatchDraft::MaxLanes];
+        for (int i = 0; i < n; ++i) scores[i] = float(i + 1) / n;
+        expect(!plan.extend(0, scores) && plan.width == 1, "one wide draft step");
+        int extra = n > 24 ? 16 : std::min({n, n <= 14 ? 8 : 12, 32 - n});
+        if (n > 48) extra = (n == 64 ? 96 : 80) - n;
+        peakExtra = std::max(peakExtra, extra);
+        expect(peakExtra <= BatchDraft::maxExtra(n), "wide rollback capacity");
+        for (int i = 0; i < n; ++i) expect(plan.lengths[i] == int(i >= n - extra), "ranked wide draft");
+    }
 }
 
 static void checkWideDecode(Engine *m,const int *prompt) {
     if(decodeWidth(m)<MaxDecodeBatch) return;
-    constexpr int limit=32;
+    constexpr int limit=MaxDecodeBatch + 256;
     int ids[MaxDecodeBatch], pos[MaxDecodeBatch]{}, expected[MaxDecodeBatch][limit]{};
     Sampling top[MaxDecodeBatch]{};
     for(int j=0;j<MaxDecodeBatch;++j) ids[j]=j;
@@ -247,10 +267,49 @@ static void checkWideDecode(Engine *m,const int *prompt) {
         if(id%2) top[id]={.8f,1,1.f};
     }
     for(int id:ids) step(m,id,prompt+id,id%2 ? 2040+id : 95+id,true);
-    int lanes[]={0,2,3,4,5,6,7}, out[32], counts[8];
+    int lanes[]={0,2,3,4,5,6,7}, out[4*MaxDecodeBatch], counts[MaxDecodeBatch];
     auto check=[&](int id,int token) {
         expect(pos[id]<limit && token==expected[id][pos[id]++],"wide decode differs from serial greedy");
     };
+    for(int n=MaxDecodeBatch;n>=8;--n) {
+        auto before=draftStats(m);
+        int width=speculate(m,n,ids,3,-1,out,counts);
+        auto after=draftStats(m);
+        expect(width<=(n<=BatchDraft::MaxLanes?1:0),"large batch width");
+        auto drafted=after.drafted-before.drafted;
+        expect(drafted==unsigned(width?BatchDraft::maxRows(n)-n:0),"large batch verification budget");
+        for(int j=0;j<n;++j) {
+            expect(counts[j]>=1 && counts[j]<=1+width,"large batch output count");
+            for(int i=0;i<counts[j];++i) check(j,out[j*(width+1)+i]);
+        }
+    }
+    // Run past the initial direct probes, then shrink below the paired
+    // projection threshold. A broken draft can still emit exact tokens
+    // through rejection, so check that real proposals are accepted too.
+    {
+        auto before=draftStats(m);
+        for(int n:{64,63,49,48,33,32,25,24,16,7,4}) {
+            for(int rep=0;rep<7;++rep) {
+                int width=speculate(m,n,ids,3,-1,out,counts);
+                for(int j=0;j<n;++j)
+                    for(int k=0;k<counts[j];++k) check(j,out[j*(width+1)+k]);
+            }
+            auto after=draftStats(m);
+            if(after.drafted>before.drafted)
+                expect(after.accepted>before.accepted,"draft proposals never accepted");
+            before=after;
+        }
+    }
+    int sparse[MaxDecodeBatch], active=0;
+    for(int id:ids) if(id%4) sparse[active++]=id;
+    // Cross the draft tile boundary with nonconsecutive lane IDs.
+    for(int rep=0;rep<6;++rep) {
+        int width=speculate(m,active,sparse,3,-1,out,counts);
+        for(int j=0;j<active;++j)
+            for(int k=0;k<counts[j];++k) check(sparse[j],out[j*(width+1)+k]);
+    }
+    batch(m,active,sparse,out);
+    for(int j=0;j<active;++j) check(sparse[j],out[j]);
     for(int rep=0;rep<2;++rep) {
         int width=rep?MaxDecodeBatch:11;
         batch(m,width,ids+MaxDecodeBatch-width,out,top+MaxDecodeBatch-width);
@@ -259,9 +318,9 @@ static void checkWideDecode(Engine *m,const int *prompt) {
             auto before=draftStats(m);
             int width=speculate(m,n,lanes,3,-1,out,counts);
             auto after=draftStats(m);
-            expect(width<=(n>6?0:n>4?1:2) && after.batches[n-1][width]==before.batches[n-1][width]+1,
+            expect(width<=(n>4?1:2) && after.batches[n-1][width]==before.batches[n-1][width]+1,
                    "wide decode shape");
-            expect(after.drafted-before.drafted<=unsigned((n>4?9:8)-n),"wide verification budget");
+            expect(after.drafted-before.drafted<=unsigned(BatchDraft::maxRows(n)-n),"wide verification budget");
             for(int j=0;j<n;++j) {
                 expect(counts[j]>=1 && counts[j]<=width+1,"wide verification length");
                 for(int i=0;i<counts[j];++i) check(lanes[j],out[j*(width+1)+i]);

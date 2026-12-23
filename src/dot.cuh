@@ -3,6 +3,30 @@
 
 namespace fastnano {
 
+__device__ __forceinline__ void expandRowWeight(uint2 q, unsigned scale, float *weight) {
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        unsigned short pair = (k < 2 ? q.x : q.y) >> ((k % 2) * 16);
+#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
+        // ExpandDense checks this conversion against the original BF16
+        // weights before the packed plane can become resident.
+        float2 v = bfPair(scaledPair(pair, scale));
+        weight[2 * k] = v.x;
+        weight[2 * k + 1] = v.y;
+#elif FASTNANO_SM7X == 75 && __CUDA_ARCH__ == 750
+        float2 v = expandPair(pair, scale);
+        weight[2 * k] = v.x;
+        weight[2 * k + 1] = v.y;
+#else
+        float factor = __uint_as_float(scale << 23);
+        __half2 h = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
+        float2 v = __half22float2(h);
+        weight[2 * k] = v.x * factor;
+        weight[2 * k + 1] = v.y * factor;
+#endif
+    }
+}
+
 template<int Dim, bool Packed>
 __device__ __forceinline__ void rowWeight(const BF *matrix, const unsigned char *packed, int row, int rows,
                                         int i, float *weight) {
@@ -11,21 +35,7 @@ __device__ __forceinline__ void rowWeight(const BF *matrix, const unsigned char 
         // its original power of two is exact in FP32.
         uint2 q = *reinterpret_cast<const uint2 *>(packed + row * Dim + i);
         unsigned scale = packed[rows * Dim + scaleIndex(row, i, Dim)];
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            unsigned short pair = (k < 2 ? q.x : q.y) >> ((k % 2) * 16);
-#if FASTNANO_SM7X == 75 && __CUDA_ARCH__ == 750
-            float2 v = expandPair(pair, scale);
-            weight[2 * k] = v.x;
-            weight[2 * k + 1] = v.y;
-#else
-            float factor = __uint_as_float(scale << 23);
-            __half2 h = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
-            float2 v = __half22float2(h);
-            weight[2 * k] = v.x * factor;
-            weight[2 * k + 1] = v.y * factor;
-#endif
-        }
+        expandRowWeight(q, scale, weight);
     } else {
         Vec8 v = *reinterpret_cast<const Vec8 *>(matrix + i);
         #pragma unroll

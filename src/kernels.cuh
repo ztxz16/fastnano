@@ -4,19 +4,33 @@
 
 namespace fastnano {
 
+struct LaneData {
+    struct Row { int *tokens, *position; BF *hidden; } rows[MaxDecodeBatch];
+};
+
 // The previous branch's residual write and the next branch's two reads share the
 // same three streams. In particular the router reads the PRE-mixer shortcut.
 template <bool Embed, bool Quant, bool IndexNorm>
 __global__ void WideRead(Work batch, Connection prev, Connection read, Connection shortcut,
                          const BF *embedding, const BF *qw, const BF *qb, bool addExtra,
-                         const VerifyPlan *plan = nullptr, int seq = 0) {
-    int count = plan ? plan->size(seq) : gridDim.z;
-    if (plan && blockIdx.z >= count) return;
-    const Work w = batch.row((plan ? plan->offsets[seq] : 0) + blockIdx.z);
+                         const VerifyPlan *plan = nullptr, int seq = 0,
+                         const __grid_constant__ LaneData data = {}) {
+    bool packed = plan && data.rows[0].position;
+    int count = plan && !packed ? plan->size(seq) : gridDim.z;
+    if (blockIdx.z >= count) return;
+    const Work w = batch.row((plan && !packed ? plan->offsets[seq] : 0) + blockIdx.z);
     constexpr int N = 768;
     float x[Hidden / N], y[Hidden / N];
     float ss = 0, sy = 0;
-    int id = Embed ? w.tokens[*w.position + blockIdx.z] : 0;
+    int id = 0;
+    if constexpr (Embed) {
+        if (data.rows[0].position) {
+            int j = packed ? plan->owner[blockIdx.z] : int(blockIdx.z);
+            const auto &lane = data.rows[j];
+            int offset = packed ? int(blockIdx.z) - plan->offsets[j] : 0;
+            id = lane.tokens[*lane.position + offset];
+        } else id = w.tokens[*w.position + blockIdx.z];
+    }
     #pragma unroll
     for (int t = 0; t < Hidden / N; ++t) {
         int i = t * N + threadIdx.x;
@@ -81,7 +95,13 @@ __global__ void WideRead(Work batch, Connection prev, Connection read, Connectio
             w.indexQ[i] = activation8(rounded(x[t] * norm * float(qw[i]) + float(qb[i])));
         }
     }
-    if (!read.write && !threadIdx.x && !blockIdx.z) *w.position += count;
+    if (!read.write && !threadIdx.x) {
+        if (packed) {
+            int j = plan->owner[blockIdx.z];
+            if (blockIdx.z == plan->offsets[j]) *data.rows[j].position += plan->size(j);
+        } else if (data.rows[0].position) ++*data.rows[blockIdx.z].position;
+        else if (!blockIdx.z) *w.position += count;
+    }
 }
 
 __device__ inline void unpackBlock(PackedRows head, PackedRows::Row meta, int b, int lane, float *weight) {
@@ -94,10 +114,12 @@ __device__ inline void unpackBlock(PackedRows head, PackedRows::Row meta, int b,
     }
 }
 
+template<bool InPlace = false>
 __global__ void ExpandRows(PackedRows packed, int first, BF *dst) {
     int b = threadIdx.x / 32, lane = threadIdx.x & 31;
-    reinterpret_cast<uint4 *>(dst + blockIdx.x * Hidden)[threadIdx.x] =
-        rowPairs(packed, packed.rows[first + blockIdx.x], b, lane);
+    uint4 values = rowPairs(packed, packed.rows[first + blockIdx.x], b, lane);
+    if constexpr (InPlace) __syncthreads();
+    reinterpret_cast<uint4 *>(dst + blockIdx.x * Hidden)[threadIdx.x] = values;
 }
 
 template<int N, int Dim = Hidden, int Pitch = Dim, class T>
@@ -268,10 +290,12 @@ struct DecodeState {
     float *state[MaxDecodeBatch];
     BF *history[MaxDecodeBatch];
     int pitch;
+
+    __device__ int snapshot(int seq) const { return plan ? plan->snapshot(seq) : seq; }
 };
 
 constexpr int RowsPerBlock = 4;
-template<bool Verify>
+template<bool Verify, bool Split = Verify>
 __global__ void DeltaProduct(Work batch, Layer l, int count, const __grid_constant__ DecodeState lanes = {}, float *saved = nullptr) {
     int seq = blockIdx.z, first = seq * count;
     if (Verify && lanes.plan) {
@@ -284,9 +308,9 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, const __grid_consta
         return;
     }
     __shared__ float local[V];
-    constexpr int Rows = Verify ? 1 : 4;
+    constexpr int Rows = Split ? 1 : 4;
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    int firstRow = (Verify ? blockIdx.y * RowsPerBlock : 0) + warp;
+    int firstRow = (Split ? blockIdx.y * RowsPerBlock : 0) + warp;
     float state[Rows][4];
     float *stateBase = lanes.state[seq] ? lanes.state[seq] : l.state;
     float *base = stateBase + h * V * K + firstRow * K + lane * 4;
@@ -300,7 +324,7 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, const __grid_consta
     }
     for (int token = 0; token < count; ++token) {
         const BF *p = batch.projected + (first + token) * GDP;
-        float *gated = Verify ? batch.parts + ((first + token) * Heads + h) * V : local;
+        float *gated = Split ? batch.parts + ((first + token) * Heads + h) * V : local;
         float decay = gdpDecay(p, l, h);
         #pragma unroll
         for (auto &v : state) {
@@ -333,11 +357,15 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, const __grid_consta
         if constexpr (Verify) {
             // The final state is committed in place on full acceptance.
             if (token + 1 < count) {
-                auto offset = ((seq * lanes.pitch + token) * Heads + h) * V * K + firstRow * K + lane * 4;
-                *reinterpret_cast<float4 *>(saved + offset) =
-                    make_float4(state[0][0], state[0][1], state[0][2], state[0][3]);
+                auto slot = lanes.snapshot(seq) * lanes.pitch + token;
+                auto offset = (slot * Heads + h) * V * K + firstRow * K + lane * 4;
+                #pragma unroll
+                for (int i = 0; i < Rows; ++i)
+                    *reinterpret_cast<float4 *>(saved + offset + i * 16 * K) =
+                        make_float4(state[i][0], state[i][1], state[i][2], state[i][3]);
             }
-        } else {
+        }
+        if constexpr (!Split) {
             __syncthreads();
             if (!warp) finishHead(batch.mix + (first + token) * Queries + h * V, l.oNorm + h * V, gated[lane], gated[lane + 32], lane);
             __syncthreads();

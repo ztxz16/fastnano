@@ -36,7 +36,7 @@ __global__ void SparseCache(Work batch, const __grid_constant__ Layer l, const _
     if (!(i & 31)) partial[i / 32] = m;
     __syncthreads();
     BF q = fp8(x, scale8(warpMax((i & 31) < 4 ? partial[i & 31] : 0.f)));
-    int pos = lanes.position(w, blockIdx.z);
+    int pos = lanes.position(w, blockIdx.z) - int(KeysOnly && lanes.width);
     if (group == 8) {
         BF *index = lanes.width ? lanes.spans[lanes.plane(blockIdx.z)].index : l.index;
 #ifdef FASTNANO_SM7X
@@ -625,12 +625,13 @@ constexpr int SharedThreads = 64;
 #else
 constexpr int SharedThreads = Head;
 #endif
-template <int HeadsPerWarp>
+template <int HeadsPerWarp, int ThreadsPerBlock = SharedThreads>
 __global__ void SharedAttention(Work batch, const __grid_constant__ Layer l, int first,
                                 const __grid_constant__ AttentionBatch lanes = {}, const unsigned *shared = nullptr) {
     constexpr int H = HeadsPerWarp;
-    constexpr int Warps = SharedThreads / 32, Columns = Head / SharedThreads;
-    static_assert(SharedThreads >= Tile && Head % SharedThreads == 0);
+    constexpr bool pairs = H == AttnHeads && ThreadsPerBlock == Head / 2;
+    constexpr int Warps = ThreadsPerBlock / 32, Columns = Head / ThreadsPerBlock;
+    static_assert(ThreadsPerBlock >= Tile && Head % ThreadsPerBlock == 0);
     int token = first + blockIdx.z, start = blockIdx.x * Tile;
     Work w = batch.row(token);
     int n = lanes.position(w, token) + 1, len = min(n - start, Tile);
@@ -638,7 +639,9 @@ __global__ void SharedAttention(Work batch, const __grid_constant__ Layer l, int
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int head = blockIdx.y * H;
     __shared__ const BF *rows[Tile];
-    __shared__ float scores[H][Tile];
+    // When the heads share a warp store, pad the pitch to avoid
+    // mapping all 16 scores to the same shared-memory bank.
+    __shared__ float scores[H][Tile + int(pairs)];
     if (threadIdx.x < len) rows[threadIdx.x] = attentionRow(w, l, n, start + threadIdx.x, shared, lanes, token);
     Vec8 q[H];
 #pragma unroll
@@ -652,10 +655,15 @@ __global__ void SharedAttention(Work batch, const __grid_constant__ Layer l, int
 #pragma unroll
             for (int h = 0; h < H; ++h) a[h] = fmaf(float(k.a[j]), float(q[h].a[j]), a[h]);
         }
+        if constexpr (pairs) {
+            float x = scatterSum(a);
+            if (!(lane & 1)) scores[lane / 2][i] = x * (1.f / 16.f);
+        } else {
 #pragma unroll
-        for (int h = 0; h < H; ++h) {
-            float x = warpSum(a[h]);
-            if (!lane) scores[h][i] = x * (1.f / 16.f);
+            for (int h = 0; h < H; ++h) {
+                float x = warpSum(a[h]);
+                if (!lane) scores[h][i] = x * (1.f / 16.f);
+            }
         }
     }
     __syncthreads();
@@ -676,8 +684,14 @@ __global__ void SharedAttention(Work batch, const __grid_constant__ Layer l, int
 #endif
     for (int i = 0; i < len; ++i) {
         float x[Columns];
+        if constexpr (pairs) {
+            float2 p = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(rows[i] + Head)[threadIdx.x]);
+            x[0] = p.x;
+            x[1] = p.y;
+        } else {
 #pragma unroll
-        for (int j = 0; j < Columns; ++j) x[j] = float(rows[i][Head + threadIdx.x + j * SharedThreads]);
+            for (int j = 0; j < Columns; ++j) x[j] = float(rows[i][Head + threadIdx.x + j * ThreadsPerBlock]);
+        }
 #pragma unroll
         for (int h = 0; h < H; ++h) {
 #pragma unroll
@@ -686,9 +700,13 @@ __global__ void SharedAttention(Work batch, const __grid_constant__ Layer l, int
     }
 #pragma unroll
     for (int h = 0; h < H; ++h) {
-        auto out = w.parts + ((head + h) * Splits + blockIdx.x) * (Head + 2) + threadIdx.x;
+        auto out = w.parts + ((head + h) * Splits + blockIdx.x) * (Head + 2);
+        if constexpr (pairs) {
+            reinterpret_cast<float2 *>(out)[threadIdx.x] = make_float2(v[h][0], v[h][1]);
+        } else {
 #pragma unroll
-        for (int j = 0; j < Columns; ++j) out[j * SharedThreads] = v[h][j];
+            for (int j = 0; j < Columns; ++j) out[threadIdx.x + j * ThreadsPerBlock] = v[h][j];
+        }
     }
     if (!warp && lane < H) {
         float total = 0;

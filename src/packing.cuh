@@ -52,6 +52,11 @@ __global__ void ExpandDense(const unsigned char *packed, BF *dst, int rows, int 
         a.a[j * 2 + 1] = BF(v.y);
         if constexpr (Check) {
             BF *p = dst + 8 * i + 2 * j;
+#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
+            // Reject any underflow or other mismatch in the decode instruction.
+            unsigned short bits = (j < 2 ? q.x : q.y) >> (16 * (j % 2));
+            if (scaledPair(bits, scale) != *reinterpret_cast<const unsigned *>(p)) atomicExch(bad, 1);
+#endif
             if (scale >= 247 || __float_as_uint(float(p[0])) != __float_as_uint(v.x) ||
                 __float_as_uint(float(p[1])) != __float_as_uint(v.y)) atomicExch(bad, 1);
         }
@@ -59,6 +64,7 @@ __global__ void ExpandDense(const unsigned char *packed, BF *dst, int rows, int 
     if constexpr (!Check) reinterpret_cast<Vec8 *>(dst)[i] = a;
 }
 
+template<bool FixedPitch = false>
 static __global__ void InspectVocab(const unsigned short *input, VocabHead::Row *layout) {
     __shared__ unsigned mask;
     int row = blockIdx.x, t = threadIdx.x;
@@ -69,9 +75,12 @@ static __global__ void InspectVocab(const unsigned short *input, VocabHead::Row 
         if (e - VocabHead::MinExponent >= 16) atomicOr(&mask, 1u << b);
     }
     __syncthreads();
-    if (!t) layout[row] = {mask, 0};
+    // Fixed-pitch rows keep their original byte range across format
+    // changes. Offsets are in 128-byte units, i.e. 64 BF16 elements.
+    if (!t) layout[row] = {mask, FixedPitch ? unsigned(row * (Hidden / 64)) : 0u};
 }
 
+template<bool InPlace = false>
 static __global__ void PackVocab(const unsigned short *input, const VocabHead::Row *layout, unsigned *data) {
     int row = blockIdx.x, block = threadIdx.x / 32, lane = threadIdx.x & 31;
     auto meta = layout[row];
@@ -94,9 +103,16 @@ static __global__ void PackVocab(const unsigned short *input, const VocabHead::R
         codes |= (x | ((y & 7) << 4) | ((y & 128) >> 4)) << (8 * i);
         extra |= (((a ^ (x + bias)) >> 3) | ((b ^ (y + bias)) << 1)) << (8 * i);
     }
+    // One CTA owns the entire row. Read every source byte before
+    // overwriting any of it in the fixed-pitch layout.
+    if constexpr (InPlace) __syncthreads();
     reinterpret_cast<uint2 *>(dst)[lane] = make_uint2(lo, hi);
     dst[64 + lane] = codes;
     if (meta.exceptions & (1u << block)) data[meta.correction(block) + lane] = extra;
+    if constexpr (InPlace) {
+        if (block >= __popc(meta.exceptions))
+            data[meta.start(VocabHead::Blocks) + 32 * block + lane] = 0;
+    }
 }
 
 // Restore four high bytes per word without carries across byte boundaries.

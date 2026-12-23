@@ -33,7 +33,7 @@ struct Stats {
 };
 // Larger batches use ordinary decode or adaptive greedy verification.
 inline constexpr int MaxUniformDraftBatch = 4;
-inline constexpr int MaxDecodeBatch = 16;
+inline constexpr int MaxDecodeBatch = 64;
 struct DraftStats {
     uint64_t drafted, accepted, batches[MaxDecodeBatch][4]; // [batch-1][maximum draft width], 0 is ordinary decode
 };

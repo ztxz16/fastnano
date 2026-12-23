@@ -71,7 +71,7 @@ inline void prepareDownWeights(Layer &l, int count = Experts) {
 template<int Outputs>
 __global__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-__launch_bounds__(512, 3)
+__launch_bounds__(512, Outputs == 8 ? 2 : 3)
 #endif
 void SparseDown(Work w, const Expert *records, int stride) {
     static_assert(Outputs == 4 || Outputs == 8);
@@ -79,33 +79,58 @@ void SparseDown(Work w, const Expert *records, int stride) {
     using Packed = std::conditional_t<Outputs == 8, unsigned, unsigned short>;
     using Scale = std::conditional_t<Outputs == 8, uint2, unsigned>;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int id = blockIdx.y, row = (blockIdx.x * 32 + lane) * Outputs;
+    // Wide batches reuse cached weight columns across adjacent routes.
+    // Short verification batches favor direct indexing and late scale loads.
+    int id = Outputs == 8 ? w.order[blockIdx.y] : blockIdx.y;
+    int row = (blockIdx.x * 32 + lane) * Outputs;
     const auto &rec = records[w.routes[id] * stride];
     const BF *input = w.expertUp + id * ExpertDim;
+    // Pair adjacent eight-value slices to load their scale vector once.
+    // Preserve both accumulators until the original 128-column pairs
+    // can be added in the shared-memory reduction.
+    constexpr bool paired = Outputs == 8;
+    const int first = paired ? 2 * warp : warp;
     float sum[2][Outputs] = {};
     #pragma unroll (Outputs == 8 ? 1 : 4)
     for (int i = 0; i < ExpertDim / 256; ++i) {
+        const int start = i * 256 + first * 8;
+        Scale scales;
+        if constexpr (paired)
+            scales = __ldcs(reinterpret_cast<const Scale *>(rec.s2 + downScaleOffset(start, row)));
         #pragma unroll
         for (int z = 0; z < 2; ++z) {
-            int k = i * 256 + (warp + 16 * z) * 8;
+            const int k = start + (paired ? 8 : 128) * z;
             Vec8 x = *reinterpret_cast<const Vec8 *>(input + k);
-            if constexpr (Outputs == 4) {
-                uint4 bits = *reinterpret_cast<const uint4 *>(&x);
-                if (!(bits.x | bits.y | bits.z | bits.w)) continue;
+            uint4 bits = *reinterpret_cast<const uint4 *>(&x);
+            if (!(bits.x | bits.y | bits.z | bits.w)) continue;
+            Packed words[8] = {};
+            if constexpr (Outputs == 8) {
+                // Issue independent reads before consuming the first column.
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (__bfloat16_as_ushort(x.a[j]))
+                        words[j] = __ldcs(reinterpret_cast<const Packed *>(rec.w2 + downOffset(k + j, row)));
+                }
             }
             float part[Outputs] = {};
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 if (!__bfloat16_as_ushort(x.a[j])) continue;
-                unsigned values = *reinterpret_cast<const Packed *>(rec.w2 + downOffset(k + j, row));
+                uint4 values;
+                unsigned word;
+                if constexpr (Outputs == 8) values = unpack8(words[j], 127);
+                else word = *reinterpret_cast<const Packed *>(rec.w2 + downOffset(k + j, row));
                 #pragma unroll
                 for (int r = 0; r < Outputs / 2; ++r) {
-                    float2 v = expertPair(values >> (8 * r));
+                    float2 v;
+                    if constexpr (Outputs == 8) v = bfPair(reinterpret_cast<const unsigned *>(&values)[r]);
+                    else v = expertPair(word >> (8 * r));
                     part[2 * r] = fmaf(float(x.a[j]), v.x, part[2 * r]);
                     part[2 * r + 1] = fmaf(float(x.a[j]), v.y, part[2 * r + 1]);
                 }
             }
-            Scale scales = *reinterpret_cast<const Scale *>(rec.s2 + downScaleOffset(k, row));
+            if constexpr (!paired)
+                scales = *reinterpret_cast<const Scale *>(rec.s2 + downScaleOffset(k, row));
             #pragma unroll
             for (int r = 0; r < Outputs; ++r) {
                 unsigned e = reinterpret_cast<const unsigned char *>(&scales)[r];
@@ -113,14 +138,22 @@ void SparseDown(Work w, const Expert *records, int stride) {
             }
         }
     }
-    __shared__ float partial[Outputs][16][32];
+    __shared__ float partial[Outputs][paired ? 32 : 16][32];
     #pragma unroll
-    for (int r = 0; r < Outputs; ++r) partial[r][warp][lane] = sum[0][r] + sum[1][r];
+    for (int r = 0; r < Outputs; ++r) {
+        if constexpr (paired) {
+            partial[r][first][lane] = sum[0][r];
+            partial[r][first + 1][lane] = sum[1][r];
+        } else partial[r][warp][lane] = sum[0][r] + sum[1][r];
+    }
     __syncthreads();
     if (warp < Outputs) {
         float a[16];
         #pragma unroll
-        for (int j = 0; j < 16; ++j) a[j] = partial[warp][j][lane];
+        for (int j = 0; j < 16; ++j) {
+            a[j] = partial[warp][j][lane];
+            if constexpr (paired) a[j] += partial[warp][j + 16][lane];
+        }
         #pragma unroll
         for (int d = 8; d; d >>= 1) {
             #pragma unroll

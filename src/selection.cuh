@@ -15,7 +15,7 @@ __host__ __device__ constexpr int headCodeWords(int rows, int dense = DraftCommo
 // including ties, use the original dot product. Never filter exported
 // logits, unbounded sampling distributions or MTP proposals.
 struct HeadBounds {
-    static constexpr int Rows = 16, Stripes = 256, MaxK = 32;
+    static constexpr int Rows = MaxDecodeBatch, Stripes = 256, MaxK = 32;
     static constexpr int GroupWords = 32 * 16 * 5 / 32; // 16 five-bit codes per lane.
     static constexpr int Words = headCodeWords(Vocab) + 2 * Rows * (Hidden / 4);
     static constexpr size_t Bytes = size_t(Words) * sizeof(int) +
