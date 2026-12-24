@@ -46,6 +46,9 @@ void release(Engine *, int lane);
 int idleLane(Engine *, const int *ids, int count);
 Stats stats(Engine *);
 DraftStats draftStats(Engine *);
+// Host-side scheduler state. Does not synchronize the GPU or read device counters.
+struct LaneStats { int64_t active, retained; };
+LaneStats laneStats(Engine *);
 // Negative token -(i+1) reads row i of the device image embeddings.
 int step(Engine *, int lane, const int *ids = nullptr, int count = 1, bool fresh = false,
          const Sampling *sampling = nullptr, const void *images = nullptr, int imageRows = 0,

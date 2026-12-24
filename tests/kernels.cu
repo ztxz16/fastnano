@@ -705,7 +705,7 @@ static void testExpert() {
 // place, including duplicates and cache hits that must not be evicted.
 template<int Threads, int Queries>
 __global__ void resolve(fastnano::cuda::ExpertCacheView v, int *routes, int *out, int count = Queries) {
-    fastnano::cuda::expert_cache_detail::LruEnsureBlock<Threads, Queries>(
+    flrt::moe::ResolveRoutes<Experts, Threads, Queries>(
         v, routes, count, out, out + Experts, out + 2 * Experts);
 }
 
@@ -714,12 +714,14 @@ static void testExpertLRU() {
     auto *keys = b.make<int>(Experts), *slots = b.make<int>(Experts);
     auto *age = b.make<unsigned long long>(Experts + 1);
     auto *routes = b.make<int>(Experts), *out = b.make<int>(2 * Experts + 1);
-    auto *active = b.make<int>(1);
+    auto *active = b.make<int>(2);
+    active[0] = 0;
     std::fill_n(keys, Experts, -1);
     std::fill_n(slots, Experts, -1);
     std::fill_n(age, Experts + 1, 0);
-    fastnano::cuda::ExpertCacheView v{keys, slots, age, age + Experts, nullptr, nullptr, Experts, active};
-    *active = Selected;
+    fastnano::cuda::ExpertCacheView v{keys, slots, age, age + Experts, nullptr, nullptr, Experts};
+    v.liveSlots = active;
+    active[1] = Selected;
     for (int i = 0; i < Selected; ++i) keys[i] = slots[i] = i;
     std::fill_n(routes, Selected, 0);
     routes[1] = routes[2] = Experts - 1;
@@ -727,7 +729,7 @@ static void testExpertLRU() {
     check(cudaDeviceSynchronize());
     expect(out[2 * Experts] == 1 && out[0] == Experts - 1 && out[Experts] == 1, "LRU victim");
     expect(routes[1] == 1 && routes[2] == 1 && keys[1] == -1 && keys[0] == 0, "LRU duplicate");
-    *active = Experts;
+    active[1] = Experts;
     std::iota(routes, routes + Experts, 0);
     resolve<256, Experts><<<1, 256>>>(v, routes, out);
     check(cudaDeviceSynchronize());
@@ -795,7 +797,7 @@ static void testHybridRoutes() {
            "hybrid duplicate and padding accounting");
 }
 __global__ void resolveWave(fastnano::cuda::ExpertCacheView v, int *routes, int count, int *out) {
-    fastnano::cuda::expert_cache_detail::LruEnsureBlock<256, Experts>(
+    flrt::moe::ResolveRoutes<Experts, 256, Experts>(
         v, routes, count, out, out + Experts, out + 2 * Experts);
 }
 

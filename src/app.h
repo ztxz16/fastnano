@@ -12,6 +12,7 @@
 
 namespace fastnano {
 struct Options {
+    bool pathStats = false;
     Config config;
     Sampling sampling;
     int port=0, limit=2048, extraLanes=0;

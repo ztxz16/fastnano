@@ -12,6 +12,8 @@
 #include <ctime>
 #include <stdexcept>
 
+#include "fastllm_hub_v1.h"
+
 namespace fastnano {
 namespace {
 constexpr size_t MiB=1u<<20;
@@ -113,6 +115,8 @@ struct Client {
     int fd=-1;
     Phase phase=Phase::Idle;
     Clock::time_point stamp;
+    fhv1::Timing timing{};
+    bool tracked=false;
     Buffer input,output,content,thought,calls;
     size_t sent=0,body=0,size=0;
     std::vector<int> ids;
@@ -250,6 +254,9 @@ struct Client {
 };
 } // namespace
 struct Service {
+    fhv1::Meter meter;
+    DraftStats baseline{};
+    int lastBatch=-1;
     const Options &opt;
     Engine *model;
     Tekken &tok;
@@ -263,11 +270,14 @@ struct Service {
     uint64_t next=(uint64_t(getpid())<<40) | (uint64_t(time(nullptr))&0xfffff)<<20;
     int listener=-1,width=1,round=0;
     explicit Service(const Options &o,Engine *m,Tekken &t,Vision *v):opt(o),model(m),tok(t),vision(v) {
-        clients.resize(o.config.batch);
+        // One spare HTTP connection, no additional model lane. It may serve a
+        // normal request too if an earlier connection only reads metrics.
+        clients.resize(o.config.batch+1);
         fds.resize(clients.size()+1);
         scratch.reset(new char[16*MiB]);
         temp.init(2*MiB);escaped.init(2*MiB);
-        for(int i=0;i<o.config.batch;++i) clients[i].init(i,o.config);
+        for(int i=0;i<=o.config.batch;++i) clients[i].init(i,o.config);
+        baseline=draftStats(model);
         width=decodeWidth(model);
         if(width<=MaxUniformDraftBatch)
             width=std::min(width,int(stats(model).baseSlots)/(Selected*(o.config.mtp?2:1)));
@@ -284,7 +294,7 @@ struct Service {
            bind(listener,(sockaddr *)&addr,sizeof(addr))<0 || listen(listener,128)<0)
             throw std::runtime_error("cannot bind HTTP listener");
         signal(SIGINT,finishSignal);signal(SIGTERM,finishSignal);
-        fprintf(stderr,"http://%s:%d/v1 model=%s lanes=%zu\n",opt.host,opt.port,opt.name,clients.size());
+        fprintf(stderr,"http://%s:%d/v1 model=%s lanes=%d\n",opt.host,opt.port,opt.name,opt.config.batch);
     }
     bool addContent(Client &c,const Json &content) {
         if(content.IsString()) return tok.encode(str(content),c.ids);
@@ -469,6 +479,7 @@ struct Service {
         return c.limit>0 && c.limit<=room && c.calls.ok;
     }
     void disconnect(Client &c) {
+        if(c.tracked) {meter.fail();c.tracked=false;}
         if(c.phase==Phase::Generate || c.phase==Phase::Prefill) release(model,c.lane);
         if(c.fd>=0) ::close(c.fd);
         c.fd=-1;c.phase=Phase::Idle;
@@ -535,6 +546,7 @@ struct Service {
         return stop;
     }
     void acceptToken(Client &c,int token) {
+        c.timing.token();
         ++c.generated;
         bool stop=token==2, error=false;
         if(stop) {
@@ -556,6 +568,9 @@ struct Service {
         if(error || stop || c.generated==c.limit) {
             if(c.mode==Mode::Content || c.mode==Mode::Think) text(c,true);
             release(model,c.lane);
+            if(error) meter.fail();
+            else meter.finish(c.ids.size(),c.reused,c.generated,c.timing.firstUs(),c.timing.decodeUs());
+            c.tracked=false;
             if(error && !c.stream) c.bad();
             else {
                 if(error) c.output.add("data: {\"error\":{\"message\":\"invalid tool or output limit\"}}\n\n");
@@ -567,6 +582,14 @@ struct Service {
         Arena mem{scratch.get(),0,8*MiB};
         Doc doc(&mem,1024,&mem);
         if(!parse(doc,c.input.data()+c.body,c.size) || !configure(c,doc)) return c.bad();
+        if(!meter.begin(opt.config.batch)) {
+            c.output.add("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                         "Connection: close\r\n\r\n{\"error\":{\"message\":\"busy\"}}");
+            c.phase=Phase::Write;return;
+        }
+        c.tracked=true;
+        c.timing={};
+        c.timing.start=Clock::now();
         // The vision tower reuses one device feature buffer. Consume it
         // before parsing another image, but collect text through this poll.
         if(!c.images) {c.phase=Phase::Ready;return;}
@@ -606,7 +629,7 @@ struct Service {
             if(c.phase==Phase::Ready && (!oldest || c.serial<oldest->serial)) oldest=&c;
         }
         if(!oldest) return;
-        if(busy || (clients.size()==1 && oldest->stream)) return advancePrefill(*oldest);
+        if(busy || (opt.config.batch==1 && oldest->stream)) return advancePrefill(*oldest);
         Client *pending[4];
         Prompt prompts[4];
         int n=0;
@@ -645,6 +668,28 @@ struct Service {
             }
             if(s.starts_with("GET /health ")) {
                 c.output.add(http);c.output.add("{\"status\":\"ok\"}");c.phase=Phase::Write;return;
+            }
+            bool caps=s.starts_with("GET /v1/capabilities ");
+            if(caps || s.starts_with("GET /metrics ")) {
+                const auto &cfg=opt.config;
+                fhv1::Profile profile{"fastnano",opt.name,cfg.maxTokens,cfg.batch,cfg.prefix,
+                                      false,true,false,cfg.mtp?"mtp":"none"};
+                fhv1::Sample sample;
+                if(!caps) {
+                    auto lanes=laneStats(model);
+                    auto draft=draftStats(model);
+                    sample.capacity=int64_t(cfg.batch)*cfg.maxTokens;
+                    sample.active=lanes.active;
+                    sample.retained=lanes.retained;
+                    sample.proposed=draft.drafted-baseline.drafted;
+                    sample.accepted=draft.accepted-baseline.accepted;
+                    sample.lastBatch=lastBatch;
+                }
+                fhv1::Json out;
+                auto body=out.render(profile,meter,caps,sample);
+                if(body.empty()) c.output.add("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n{}");
+                else {c.output.add(http);c.output.add(body);}
+                c.phase=Phase::Write;return;
             }
             c.responses=s.starts_with("POST /v1/responses ");
             if(!c.responses && !s.starts_with("POST /v1/chat/completions ")) return c.bad();
@@ -731,6 +776,7 @@ struct Service {
             for(int i=1;i<b.count;++i) for(int j=i;j && b.lanes[j]<b.lanes[j-1];--j) {
                 std::swap(b.lanes[j],b.lanes[j-1]);std::swap(b.params[j],b.params[j-1]);
             }
+            lastBatch=b.count;
             b.run(model,opt);
             for(int j=0;j<b.count;++j) {
                 auto &c=*owner[b.lanes[j]];

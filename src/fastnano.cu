@@ -1,5 +1,7 @@
 // CUDA Graph runner for Mistral's consolidated NemoChonk Nano preview.
 // Architecture: github.com/mistral/Mistral5-NemoChonk-Preview (16916ca).
+#include <fastllm_runtime/paths.h>
+#include <fastllm_runtime/moe/loans.h>
 #include "mtp.cuh"
 #include "mtp_sampling.cuh"
 #include "selection.cuh"
@@ -95,8 +97,9 @@ struct Stream {
 
 // Only mutable sequence state is replicated. Weights, expert slots and
 // temporary projections belong to the same ordered execution stream.
+struct RecordedGraph : Graph { flrt::paths::Recipe paths; };
 struct Sequence {
-    Graph decode[2][3], prefill[2][2]; // [hybrid][attention plan]
+    RecordedGraph decode[2][3], prefill[2][2]; // [hybrid][attention plan]
     std::vector<Layer> layers;
     Rollback rollback{};
     int length = 0, reused = 0, wideAccepted = 0;
@@ -231,7 +234,7 @@ class Engine {
     BatchCost wideCosts[3][MaxDecodeBatch - BatchDraft::SmallLanes];
     DraftStats counters{};
     using BatchKey = std::array<unsigned char, MaxDecodeBatch + 1>;
-    std::map<BatchKey, Graph> batchGraphs;
+    std::map<BatchKey, RecordedGraph> batchGraphs;
     BF *debug = nullptr;
     static constexpr int VerifyRows = MaxUniformDraftBatch * 4;
 #ifdef FASTNANO_SM7X
@@ -261,7 +264,7 @@ class Engine {
     Stream stream, prefixCopy;
     Blas blas;
     std::vector<Sequence> sequences;
-    std::vector<int> reserved;
+    flrt::moe::ColumnLoans loans;
     int current = 0;
     std::list<PrefixRecord> saved, unused;
     PrefixStorage prefixArena;
@@ -646,6 +649,7 @@ class Engine {
     }
 
     void pairedExperts(Layer l, int n, cudaStream_t s, bool singleVerify = false) {
+        flrt::paths::moe(true, n, flrt::paths::Batched, false);
         const int count = n * Selected;
         UpJobs<<<1, upThreads(count), 0, s>>>(w, count, l.expertStride);
         if (n >= 24) {
@@ -736,9 +740,10 @@ class Engine {
         packedInput = pack;
     }
 
-    void replay(Graph &graph, int n, Lanes lanes = {}) {
+    void replay(RecordedGraph &graph, int n, Lanes lanes = {}) {
         prepareInput(n, lanes);
         check(cudaGraphLaunch(graph.executable, stream.handle));
+        flrt::paths::replay(graph.paths);
     }
 
     void body(int n, int end, ForwardPass pass = {}, bool deferSelection = false) {
@@ -937,6 +942,7 @@ class Engine {
                         Router<<<n, Experts, 0, s>>>(w, l);
                         blas.experts.fork(s, [&](cudaStream_t stream) {
                             streamedExperts(blas, w, l, n, stream, caches[i], usable, true);
+                            flrt::paths::moe(true, n, flrt::paths::Streamed, false);
                         });
                         mixer.gateDown = nullptr;
                         mixer.routerBias = nullptr;
@@ -1086,8 +1092,9 @@ class Engine {
         check(cudaGetLastError());
     }
 
-    void capture(Graph &graph, int end, int n, Lanes lanes = {}, const VerifyPlan *plan = nullptr) {
+    void capture(RecordedGraph &graph, int end, int n, Lanes lanes = {}, const VerifyPlan *plan = nullptr) {
         captureGraph(stream.handle, &graph.executable, [&] {
+            flrt::paths::Capture record(graph.paths);
             recordBody(n, end, {.withHead = n == 1, .lanes = lanes, .plan = plan}, bounds.codes && (n == 1 || !lanes.empty()));
         });
     }
@@ -1164,22 +1171,17 @@ class Engine {
 
     void reserveContext(int end, int lane = -1) {
         if (!liveSpan) return;
-        reserved[lane < 0 ? current : lane] = end;
-        // Only lend complete, unused time steps across ALL lanes. The high
-        // water mark also covers pending writes and saved device prefixes.
-        int used = *std::max_element(reserved.begin(), reserved.end());
-        int next = slots + int(std::max(0, hot - used) * kvBytes * sequences.size() / slotBytes);
-        next = std::min(next, maxSlots);
-        if (next == active) return;
         auto s = stream.handle;
-        // All layers and captured graphs share one active slot count.
-        SetSpan<<<1, 1, 0, s>>>(liveSpan, next);
-        if (next < active || next == Experts) {
-            const auto &layers = sequence().layers;
-            for (size_t i = 0; i < layers.size(); ++i)
-                if (layers[i].backing) caches[i].resize(layers[i], next, s);
-        }
-        active = next;
+        const int previous = std::max(active, slots);
+        loans.reserve(lane < 0 ? current : lane, end, hot, kvBytes * sequences.size(),
+                      slotBytes, slots, maxSlots, Experts, active,
+            [&](int next) { SetSpan<<<1, 1, 0, s>>>(liveSpan, next); },
+            [&](int next) {
+                const auto &layers = sequence().layers;
+                for (size_t i = 0; i < layers.size(); ++i)
+                    if (layers[i].backing) caches[i].resize(layers[i], next, s);
+            });
+        if (active != previous) flrt::paths::loan(size_t(previous) * slotBytes, size_t(active) * slotBytes);
     }
 
     void reset() {
@@ -1212,7 +1214,7 @@ public:
         require(kv.prefillTokens >= ProjectionRows && kv.prefillTokens <= MaxPrefill &&
                 kv.prefillTokens % ProjectionRows == 0, "invalid prefill_tokens");
         sequences.resize(batch);
-        reserved.resize(batch);
+        loans.reset(batch);
         rank = stage;
         if (tensorPeer >= 0) {
             require(!rank && tensorPeer != device, "TP requires distinct devices and no pipeline parallelism");
@@ -1428,13 +1430,10 @@ public:
             blas.compact = !rank && (budget || expertBytes >= freeBytes);
             auto usable = [&](size_t free, bool peer) {
                 constexpr size_t margin = size_t(1) << 30;
-                size_t extra = reserve(peer);
-                if (free <= extra || (budget && budget <= margin)) return size_t(0);
-                return budget ? std::min(free - extra, budget - margin) : free - extra;
+                return flrt::memory::DeviceBudget{free, reserve(peer), budget, margin};
             };
             const size_t cacheBytes = Experts * (24 + 2 * sizeof(int)) + 12;
-            const size_t fixed = gpu.bytes + kvPool + moeLayers * cacheBytes + sizeof(int);
-            const size_t loan = size_t(hot - 1) * kvBytes * batch;
+            const size_t fixed = gpu.bytes + kvPool + moeLayers * cacheBytes + 2 * sizeof(int);
             // Evaluate both ranks before allocating either workspace. Keep
             // full residency (including loans) and verification capacity
             // whenever they fit at the minimum tile size.
@@ -1444,18 +1443,16 @@ public:
                 Work probe{};
                 buffers(owner, probe, rows);
                 if (tp) tp->workspace(owner, other, rows);
-                size_t available = usable(freeBytes, false);
-                localFree = available - std::min(available, fixed + owner.bytes);
+                localFree = usable(freeBytes, false).after(fixed, owner.bytes);
                 if (tp) {
-                    available = usable(tp->available, true);
-                    peerFree = available - std::min(available, tp->storage.bytes + other.bytes);
+                    peerFree = usable(tp->available, true).after(tp->storage.bytes, other.bytes);
                     if (peerFree < ExpertBytes || localFree < ExpertBytes) return slots = 0;
                 }
                 // Count integral expert records. Every loan is an extra
                 // complete slot across layers on the KV-owning rank.
                 size_t records = localFree / ExpertBytes + peerFree / ExpertBytes;
                 slots = int(std::min(size_t(kv.slots), records / moeLayers));
-                return std::min(kv.slots, slots + int(loan / slotBytes));
+                return flrt::memory::KvLoan::slots(slots, kv.slots, hot, 1, kvBytes * batch, slotBytes);
             };
             const int limit = chunk;
             const int peak = plan(ProjectionRows);
@@ -1536,7 +1533,7 @@ public:
         // Interleave the layers so one slot across all experts can borrow an
         // integral suffix of the KV pool. KV grows backwards, experts forwards.
         // A single owner frees both, regardless of the last graph replayed.
-        maxSlots = std::min(kv.slots, slots + int((hot - 1) * kvBytes * batch / slotBytes));
+        maxSlots = flrt::memory::KvLoan::slots(slots, kv.slots, hot, 1, kvBytes * batch, slotBytes);
         // Keep both projections of an expert on the same rank.
         // Distribute permanent records evenly when capacity allows. The
         // loaned suffix follows the local records, in slot-major order.
@@ -1555,7 +1552,7 @@ public:
             peerPool = tp->storage.make<Expert>(totalRecords - localRecords);
         }
         poolEnd = reinterpret_cast<BF *>(pool + poolBytes);
-        if (maxSlots > slots) liveSpan = gpu.make<int>(1);
+        if (maxSlots > slots) liveSpan = gpu.make<int>(2);
         if (!rank && !tp && slots < Experts) blas.overlap(nullptr);
         caches.resize(layers.size());
         // Early routers show the least locality. Spend a bounded part of the
@@ -1726,6 +1723,7 @@ public:
                 }
             }
         }
+        if (liveSpan) SetSpan<<<1, 1>>>(liveSpan, slots);
         check(cudaStreamSynchronize(nullptr));
         active = liveSpan ? 0 : slots;
     }
@@ -1795,6 +1793,15 @@ public:
         }
     }
 
+    LaneStats laneStats() {
+        std::lock_guard guard(lock);
+        LaneStats result{};
+        for (const auto &seq : sequences) {
+            if (seq.length) result.active += seq.length > 0 ? seq.length : pausedDone;
+            else if (!seq.prefix.empty()) result.retained += int(seq.prefix.size()) - (depth != 0);
+        }
+        return result;
+    }
     DraftStats draftStats() { std::lock_guard guard(lock); return counters; }
     void readStats(unsigned long long *out) {
         std::lock_guard<std::mutex> guard(lock);
@@ -2155,7 +2162,8 @@ public:
         key[0] = 3 * (2 * shape + (active < Experts)) + plan;
         for (size_t i = 0; i < lanes.size(); ++i) key[i + 1] = lanes[i] + 1;
         auto it = batchGraphs.find(key);
-        if (it == batchGraphs.end() && !sealed() && batchGraphs.size() < 256) {
+        const bool creating = it == batchGraphs.end() && !sealed() && batchGraphs.size() < 256;
+        if (creating) {
             it = batchGraphs.try_emplace(key).first;
             capture(it->second, attentionBound(plan), total, lanes, layout);
         }
@@ -2165,6 +2173,7 @@ public:
             body(total, maxEnd, {.lanes = lanes, .plan = layout}, bounds.codes != nullptr);
         else
             replay(it->second, total, lanes);
+        if (width > 1) flrt::paths::verification(total, it != batchGraphs.end(), creating);
         if (bounds.codes) selectTokens(total, lanes, k);
     }
 
@@ -2244,7 +2253,7 @@ public:
 #endif
         if (captureOK) {
             int plan = attentionPlan(end);
-            Graph &graph = last ? sequence().decode[active < Experts][plan]
+            auto &graph = last ? sequence().decode[active < Experts][plan]
                                 : sequence().prefill[active < Experts][end > Top];
             int bound = last ? attentionBound(plan) : prefillBound(end > Top);
             if (!graph.executable && !sealed()) capture(graph, bound, rows);
@@ -2937,6 +2946,7 @@ int idleLane(Engine *m,const int *ids,int count) {
     return m->findIdle(ids,count);
 }
 void release(Engine *m,int lane) { DeviceGuard guard(m->device); m->release(lane); }
+LaneStats laneStats(Engine *m) { return m->laneStats(); }
 int decodeWidth(const Engine *m) { return m->decodeWidth(); }
 DraftStats draftStats(Engine *m) { return m->draftStats(); }
 Stats stats(Engine *m) {

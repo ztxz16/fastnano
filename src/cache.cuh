@@ -5,204 +5,21 @@
 
 namespace fastnano {
 
-__global__ void SetSpan(int *span, int n) {
-    *span = n;
-}
+using flrt::moe::SetSpan;
 
-// Permanent GPU slots and host rows are disjoint. The original LRU owns
-// hit lookup, victim selection and the common route IDs for both ranks.
-// Keep a shadow of the permanent occupants to recover each evicted ID.
-__global__ void SeedExperts(cuda::ExpertCacheView view, int *hostRow, int base, const int *order) {
-    int i = threadIdx.x;
-    int key = order ? order[i] : i;
-    if (i < base) {
-        view.slotKeys[i] = key;
-        view.keyToSlot[key] = i;
-        hostRow[Experts + i] = key;
-    } else {
-        hostRow[key] = i - base;
+struct RecordLayout {
+    const Layer layer;
+    Expert *stage;
+    bool peer;
+    __device__ int exclusive() const { return layer.residentSlots; }
+    __device__ uint4 *source(int row) const { return reinterpret_cast<uint4 *>(layer.backing + row); }
+    __device__ uint4 *destination(int slot) const {
+        if (slot >= Experts) return reinterpret_cast<uint4 *>(stage + (slot - Experts));
+        const int id = layer.placement.total ? layer.placement.locate(slot) : slot * layer.expertStride;
+        if ((id < 0) != peer) return nullptr;
+        return reinterpret_cast<uint4 *>(id < 0 ? layer.peerRecords + ~id : layer.records + id);
     }
-}
-
-__device__ void MapMisses(int *hostRow, int base, int *missing, const int *dest, int count) {
-    // The LRU deduplicates misses and protects hits, so incoming keys
-    // and the evicted occupants are unique and disjoint.
-    for (int i = threadIdx.x; i < count; i += blockDim.x) {
-        int key = missing[i], slot = dest[i];
-        int from = hostRow[key];
-        missing[i] = from;
-        if (slot < base) {
-            int &owner = hostRow[Experts + slot];
-            hostRow[owner] = from;
-            owner = key;
-        }
-    }
-}
-
-template <int Threads, int Queries>
-__global__ void PlanExperts(cuda::ExpertCacheView view, int *ids, int n, int *missing, int *dest, int *count,
-                            int *hostRow, int base, int stage = -1) {
-    // Temporary rows have no persistent owner. The LRU skips their
-    // out-of-range keys and appends only permanent exchanges to the plan.
-    int i = threadIdx.x;
-    int temp = stage >= 0 && i < n ? ids[i] - Experts : -1;
-    cuda::expert_cache_detail::LruEnsureBlock<Threads, Queries>(view, ids, n, missing, dest, count);
-    if (hostRow) {
-        __syncthreads();
-        MapMisses(hostRow, base, missing, dest, *count);
-        if (stage >= 0) {
-            __syncthreads();
-            if (temp >= 0) {
-                int j = atomicAdd(count, 1);
-                missing[j] = hostRow[temp];
-                ids[i] = dest[j] = Experts + stage + i;
-                if (view.missCount) atomicAdd(view.missCount, 1ull);
-            }
-        }
-    }
-}
-
-// With at least half of all experts resident, one swap pass is sufficient.
-// Consume victims first, then overlap the unaffected working set with the swap.
-// Per-key metadata aliases the route sort scratch, dead during these passes.
-__global__ void Partition(Work w, int n, cuda::ExpertCacheView v, int *map, int *source, int *dest, int *length,
-                          int base, Placement placement) {
-    __shared__ int count[Experts], offset[Experts], score[Experts], victims[Experts], miss[Experts];
-    __shared__ bool peer[Experts];
-    __shared__ int total, missing;
-    int k = threadIdx.x;
-    count[k] = 0;
-    if (!k) total = missing = 0;
-    __syncthreads();
-    for (int i = k; i < n; i += Experts) atomicAdd(count + w.routes[i], 1);
-    __syncthreads();
-    // CUDA graph replay can have a different number of KV-backed slots.
-    // Empty borrowed slots precede occupied slots in victim order.
-    int active = v.active();
-    int old = v.keyToSlot[k];
-    int occupant = k < active ? v.slotKeys[k] : -1;
-    score[k] = occupant >= 0 ? count[occupant] : -1;
-    peer[k] = k < active && placement.locate(k) < 0;
-    int size = count[k];
-    int id = old < 0 && size ? atomicAdd(&missing, 1) : -1;
-    if (id >= 0) miss[id] = k;
-    int start = size ? atomicAdd(&total, size) : 0;
-    offset[k] = start;
-    __syncthreads();
-    if (k < active) {
-        // Split large exchanges across the two PCIe links. Keep the original
-        // global order for small plans and when KV lends temporary slots.
-        bool split = active == base && placement.total == active && missing >= 64;
-        int rank = 0;
-        for (int i = 0; i < active; ++i)
-            rank += (!split || peer[i] == peer[k]) && (score[i] < score[k] || (score[i] == score[k] && i < k));
-        if (split) {
-            // Order: selected local, selected peer, remaining local, remaining peer.
-            int local = min(placement.local, max((missing + 1) / 2, missing - (active - placement.local)));
-            if (peer[k]) rank += rank < missing - local ? local : placement.local;
-            else if (rank >= local) rank += missing - local;
-        }
-        victims[rank] = k;
-    }
-    for (int i = k; i < n; i += Experts) w.order[atomicAdd(offset + w.routes[i], 1)] = i;
-    __syncthreads();
-    // slot -> victim rank. All old mappings above have been consumed.
-    if (k < active) score[victims[k]] = k;
-    if (!k) {
-        *length = missing;
-        *v.hitCount += n - missing;
-        *v.missCount += missing;
-        *v.step += n + 1;
-    }
-    __syncthreads();
-    if (k < missing) {
-        dest[k] = victims[k];
-        source[k] = miss[k];
-    }
-    if (k < active) {
-        int incoming = score[k] < missing ? miss[score[k]] : occupant;
-        v.slotKeys[k] = incoming;
-        v.lastUsed[k] = incoming < 0 ? 0 : *v.step - n + count[incoming];
-    }
-    int phase = id >= 0 ? 2 : old >= 0 && score[old] >= missing ? 1 : 0;
-    int slot = id >= 0 ? victims[id] : old;
-    v.keyToSlot[k] = phase == 0 ? -1 : slot;
-    w.sorted[k] = start;
-    w.sorted[Experts + k] = size;
-    w.sorted[2 * Experts + k] = phase * Experts + slot;
-    __syncthreads();
-    MapMisses(map, base, source, dest, missing);
-}
-
-// Swap each 16-byte word in place. Each mapped host record is
-// transferred by a single rank without an expert-sized scratch buffer.
-__device__ inline void transferExpert(uint4 *dst, uint4 *src, int words, bool swap) {
-    // Issue several independent mapped reads before waiting on the
-    // first one. A partial final group must stay inside the record.
-    constexpr int group = 4;
-    int first = blockIdx.x * blockDim.x * group + threadIdx.x;
-    for (int off = first; off < words; off += gridDim.x * blockDim.x * group) {
-        uint4 incoming[group], outgoing[group];
-#pragma unroll
-        for (int k = 0; k < group; ++k) {
-            int i = off + k * blockDim.x;
-            if (i < words) {
-                incoming[k] = src[i];
-                if (swap) outgoing[k] = dst[i];
-            }
-        }
-#pragma unroll
-        for (int k = 0; k < group; ++k) {
-            int i = off + k * blockDim.x;
-            if (i < words) {
-                if (swap) src[i] = outgoing[k];
-                dst[i] = incoming[k];
-            }
-        }
-    }
-}
-
-__global__ void FillExperts(Layer l, const int *missing, const int *dest, const int *count, bool peer,
-                            Expert *stage = nullptr) {
-    for (int i = blockIdx.y; i < *count; i += gridDim.y) {
-        auto src = reinterpret_cast<uint4 *>(l.backing + missing[i]);
-        int slot = dest[i];
-        if (slot >= Experts) {
-            transferExpert(reinterpret_cast<uint4 *>(stage + (slot - Experts)), src, ExpertBytes / sizeof(uint4), false);
-            continue;
-        }
-        bool swap = slot < l.residentSlots;
-        int id = l.placement.total ? l.placement.locate(slot) : slot * l.expertStride;
-        if ((id < 0) != peer) continue;
-        auto *dst = id < 0 ? l.peerRecords + ~id : l.records + id;
-        transferExpert(reinterpret_cast<uint4 *>(dst), src, ExpertBytes / sizeof(uint4), swap);
-    }
-}
-
-// Retire the overlapping suffix before KV writes. At full residency restore
-// identity slot IDs so the regular GPU graph needs no replay or indirection.
-__global__ void ResizeCache(cuda::ExpertCacheView view, int active,
-                            int *missing, int *dest, int *count) {
-    int i = threadIdx.x;
-    if (active == Experts) {
-        __shared__ int total;
-        if (!i) total = 0;
-        __syncthreads();
-        if (view.slotKeys[i] != i) {
-            int j = atomicAdd(&total, 1);
-            missing[j] = dest[j] = i;
-        }
-        __syncthreads();
-        if (!i) *count = total;
-        view.keyToSlot[i] = view.slotKeys[i] = i;
-        view.lastUsed[i] = 0;
-    } else if (i >= active && i < view.slots) {
-        int key = view.slotKeys[i];
-        if (key >= 0) view.keyToSlot[key] = -1;
-        view.slotKeys[i] = -1;
-        view.lastUsed[i] = 0;
-    }
-}
+};
 
 // Rank the initial permanent slots from the gate weights themselves.
 // A component parallel to the mean gate is shared by the alternatives.
@@ -245,7 +62,7 @@ struct Cache {
         count = dest + slots;
         if (base) {
             hostRow = gpu.make<int>(Experts + base);
-            SeedExperts<<<1, Experts>>>(view, hostRow, base, order);
+            flrt::moe::SeedExperts<Experts><<<1, Experts>>>(view, hostRow, base, order);
             check(cudaGetLastError());
         }
     }
@@ -258,7 +75,8 @@ struct Cache {
             int words = 2 * view.slots + 1;
             PullTile<<<(words + 255) / 256, 256, 0, s>>>(plan, missing, words, words);
         }
-        FillExperts<<<grid, 256, 0, s>>>(l, plan, plan + view.slots, plan + 2 * view.slots, peer, stage);
+        flrt::moe::FillExperts<Experts, ExpertBytes / sizeof(uint4)><<<grid, 256, 0, s>>>(
+            RecordLayout{l, stage, peer}, plan, plan + view.slots, plan + 2 * view.slots);
     }
 
     void fill(Layer l, dim3 grid, cudaStream_t s) const {
@@ -280,10 +98,10 @@ struct Cache {
     void plan(Layer l, int *ids, int n, cudaStream_t s, int stage = -1) const {
         require(n > 0 && n <= view.slots, "invalid expert tile");
         if (n == Selected && stage < 0)
-            PlanExperts<128, Selected>
+            flrt::moe::PlanExperts<Experts, 128, Selected>
                 <<<1, 128, 0, s>>>(view, ids, n, missing, dest, count, hostRow, l.residentSlots);
         else
-            PlanExperts<256, Experts>
+            flrt::moe::PlanExperts<Experts, 256, Experts>
                 <<<1, 256, 0, s>>>(view, ids, n, missing, dest, count, hostRow, l.residentSlots, stage);
     }
 
@@ -338,8 +156,8 @@ struct Cache {
         auto &tp = *transport;
         int jobs = maxJobs(n * Selected);
         if (l.backing) {
-            Partition<<<1, Experts, 0, s>>>(w, n * Selected, view, hostRow, missing, dest, count, l.residentSlots,
-                                            l.placement);
+            flrt::moe::Partition<Experts><<<1, Experts, 0, s>>>(w.routes, w.order, w.sorted,
+                n * Selected, view, hostRow, missing, dest, count, l.residentSlots, l.placement);
             EmitJobs<<<1, Experts, 0, s>>>(w, 0);
             tp.experts<true>(w, l, n, jobs, s);
             tp.onExpertStreams(s, [&](bool peer, cudaStream_t lane) {
@@ -369,7 +187,7 @@ struct Cache {
     }
 
     void resize(Layer l, int active, cudaStream_t s) const {
-        ResizeCache<<<1, Experts, 0, s>>>(view, active, missing, dest, count);
+        flrt::moe::ResizeCache<Experts><<<1, Experts, 0, s>>>(view, active, missing, dest, count);
         if (active == Experts) fill(l, dim3(32, Experts), s);
     }
 

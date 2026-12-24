@@ -1,4 +1,6 @@
 #include "app.h"
+#include <fastllm_runtime/paths.h>
+#include "launch_policy.h"
 #include "shape.h"
 #include "replicas.h"
 #include <rapidjson/document.h>
@@ -95,6 +97,7 @@ Options parse(int argc,char **argv) {
         std::string normalized=argv[i];
         std::replace(normalized.begin(),normalized.end(),'_','-');
         View key=normalized;
+        if(key=="--path-stats") {o.pathStats=true;continue;}
         if(key=="--ids") {o.printIds=true;continue;}
         if(key=="--prefix" || key=="--no-prefix") {c.prefix=key=="--prefix";prefixSet=true;continue;}
         valid(++i<argc,"missing argument");
@@ -225,7 +228,7 @@ std::string imageFile(const char *name) {
     if(bits) s+=table[(buf<<(6-bits))&63];
     return s;
 }
-int app(const Options &o,int fd=-1) {
+int app(const Options &o,int fd=-1,bool requireGpu=false) {
     Config c=o.config;
     auto t=Clock::now();
     Tekken tok(c.directory,c.maxTokens);
@@ -247,6 +250,7 @@ int app(const Options &o,int fd=-1) {
 #endif
     auto m=model.get();
     auto stats0=stats(m);
+    valid(!requireGpu || stats0.baseSlots==Experts,"GPU-only expert placement does not fit");
     fprintf(stderr,"model %.3fs device %d experts %" PRIu64 "..%" PRIu64 " GPU %.2f GiB CPU %.2f GiB\n",
         elapsed(t),c.device,stats0.baseSlots,stats0.slots,stats0.gpuBytes/1073741824.,stats0.hostBytes/1073741824.);
     t=Clock::now();
@@ -264,6 +268,7 @@ int app(const Options &o,int fd=-1) {
         unseal();return result;
     }
 #endif
+    if(o.pathStats) flrt_paths_begin();
     int imageRows=0;
     if(o.image) {
         int w,h;
@@ -301,6 +306,7 @@ int app(const Options &o,int fd=-1) {
     double wall=elapsed(start);
     release(m,0);
     unseal();
+    if(o.pathStats) flrt_paths_end();
     if(c.mtp) {
         auto d=draftStats(m);
         fprintf(stderr,"MTP accepted %" PRIu64 "/%" PRIu64 "\n",d.accepted,d.drafted);
@@ -312,9 +318,11 @@ int app(const Options &o,int fd=-1) {
 }
 }
 int main(int argc,char **argv) try {
+    fhlaunch::Args launch;
+    if (launch.prepare<fhlaunch::Nano>(argc,argv)) return 0;
     setvbuf(stdout,nullptr,_IONBF,0);
     if(argc<2 || View(argv[1])=="--help") {
-        puts("fastnano MODEL \"question\" [--image file] [--mtp 3 --draft-min-p auto]\n"
+        puts("fastnano MODEL \"question\" [--image file] [--mtp 3 --draft-min-p auto] [--path-stats]\n"
 #ifndef _WIN32
              "fastnano MODEL --port 8000 [--host 127.0.0.1 --batch 4 --vision 3025]\n"
              "       [--device 0 --tp 1 | --pipeline 1 | --replicas 0,1]\n"
@@ -325,12 +333,16 @@ int main(int argc,char **argv) try {
         return argc<2?2:0;
     }
     auto o=parse(argc,argv);
+    if(o.pathStats) {
+        valid(o.prompt && !o.port && o.devices.size() <= 1,"--path-stats requires CLI inference without replicas");
+        flrt_paths_configure(flrt::paths::Verification | flrt::paths::Experts | flrt::paths::Loan);
+    }
 #ifdef _WIN32
     valid(o.prompt,"supply a prompt");
     return app(o);
 #else
     valid(o.prompt || o.port,"supply a prompt or --port");
-    if(o.devices.empty()) return app(o);
+    if(o.devices.empty()) return app(o,-1,launch.requireGpu);
     if(o.devices.size()==1) {o.config.device=o.devices[0];o.devices.clear();return app(o);}
     int weights=memfd_create("fastnano-experts",MFD_CLOEXEC);
     valid(weights>=0,"cannot create shared replica weights");

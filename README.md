@@ -5,6 +5,14 @@
 
 C++ 接口的 `MaxDecodeBatch` 从 16 增至 64，`DraftStats::batches` 的大小随之变化。升级时请用同一版本的 `fastnano.h` 重新编译调用方和库。每个模型的实际解码上限由 `decodeWidth(model)` 返回。
 
+## 公共运行时与验收
+
+构建使用 `fastllm-runtime 0.1.0`。离线源码包已将其放在 `third_party/fastllm-runtime`。开发时可将两个仓库并排放置，或在下方 CMake 配置命令中追加 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`。也可用 `CMAKE_PREFIX_PATH` 指向已安装的同版静态库。构建过程不联网，不需要其余模型引擎。
+
+主存映射由公共库处理。混推时冷专家仍在 GPU 上计算，`--slots` 和 `--budget-mib` 只控制驻留量。
+
+[验收清单](acceptance.json) 声明架构、模型和各项能力的范围。构建完成后执行 `cmake -DBUILD=build -DSM=120 -P /path/to/fastllm-runtime/acceptance/run.cmake` 检查对应 SM 的原生内核及 Hub 接口。模型实测、分配检查和算子跟踪见公共库的 README。
+
 ## 快速运行
 
 以下命令面向 Linux x86-64、glibc 和 NVIDIA GPU。需要 CUDA 工具包（含 cuBLAS、CUB）和 NCCL 开发包。其余依赖可从系统安装。
@@ -43,6 +51,10 @@ $model = 'D:\models\NemoChonk-Nano-95B-A7B-Preview'
 
 ### 常驻服务（Linux）
 
+FastLLM Hub Engine API v1 提供 `GET /v1/capabilities` 查询当前实例、协议、上下文与并发上限。`GET /metrics` 返回 Metrics v1 JSON，包括活跃请求、累计用量、逻辑 KV、推测解码与最近一次耗时。按 `instance` 区分重启，未采集字段为 `null`。多副本模式下每个进程独立计数，不能跨实例计算差值。
+
+在 FastLLM Hub 节点设置可执行文件路径 `FASTLLM_HUB_FASTNANO` 和本地权重目录 `FASTLLM_HUB_FASTNANO_DIR`，均使用绝对路径。用 `fastllm-hub run nano --dry-run` 预览启动方案。独立运行可用 `fastnano --hub-help` 查看统一参数。
+
 ```bash
 ./build/fastnano "$MODEL" --port 8000 --batch 4 --context 8192 --vision 3025
 ```
@@ -75,7 +87,7 @@ curl -s http://127.0.0.1:8000/v1/responses \
 
 **混推自动选择主存布局。** 用 `--slots` 或 `--budget-mib` 控制显存占用即可，无需指定 NUMA 模式。冷专家、冷 KV 和映射到主存的词嵌入共用一套分配逻辑，专家计算仍由 GPU 执行。只有一个可用节点、探测失败或系统不允许设置策略时，沿用系统默认分配。CUDA 仍使用连续地址。
 
-- Linux 取进程允许使用的 CPU 节点和内存节点的交集。存在多个可用节点时，在首次访问前为映射区设置页交错，不改变线程亲和性或已有的显式内存策略。无需安装 libnuma。
+- Linux 取进程允许使用的 CPU 节点和内存节点的交集。存在多个可用节点时，在首次访问前为映射区设置页交错，仅为负责主存权重的临时加载线程设置亲和性，保留调用者的线程亲和性和显式内存策略。无需安装 libnuma。
 - Windows 在多个可用节点上由临时线程分段首次访问内存，向系统提示首选节点。
 
 ```bash

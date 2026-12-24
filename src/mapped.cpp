@@ -2,135 +2,18 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#ifdef _WIN32
-#include <bit>
-#include <climits>
-#include <system_error>
-#include <thread>
-#include <windows.h>
-#else
+#include <fastllm_runtime/host.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
-#ifdef __linux__
-#include <cstdio>
-#include <linux/mempolicy.h>
-#include <sched.h>
-#include <sys/syscall.h>
-#endif
 
 namespace fastnano::cuda {
-namespace {
-size_t pageBytes() {
-#ifdef _WIN32
-    static const size_t bytes = [] {
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        return info.dwPageSize;
-    }();
-#else
-    static const long bytes = sysconf(_SC_PAGESIZE);
-#endif
-    return bytes > 0 ? size_t(bytes) : 0;
-}
-
-// Apply a policy to this range only, before the readers or CUDA fault it in.
-// Keep the caller's CPU affinity, explicit policy and memory cpuset intact.
-struct NumaPolicy {
-    int count = 0;
-#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_mbind)
-    static constexpr unsigned long maxNodes = 1024;
-    static constexpr int bits = 8 * sizeof(unsigned long);
-    unsigned long mask[maxNodes / bits]{};
-
-    NumaPolicy() {
-        int mode = MPOL_DEFAULT;
-        cpu_set_t cpus;
-        if (syscall(SYS_get_mempolicy, &mode, nullptr, 0UL, nullptr, 0UL) ||
-            mode != MPOL_DEFAULT || sched_getaffinity(0, sizeof(cpus), &cpus) ||
-            syscall(SYS_get_mempolicy, nullptr, mask, maxNodes, nullptr, MPOL_F_MEMS_ALLOWED))
-            return;
-        // Physical node IDs may be sparse. Only use nodes on which the
-        // process has both a CPU and permission to allocate memory.
-        for (unsigned node = 0; node < maxNodes; ++node) {
-            const auto bit = 1UL << (node % bits);
-            if (!(mask[node / bits] & bit)) continue;
-            bool local = false;
-            for (int cpu = 0; cpu < CPU_SETSIZE && !local; ++cpu) {
-                if (!CPU_ISSET(cpu, &cpus)) continue;
-                char path[96];
-                std::snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpu%d", node, cpu);
-                local = access(path, F_OK) == 0;
-            }
-            if (local) ++count;
-            else mask[node / bits] &= ~bit;
-        }
-    }
-    void apply(void *ptr, size_t bytes) const {
-        // A restricted container can allow discovery but deny mbind. The
-        // mapping remains usable with ordinary first-touch allocation.
-        if (count > 1) syscall(SYS_mbind, ptr, bytes, MPOL_INTERLEAVE, mask, maxNodes, 0UL);
-    }
-#elif defined(_WIN32)
-    std::vector<PROCESSOR_NUMBER> processors;
-
-    NumaPolicy() {
-        ULONG last = 0;
-        if (!GetNumaHighestNodeNumber(&last) || !last || last > USHRT_MAX) return;
-        const auto process = GetCurrentProcess();
-        USHORT groups = GetActiveProcessorGroupCount();
-        std::vector<USHORT> allowed(groups);
-        if (!GetProcessGroupAffinity(process, &groups, allowed.data())) return;
-        allowed.resize(groups);
-        DWORD_PTR affinity = ~DWORD_PTR(0), system = 0;
-        if (groups == 1 && !GetProcessAffinityMask(process, &affinity, &system)) return;
-        for (ULONG node = 0; node <= last; ++node) {
-            GROUP_AFFINITY a{};
-            if (!GetNumaNodeProcessorMaskEx(USHORT(node), &a) ||
-                std::find(allowed.begin(), allowed.end(), a.Group) == allowed.end())
-                continue;
-            auto mask = a.Mask & affinity;
-            if (mask) processors.push_back({a.Group, BYTE(std::countr_zero(mask)), 0});
-        }
-        count = int(processors.size());
-    }
-    void apply(void *ptr, size_t bytes) const {
-        if (count < 2) return;
-        // VirtualAlloc uses the ideal processor of the thread first touching
-        // each page. Temporary workers leave the caller's affinity intact.
-        const size_t page = pageBytes();
-        const size_t stripe = std::min(size_t(2) << 20, bytes / count / page * page);
-        if (!stripe) return;
-        std::vector<std::jthread> workers;
-        workers.reserve(count);
-        try {
-            for (int i = 0; i < count; ++i) {
-                workers.emplace_back([=, ideal = processors[i], step = stripe * count]() mutable {
-                    if (!SetThreadIdealProcessorEx(GetCurrentThread(), &ideal, nullptr)) return;
-                    for (size_t start = stripe * i; start < bytes; start += step)
-                        for (size_t p = start; p < std::min(bytes, start + stripe); p += page)
-                            static_cast<volatile unsigned char *>(ptr)[p] = 0;
-                });
-            }
-        } catch (const std::system_error &) {
-            // The loader or CUDA first-touches any remaining pages.
-        }
-    }
-#else
-    void apply(void *, size_t) const {}
-#endif
-};
-} // namespace
-
 void MappedHostBuffer::Reset() {
     if (!host_) return;
     if (mappedBytes_) {
         for (void *ptr : registrations_) cudaHostUnregister(ptr);
-#ifdef _WIN32
-        VirtualFree(host_, 0, MEM_RELEASE);
-#else
-        munmap(host_, mappedBytes_);
-#endif
+        flrt::host::release(host_, mappedBytes_);
     } else cudaFreeHost(host_);
     host_ = device_ = nullptr;
     mappedBytes_ = size_ = 0;
@@ -158,27 +41,30 @@ cudaError_t MappedHostBuffer::Allocate(size_t bytes, int fd, size_t fileOffset, 
 #ifdef _WIN32
     if (fd >= 0) return cudaErrorNotSupported; // Linux shared replica file
 #endif
-    const size_t page = pageBytes();
+    const size_t page = flrt::host::pageSize();
     if (!page || bytes > std::numeric_limits<size_t>::max() - (page - 1)) return cudaErrorMemoryAllocation;
     const size_t extent = (bytes + page - 1) / page * page;
-    const NumaPolicy policy;
+    const auto nodeCount = flrt::host::topology().nodes.size();
     // Only private, immediate buffers can fall back to cudaHostAlloc.
     // Try it first on a single node, last when we can place the pages.
     const bool canPin = !defer && fd < 0;
-    if (canPin && policy.count < 2 && allocatePinned(bytes) == cudaSuccess) return cudaSuccess;
-    const bool tryPinnedLast = canPin && policy.count > 1;
-#ifdef _WIN32
-    void *mapping = VirtualAlloc(nullptr, extent, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    void *mapping = mmap(nullptr, extent, PROT_READ | PROT_WRITE,
-                         fd < 0 ? (MAP_PRIVATE | MAP_ANONYMOUS) : MAP_SHARED, fd, fileOffset);
-    if (mapping == MAP_FAILED) mapping = nullptr;
+    if (canPin && nodeCount < 2 && allocatePinned(bytes) == cudaSuccess) return cudaSuccess;
+    const bool tryPinnedLast = canPin && nodeCount > 1;
+    void *mapping = nullptr;
+#ifndef _WIN32
+    if (fd >= 0) {
+        mapping = mmap(nullptr, extent, PROT_READ | PROT_WRITE, MAP_SHARED, fd, fileOffset);
+        if (mapping == MAP_FAILED) mapping = nullptr;
+    } else
 #endif
+    {
+        mapping = flrt::host::allocate(extent);
+    }
     if (!mapping) return tryPinnedLast ? allocatePinned(bytes) : cudaErrorMemoryAllocation;
     host_ = mapping;
     mappedBytes_ = extent;
     size_ = bytes;
-    policy.apply(mapping, extent);
+    flrt::host::distribute(mapping, extent);
 #ifdef MADV_HUGEPAGE
     if (defer) madvise(mapping, extent, MADV_HUGEPAGE);
 #endif
@@ -193,7 +79,7 @@ cudaError_t MappedHostBuffer::Allocate(size_t bytes, int fd, size_t fileOffset, 
 cudaError_t MappedHostBuffer::Register(size_t limit) {
     if (!mappedBytes_ || device_) return cudaErrorInvalidValue;
     const size_t extent = mappedBytes_;
-    const size_t page = pageBytes();
+    const size_t page = flrt::host::pageSize();
     limit = std::max(page, limit / page * page);
     for (size_t offset = 0; offset < extent;) {
         size_t count = std::min(limit, extent - offset);

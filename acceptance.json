@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "engine": "fastnano",
+  "family": "nemo_nano",
+  "models": [
+    "NemoChonk Nano 95B A7B Preview (original 4 shards)"
+  ],
+  "windows": "CUDA CLI and C++ API, no HTTP",
+  "sm_key": "FASTNANO_ARCH",
+  "targets": {
+    "70": "volta",
+    "75": "turing",
+    "80": "portable",
+    "86": "portable",
+    "89": "portable",
+    "90": "portable",
+    "120": "native"
+  },
+  "profiles": {
+    "volta": "SM7x grouped MoE FP32 accumulation",
+    "turing": "SM7x exact conversion guard and row fallback",
+    "portable": "CUDA fallback candidate, no SM12 GDP claim",
+    "native": "SM12 packed GDP and grouped MoE"
+  },
+  "features": {
+    "host": "mapped-memory",
+    "hybrid": "host experts and embeddings read by GPU, no CPU MoE compute",
+    "kv": "native and tiered",
+    "draft": "MTP, variable window",
+    "parallel": "TP/PP, replicas on Linux",
+    "loading": "final CPU address or per-device queues and double-buffered DMA"
+  },
+  "kernels": {
+    "grouped": "GroupedUp",
+    "attention": "AttentionTiles",
+    "head": "TiledScores"
+  },
+  "tests": {
+    "mapped": "mapped",
+    "loading": "loader",
+    "draft": "draft",
+    "operators": "kernels",
+    "sampling": "sampling",
+    "memory": "guard",
+    "driver": "driver_guard"
+  },
+  "required": [
+    "mapped",
+    "loading",
+    "draft",
+    "operators",
+    "sampling"
+  ],
+  "release": [
+    "memory",
+    "driver"
+  ],
+  "smoke": [
+    "@prompt",
+    "--context",
+    "2048",
+    "--resident",
+    "256",
+    "--slots",
+    "256",
+    "--max-tokens",
+    "16",
+    "--temperature",
+    "0"
+  ],
+  "metrics": {
+    "load_s": "model ([0-9.]+)s",
+    "decode_tps": "decode ([0-9.]+) tok/s",
+    "tokens": " output ([0-9]+)",
+    "ttft_ms": " first ([0-9.]+)ms"
+  },
+  "proof": [
+    "ready [(]sealed[)]",
+    "CPU [1-9][0-9.]* GiB"
+  ],
+  "trace": {
+    "test": "test_kernels",
+    "symbols": {
+      "grouped": "fastnano::GroupedUp",
+      "attention": "fastnano::AttentionTiles",
+      "head": "fastnano::TiledScores"
+    }
+  }
+}

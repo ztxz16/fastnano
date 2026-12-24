@@ -1,5 +1,7 @@
 #include "fastnano.h"
 #include <cuda_runtime_api.h>
+#include <cuda.h>
+#include <sys/mman.h>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -16,6 +18,9 @@ int main() {
     const Probe probes[]={
         [] { if(!sealed()) _exit(2); },
         [] { sink=malloc(16); },
+        [] { sink=mmap(nullptr,4096,PROT_READ,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); },
+        [] { CUdeviceptr p;cuMemAlloc(&p,4096); },
+        [] { CUdeviceptr p;cuMemAddressReserve(&p,4096,0,0,0); },
         [] { sink=calloc(2,16); },
         [] { sink=realloc(sink,16); },
         [] { sink=reallocarray(nullptr,4,16); },

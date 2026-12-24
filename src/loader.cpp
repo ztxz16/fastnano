@@ -4,18 +4,15 @@
 #include <rapidjson/document.h>
 #include <fstream>
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
 #include <iterator>
-#include <mutex>
 #include <sys/stat.h>
-#include <thread>
 #include <unordered_map>
+#include <fastllm_runtime/placement.h>
+#include <fastllm_runtime/file.h>
 #ifdef _WIN32
-#include <io.h>
-#include <windows.h>
 #undef GetObject // RapidJSON's GetObject()
 #else
 #include <unistd.h>
@@ -66,45 +63,17 @@ struct File {
     File() = default;
     File(const File &) = delete;
     File &operator=(const File &) = delete;
-#ifdef _WIN32
-    ~File() { if (fd >= 0) _close(fd); }
+    ~File() { if (fd >= 0) flrt::io::closeRead(fd); }
     size_t open(const std::string &path) {
-        fd = _open(path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
-        struct _stat64 info{};
-        require(fd >= 0 && _fstat64(fd, &info) == 0 && info.st_size > 8, "cannot open " + path);
-        return size_t(info.st_size);
+        fd = flrt::io::openRead(path);
+        auto bytes = fd < 0 ? -1 : flrt::io::fileBytes(fd);
+        require(bytes > 8, "cannot open " + path);
+        return size_t(bytes);
     }
-#else
-    ~File() { if (fd >= 0) ::close(fd); }
-    size_t open(const std::string &path) {
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        struct stat info{};
-        require(fd >= 0 && fstat(fd, &info) == 0 && info.st_size > 8, "cannot open " + path);
-        return size_t(info.st_size);
-    }
-#endif
 };
 
 void readAll(int fd, size_t offset, char *p, size_t count) {
-    while (count) {
-#ifdef _WIN32
-        // Readers share descriptors. Supply the 64-bit position in the
-        // read itself so concurrent readers never race a seek on the file.
-        OVERLAPPED pos{};
-        pos.Offset = DWORD(offset);
-        pos.OffsetHigh = DWORD(offset >> 32);
-        DWORD got = 0;
-        require(ReadFile(reinterpret_cast<HANDLE>(_get_osfhandle(fd)), p,
-                         DWORD(std::min(count, chunk)), &got, &pos) != 0, "tensor read failed");
-#else
-        ssize_t got = pread(fd, p, count, offset);
-        if (got < 0 && errno == EINTR) continue;
-#endif
-        require(got > 0, "truncated tensor or read failure");
-        count -= got;
-        offset += got;
-        p += got;
-    }
+    require(flrt::io::readExact(fd, p, count, offset), "truncated tensor or read failure");
 }
 template<class... Keys>
 const rapidjson::Value &field(const rapidjson::Value &root, Keys... keys) {
@@ -165,21 +134,6 @@ struct Entry {
     size_t offset, bytes;
     std::string type;
     std::vector<int> dims;
-};
-struct Stage {
-    cudaStream_t stream = nullptr;
-    char *ptr = nullptr;
-    void init(size_t bytes) {
-        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        check(cudaMallocHost(&ptr, bytes));
-    }
-    ~Stage() {
-        if (stream) {
-            cudaStreamSynchronize(stream);
-            cudaStreamDestroy(stream);
-        }
-        if (ptr) cudaFreeHost(ptr);
-    }
 };
 }
 struct Reader::State {
@@ -279,58 +233,11 @@ void Reader::finish(int threads) {
 void Reader::flush(int threads) {
     require(threads >= 1 && threads <= 64, "expected 1..64 readers");
     auto &jobs = state->jobs;
-    if (jobs.empty()) return;
-    std::sort(jobs.begin(), jobs.end(), [](const Slice &a,const Slice &b) {
-        if (a.device != b.device) return a.device < b.device;
-        return a.fd == b.fd ? a.offset < b.offset : a.fd < b.fd;
-    });
-    // One independent work queue per destination. A CPU tensor is read
-    // directly into its mapped location. Each GPU reader overlaps pread
-    // with DMA to the final address, reusing two bounded pinned buffers.
-    struct Queue { size_t first, end, maxBytes; std::atomic<size_t> next{0}; };
-    std::vector<std::unique_ptr<Queue>> queues;
-    for (size_t i=0, j; i<jobs.size(); i=j) {
-        size_t maxBytes = jobs[i].bytes;
-        for (j=i+1; j<jobs.size() && jobs[i].device==jobs[j].device; ++j)
-            maxBytes = std::max(maxBytes, jobs[j].bytes);
-        queues.emplace_back(new Queue{i,j,maxBytes});
-    }
-    std::atomic<bool> stop{false};
-    std::exception_ptr failure;
-    std::mutex lock;
-    std::vector<std::jthread> workers;
-    for (int w=0; w<threads; ++w) workers.emplace_back([&,w] {
-        try {
-            for (size_t j=0; j<queues.size() && !stop; ++j) {
-                auto &queue=*queues[(w+j)%queues.size()];
-                const int device=jobs[queue.first].device;
-                if (queue.next.load()>=queue.end-queue.first) continue;
-                if (device>=0) check(cudaSetDevice(device));
-                Stage stages[2];
-                int phase=0;
-                while (!stop) {
-                    size_t i=queue.first+queue.next.fetch_add(1);
-                    if (i>=queue.end) break;
-                    const Slice &job=jobs[i];
-                    if (device<0) readAll(job.fd, job.offset, job.dest, job.bytes);
-                    else {
-                        auto &buf=stages[phase++ & 1];
-                        if (!buf.ptr) buf.init(queue.maxBytes);
-                        check(cudaStreamSynchronize(buf.stream));
-                        readAll(job.fd, job.offset, buf.ptr, job.bytes);
-                        check(cudaMemcpyAsync(job.dest, buf.ptr, job.bytes, cudaMemcpyHostToDevice, buf.stream));
-                    }
-                }
-                for (auto &buf : stages) if (buf.ptr) check(cudaStreamSynchronize(buf.stream));
-            }
-        } catch (...) {
-            stop=true;
-            std::lock_guard guard(lock);
-            if (!failure) failure=std::current_exception();
-        }
-    });
-    workers.clear();
-    if (failure) std::rethrow_exception(failure);
+    flrt::io::loadByDevice(jobs, threads, [](const Slice &job) { return job.device; },
+        [](const Slice &job, flrt::io::UploadWindows *windows) {
+            if (windows) windows->read(job.fd, job.offset, job.dest, job.bytes);
+            else readAll(job.fd, job.offset, job.dest, job.bytes);
+        });
     jobs.clear();
 }
 }
