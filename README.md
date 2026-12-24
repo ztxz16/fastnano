@@ -1,17 +1,20 @@
 # fastnano
 
-只运行 **NemoChonk Nano 95B A7B Preview** 原始四分片权重。Linux 和 Windows 提供原生命令行和 C++20 接口。Linux 还提供进程内 HTTP 服务和多副本调度。构建和推理不需要 FastLLM、Python、PyTorch 或在线下载。
+只运行 **NemoChonk Nano 95B A7B Preview** 原始四分片权重。Linux 和 Windows 提供原生命令行和 C++20 接口。Linux 还提供进程内 HTTP 服务和多副本调度。构建和推理不需要 FastLLM、Python、PyTorch。
 
+目标架构由 `FASTNANO_ARCH` 选择。嵌入应用时使用 `fastnano.h` 和 `fastnano::Engine`，详见 [C++ 接口与源码导读](docs/development.md)。
 
 C++ 接口的 `MaxDecodeBatch` 从 16 增至 64，`DraftStats::batches` 的大小随之变化。升级时请用同一版本的 `fastnano.h` 重新编译调用方和库。每个模型的实际解码上限由 `decodeWidth(model)` 返回。
 
-## 公共运行时与验收
+## 公共运行时
 
-构建使用 `fastllm-runtime 0.1.0`。离线源码包已将其放在 `third_party/fastllm-runtime`。开发时可将两个仓库并排放置，或在下方 CMake 配置命令中追加 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`。也可用 `CMAKE_PREFIX_PATH` 指向已安装的同版静态库。构建过程不联网，不需要其余模型引擎。
+构建需要 `fastllm-runtime 0.1.0`。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 在 [cmake/Runtime.cmake](cmake/Runtime.cmake) 中锁定的提交。后续构建复用同一构建目录的缓存。
+
+本地开发可传入 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`，也可将源码放在 `third_party/fastllm-runtime` 或与引擎并列的 `fastllm-runtime` 目录。使用已安装的 SDK 时通过 `CMAKE_PREFIX_PATH` 指定安装前缀。离线构建可加 `-DFASTLLM_RUNTIME_FETCH=OFF` 禁止自动下载。
 
 主存映射由公共库处理。混推时冷专家仍在 GPU 上计算，`--slots` 和 `--budget-mib` 只控制驻留量。
 
-[验收清单](acceptance.json) 声明架构、模型和各项能力的范围。构建完成后执行 `cmake -DBUILD=build -DSM=120 -P /path/to/fastllm-runtime/acceptance/run.cmake` 检查对应 SM 的原生内核及 Hub 接口。模型实测、分配检查和算子跟踪见公共库的 README。
+支持的模型、架构和功能范围见 [acceptance.json](acceptance.json)。
 
 ## 快速运行
 
@@ -36,13 +39,12 @@ MODEL=/data/NemoChonk-Nano-95B-A7B-Preview
 
 ### Windows 单进程
 
-在 x64 MSVC 开发者 PowerShell 中使用 CMake 和 Ninja。以下示例对应 SM120、CUDA 12.9 和 MSVC 14.43。`C:/deps` 下需要 `include/rapidjson/document.h`、`include/stb/stb_image.h`、`include/pcre2.h` 和启用 JIT 的静态库 `lib/pcre2-8-static.lib`。本次使用 PCRE2 10.45 和 NVIDIA CCCL 3.1.1 源码目录。工具包自带的 CUB 能编译采样器时可省略 `FASTNANO_CCCL_DIR`。
+在 x64 MSVC 开发者 PowerShell 中使用 CMake 和 Ninja。以下示例对应 SM120、CUDA 12.9 和 MSVC 14.43。`C:/deps` 下需要 `include/rapidjson/document.h`、`include/stb/stb_image.h`、`include/pcre2.h` 和启用 JIT 的静态库 `lib/pcre2-8-static.lib`。示例使用 PCRE2 10.45 和 NVIDIA CCCL 3.1.1。工具包自带的 CUB 能编译采样器时可省略 `FASTNANO_CCCL_DIR`。
 
 ```powershell
 cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTNANO_ARCH=120 `
   "-DCMAKE_PREFIX_PATH=C:/deps" "-DFASTNANO_CCCL_DIR=C:/deps/cccl-3.1.1"
-cmake --build build-win --target fastnano test_mapped test_loader test_kernels test_sampling
-ctest --test-dir build-win --output-on-failure
+cmake --build build-win --target fastnano
 $model = 'D:\models\NemoChonk-Nano-95B-A7B-Preview'
 .\build-win\fastnano.exe $model "23 + 19 等于几？只返回数字。" --context 2048 --resident 256 --slots 256
 ```
@@ -105,7 +107,7 @@ curl -s http://127.0.0.1:8000/v1/responses \
 ./build/fastnano "$MODEL" --replicas 0,1 --port 8000 --batch 4
 ```
 
-设备号是 CUDA 可见设备的相对编号。显存用量随槽数、上下文和 MTP 深度变化。单卡 4 槽、每槽 6144 token、关闭前缀缓存和视觉时，普通模式和三步 MTP 的引擎分配实测约 60.0 和 62.2 GiB，另需留出 CUDA 上下文、图和库的空间。单卡和分层模式会检查剩余显存，放不下指定专家容量时自动缩小显存缓存。固定权重、工作区和最小验证批仍需放得下。表中数值为每个副本的配置。
+设备号是 CUDA 可见设备的相对编号。显存用量随槽数、上下文和 MTP 深度变化。还需留出 CUDA 上下文、图和库的空间。单卡和分层模式会检查剩余显存，放不下指定专家容量时自动缩小显存缓存。固定权重、工作区和最小验证批仍需放得下。表中数值为每个副本的配置。
 
 ### 迁移已有服务
 
@@ -154,39 +156,6 @@ curl -s http://127.0.0.1:8000/v1/responses \
 
 - Linux/glibc 动态符号拦截覆盖公开的 malloc、calloc、realloc、对齐分配等，以及通过这些入口执行的 C++ new。按调用地址识别驱动的 libcuda 和 libnvidia 系列模块。工程直接链接的 CUDA 分配和主机注册接口还会经过链接器拦截。违规在调用前记录操作和模块并以 **86** 退出，禁止临时解除限制或回退到动态申请。
 - 独立的 `test_device` 用 CUPTI 在真实推理中检查共享库向驱动提交的分配、地址预留和主存注册等调用。此测试与主机拦截分开运行，因为 CUPTI 自身会在图回放时分配。正式程序不链接 CUPTI。
-- 以上约束针对可拦截的入口，不能观察 glibc 私有符号、直接系统调用、自定义内存池内部或驱动内部的一切行为。首次触页和显存常驻变化也可能改变外部监控数值。接入其他库、换驱动后请重跑两组检查。
+- 以上约束针对可拦截的入口，不能观察 glibc 私有符号、直接系统调用、自定义内存池内部或驱动内部的一切行为。首次触页和显存常驻变化也可能改变外部监控数值。
 
-## 迭代与验收
-
-```bash
-# 平时只构建需要的目标
-ninja -C build -j8 fastnano
-# 快速迭代，示例为 2080 Ti，其他显卡请替换 75
-cmake -S . -B build-dev -G Ninja -DFASTNANO_ARCH=75 -DFASTNANO_QUICK=ON -DBUILD_TESTING=OFF
-# 改稀疏注意力、分组专家或 SM7x 投影时，先跑独立算子测试
-ninja -C build-dev -j8 fastnano_micro && ./build-dev/fastnano_micro
-# 改加载、调度或服务时，直接构建应用
-ninja -C build-dev -j8 fastnano
-# 无权重测试，含草稿行数和回滚容量检查
-ninja -C build -j8
-ctest --test-dir build --output-on-failure
-# 实权重测试，双卡变体需要能看到设备 0 和 1
-for mode in plain packed mtp many cold pipe tp nccl hybrid elastic tp-elastic p2p-elastic append hybrid-append tp-append tp-short; do
-  ./build/test_runtime "$MODEL" "$mode" || break
-  if [ -x ./build/test_device ]; then
-    ./build/test_device "$MODEL" "$mode" || break
-  fi
-done
-```
-
-`fastnano_micro` 只构建所需的算子、分配检查和单卡测试程序，使用合成输入，无需加载模型。`FASTNANO_QUICK=ON` 将 Release 构建中 CUDA 文件的主机端优化降到 `-O0`，保留设备端优化。正式测速请用单独的默认 Release 构建和实际权重。
-
-`test_device` 和 `test_driver_guard` 仅在 Linux 上且 CMake 找到 CUDA::cupti 时生成。`elastic`、`tp-elastic`（NCCL）和 `p2p-elastic`（P2P）在大显存设备上用规划预算验证跨过 512 槽边界。对应的 `-small` 用例以每卡 22 GiB 规划预算验证部分驻留时的借还及跨槽重放。切换架构时使用 `-DFASTNANO_ARCH=...` 指定一个编译器支持的目标。
-
-`test_mapped` 用 CUDA 核函数跨多个注册区间读写主存。Linux 双节点机器上可另跑 `./build/test_mapped 2` 检查交错节点数，并用 `taskset -c 0 ./build/test_mapped 0` 检查仅允许一个 CPU 时使用默认策略，CPU 编号请换成进程可用的编号。
-
-`test_loader` 用合成权重检查连续读取、字段间隔、乱序、跨分片和错误类型。`test_kernels` 在单卡上检查图回放只复制有效前缀。`tp-short` 在双卡 P2P 下用 1088 个位置、1024 行分块比较直接执行与图回放的全部 logits。
-`hybrid-append` 使用单卡 24 GiB 规划预算和 128K 上下文上限。`tp-append` 使用双卡 P2P 和 512K 上限。二者只将前 128 个位置的 KV 常驻显存，使用最长 8195 token 的输入检查跨分块追加、取消、恢复及 logits 一致性。
-
-- [C++ 接口和源码导读](docs/development.md)
-- [授权与来源](NOTICE)
+代码来源及许可见 [NOTICE](NOTICE)。
