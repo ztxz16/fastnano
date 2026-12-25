@@ -1,9 +1,10 @@
 #pragma once
 #define FASTLLM_HUB_RAPIDJSON
-#include "launch_v1.h"
+#include <fastllm_runtime/hub/launch_v1.h>
+#undef FASTLLM_HUB_RAPIDJSON
 #include "shape.h"
 namespace fhlaunch {
-struct Nano {
+struct Nano : LaunchDefaults {
     static constexpr const char *name="fastnano", *method="mtp", *port="--port";
     static constexpr bool modelId=true;
     static constexpr int sm=architecture(FH_SM);

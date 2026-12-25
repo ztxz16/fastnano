@@ -12,7 +12,7 @@
 #include <ctime>
 #include <stdexcept>
 
-#include "fastllm_hub_v1.h"
+#include <fastllm_runtime/hub/fastllm_hub_v1.h>
 
 namespace fastnano {
 namespace {
@@ -673,7 +673,7 @@ struct Service {
             if(caps || s.starts_with("GET /metrics ")) {
                 const auto &cfg=opt.config;
                 fhv1::Profile profile{"fastnano",opt.name,cfg.maxTokens,cfg.batch,cfg.prefix,
-                                      false,true,false,cfg.mtp?"mtp":"none"};
+                                      false,true,false,cfg.mtp?"mtp":"none",vision != nullptr};
                 fhv1::Sample sample;
                 if(!caps) {
                     auto lanes=laneStats(model);
