@@ -566,7 +566,7 @@ class Engine {
             }
             if constexpr (count <= VerifyRows) SharedAndDown<Dim, count><<<rows / Warps, Threads, 0, s>>>(row, l);
         });
-        if (l.placement.total && !tp->nccl) tp->waitExperts(s);
+        if (l.placement.total && !tp->staged) tp->waitExperts(s);
         if (routed) blas.side.join(s);
         PrepareDown<false><<<dim3(Dim / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
         constexpr int size = (moe ? 2 : 1) * Hidden / Warps;
@@ -824,7 +824,7 @@ class Engine {
             if (trace && i) check(cudaMemcpyAsync(trace + (i-1) * Streams * Hidden, lastResidual,
                 Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
             const bool fill = l.backing && active < Experts;
-            const bool asyncExperts = decode && l.placement.total && !tp->nccl;
+            const bool asyncExperts = decode && l.placement.total && !tp->staged;
             int usable = Experts;
             if (fill) {
                 usable = caches[i].view.slots;
@@ -1104,7 +1104,7 @@ class Engine {
     // No cache mapping, host weight, hit counter or sequence state changes.
     void tuneDecode() {
         constexpr int rows = 4, routes = rows * Selected, misses = routes / 5;
-        if (!tp || tp->nccl || slots < routes || slots == Experts ||
+        if (!tp || tp->staged || slots < routes || slots == Experts ||
             std::min(4, int(sequences.size())) * (depth + 1) < rows ||
             size_t(chunk - rows) * Selected * ExpertDim * sizeof(BF) < routes / 2 * ExpertBytes) return;
         auto s = stream.handle;
@@ -1398,9 +1398,9 @@ public:
         // A user budget already includes a 1 GiB safety margin. Count
         // physical free space outside that budget towards graph headroom.
         const int graphs = ((1 << std::min(batch, MaxUniformDraftBatch)) - 1) * (depth + 1) * (attentionPlan(capacity) + 1);
-        const bool nccl = tp && tp->nccl;
+        const bool staged = tp && tp->staged;
         auto reserve = [&](bool peer) {
-            int mib = nccl ? 768 + 9 * graphs : peer ? 192 + 6 * graphs : 384 + 7 * graphs;
+            int mib = staged ? 768 + 9 * graphs : peer ? 192 + 6 * graphs : 384 + 7 * graphs;
 #ifndef FASTNANO_SM7X
             // The owner also captures a cuBLAS graph for each distinct
             // projection address and row bucket, independently of Decode.
@@ -1410,7 +1410,7 @@ public:
                     ++buckets;
                     if (n == chunk) break;
                 }
-                mib = std::max(1024, 512 + 5 * graphs) + 48 * buckets + (nccl ? 768 : 0);
+                mib = std::max(1024, 512 + 5 * graphs) + 48 * buckets + (staged ? 768 : 0);
             }
 #endif
             return size_t(std::max(1024, mib)) << 20;
@@ -1812,7 +1812,7 @@ public:
         out[5] = sequence().reused;
         out[6] = slots;
         out[7] = liveSpan != nullptr;
-        out[8] = tp ? (tp->nccl ? 2 : 1) : 0;
+        out[8] = tp ? (tp->hostLink ? 3 : tp->staged ? 2 : 1) : 0;
         if (second) {
             DeviceGuard guard(second->device);
             unsigned long long other[9];
@@ -1897,7 +1897,7 @@ public:
         ffn<ExpertDim>(l, s, batch, l.pairDown);
         DraftNorm<2><<<rows, 768, 0, s>>>(w, l, draft.norm);
         // A sharded head can use remote rows only over a direct peer link.
-        auto list = shortlist && (!tp || !tp->nccl) ? draft.candidates : nullptr;
+        auto list = shortlist && (!tp || !tp->staged) ? draft.candidates : nullptr;
         // Reuse the resident head codes to cover more vocabulary per byte.
         // Sampling still evaluates the original proposal distribution.
         bool fastDraft = list && !params && bounds.codes;
@@ -2242,7 +2242,7 @@ public:
         // Long graphs use capacity as their bound. Rolling KV needs the
         // actual prefix length to know whether every query has Top IDs.
         if (!longPrefix) return chunk <= Top;
-        return capacity <= SplitIndexRows || hot == capacity || !(blas.streamExperts() || (tp && !tp->nccl));
+        return capacity <= SplitIndexRows || hot == capacity || !(blas.streamExperts() || (tp && !tp->staged));
     }
 
     void execute(int rows, int end, bool last, int k = 0) {
@@ -2810,7 +2810,7 @@ public:
 #endif
             // Bind peer attention and both index layouts, including the
             // path for a fully resident layer. The probe never reads KV.
-            if (tp && !tp->nccl && chunk >= 512) {
+            if (tp && !tp->staged && chunk >= 512) {
                 for (auto l : sequence().layers) if (!l.state) {
                     l.backing = nullptr;
                     auto bind = [&](int rows, int end) {
@@ -2826,7 +2826,7 @@ public:
             }
             // Short appends can need rolling KV even when a full chunk
             // stages the whole cold prefix contiguously.
-            if (hot < capacity && (blas.streamExperts() || (tp && !tp->nccl))) {
+            if (hot < capacity && (blas.streamExperts() || (tp && !tp->staged))) {
                 bindStaging(w, sequence().layers.front(), hot, s);
             }
             // Bind the large projection and the P2P partition/emit kernels.

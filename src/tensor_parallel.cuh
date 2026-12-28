@@ -7,6 +7,8 @@
 #include <nccl.h>
 #endif
 #include "peer.cuh"
+#include <cstdio>
+#include <type_traits>
 #if FASTNANO_SM7X == 75
 #include "matrix.h"
 #endif
@@ -252,7 +254,9 @@ struct TensorParallel : PeerStream {
 #ifndef _WIN32
     ncclComm_t comm[2]{};
 #endif
-    bool nccl = false;
+    // Both NCCL and pinned staging use rank-local expert and vocabulary buffers.
+    bool staged = false, hostLink = false;
+    unsigned char *bridge = nullptr;
     // NCCL builds host tasks in ncclGroupEnd. When sealed, use persistent
     // two-rank transfers on a set of pre-captured staging sizes.
     cudaGraphExec_t links[2][32]{};
@@ -277,18 +281,26 @@ struct TensorParallel : PeerStream {
 
     TensorParallel(int device, int other, int backend) : PeerStream(other), main(device) {
         require(backend >= 0 && backend <= 2, "invalid tensor parallel backend");
-        int a = 0, b = 0;
-        if (backend != 2) {
-            check(cudaDeviceCanAccessPeer(&a, main, peer));
-            check(cudaDeviceCanAccessPeer(&b, peer, main));
-        }
 #ifdef _WIN32
         require(backend != 2, "NCCL is unavailable on Windows");
-        require(a && b, "Windows tensor parallelism requires bidirectional P2P access");
-#else
-        require(backend != 1 || (a && b), "P2P requires bidirectional access; use --tp-backend nccl");
 #endif
-        nccl = !(a && b);
+        if (backend == 2) {
+            staged = true;
+            return;
+        }
+        int a = 0, b = 0;
+        check(cudaDeviceCanAccessPeer(&a, main, peer));
+        check(cudaDeviceCanAccessPeer(&b, peer, main));
+        if (a && b && enable(main, peer) && enable(peer, main)) return;
+        require(backend != 1, "P2P requires bidirectional access; use --tp-backend auto");
+        staged = true;
+#ifdef _WIN32
+        hostLink = true;
+#else
+        // NCCL may try the same rejected mapping on a nominally connected pair.
+        hostLink = a && b;
+#endif
+        std::fprintf(stderr, "fastnano TP2 transport=%s\n", hostLink ? "pinned host memory" : "NCCL");
     }
     TensorParallel(const TensorParallel &) = delete;
     ~TensorParallel() {
@@ -315,26 +327,35 @@ struct TensorParallel : PeerStream {
         cudaSetDevice(previous);
     }
 
-    static void enable(int to) {
+    static bool enable(int from, int to) {
+        DeviceGuard guard(from);
         auto status = cudaDeviceEnablePeerAccess(to, 0);
-        if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-        else check(status);
+        if (status == cudaSuccess) return true;
+        if (status == cudaErrorPeerAccessAlreadyEnabled) {
+            cudaGetLastError();
+            return true;
+        }
+        if (status == cudaErrorPeerAccessUnsupported || status == cudaErrorTooManyPeers ||
+            status == cudaErrorInvalidDevice || status == cudaErrorNotSupported || status == cudaErrorNotPermitted) {
+            cudaGetLastError();
+            return false;
+        }
+        check(status);
+        return false;
     }
 
     void init(Checkpoint &ckpt, size_t budget, Storage &gpu) {
 #ifndef _WIN32
-        if (nccl) {
+        if (staged && !hostLink) {
             int ids[] = {main, peer};
             DeviceGuard restore(main);
             checkNccl(ncclCommInitAll(comm, 2, ids));
             check(cudaSetDevice(main));
         }
 #endif
-        if (!nccl) enable(peer);
         localCount = gpu.make<int>(1);
         check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
         DeviceGuard guard(peer);
-        if (!nccl) enable(main);
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, peer));
         require(prop.major >= 7, "TP peer requires SM70 or newer");
@@ -343,14 +364,14 @@ struct TensorParallel : PeerStream {
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
         head = ckpt.vocabShard(storage, 1);
-        if (nccl) peerCount = storage.make<int>(1);
+        if (staged) peerCount = storage.make<int>(1);
         work.numJobs = storage.make<int>(1);
 #if FASTNANO_SM7X == 75
         // The peer gets all GDP key rows and half of each FFN matrix.
         // Preserve the original path on other architectures and small peers.
         cudaDeviceProp owner{};
         check(cudaGetDeviceProperties(&owner, main));
-        if (!nccl && owner.major == 7 && owner.minor == 5 && prop.major == 7 && prop.minor == 5) {
+        if (!staged && owner.major == 7 && owner.minor == 5 && prop.major == 7 && prop.minor == 5) {
             size_t denseRows = 0;
             for (char c : Pattern) {
                 if (c == 'M') denseRows += Keys;
@@ -373,7 +394,7 @@ struct TensorParallel : PeerStream {
             work.corrections = reinterpret_cast<short *>(peerGemm.a);
         }
 #endif
-        if (!nccl) {
+        if (!staged) {
             transfers[1].initTransfer();
             resident[1].init();
             DeviceGuard ownerDevice(main);
@@ -393,14 +414,17 @@ struct TensorParallel : PeerStream {
         scratchRows = chunk;
         int routes = chunk * Selected;
         size_t plane = std::max(size_t(routes) * Latent, 4 * size_t(Vocab / 2) * sizeof(float) / sizeof(BF));
-        if (nccl) {
+        if (staged) {
             linkBytes = plane * sizeof(BF);
+            if constexpr (std::is_same_v<Alloc, Storage>) {
+                if (hostLink) bridge = static_cast<unsigned char *>(owner.host(linkBytes).Host());
+            }
             send[0] = owner.template make<BF>(plane);
             recv[0] = owner.template make<BF>(plane);
         }
         localJobs = owner.template make<Job>(maxJobs(routes));
         DeviceGuard guard(peer);
-        if (nccl) {
+        if (staged) {
             peerJobs = other.template make<Job>(maxJobs(routes));
             send[1] = other.template make<BF>(plane);
             recv[1] = other.template make<BF>(plane);
@@ -412,7 +436,7 @@ struct TensorParallel : PeerStream {
         work.expertUp = other.template make<BF>((compact && splitDense ? std::max(chunk, 1024) : chunk) * Selected * ExpertDim);
         // The peer produces either expert rows or vocabulary logits.
         // Both can write the return plane directly, including during capture.
-        work.expertDown = nccl ? send[1] : other.template make<BF>(routes * Latent);
+        work.expertDown = staged ? send[1] : other.template make<BF>(routes * Latent);
     }
 
     // Graphs cover power-of-two buckets starting at 4 KiB.
@@ -429,6 +453,32 @@ struct TensorParallel : PeerStream {
         size_t bytes;
     };
     void exchange(cudaStream_t s, std::initializer_list<Transfer> transfers, int from = 0) {
+        if (hostLink) {
+            // The sender cannot reuse the pinned plane until the receiver has
+            // consumed it. Both edges are stream dependencies, also in graphs.
+            size_t offset = 0;
+            {
+                DeviceGuard guard(from ? peer : main);
+                for (auto t : transfers) {
+                    require(t.bytes <= linkBytes - offset, "TP staging overflow");
+                    check(cudaMemcpyAsync(bridge + offset, t.src, t.bytes, cudaMemcpyDeviceToHost,
+                                          from ? stream : s));
+                    offset += t.bytes;
+                }
+            }
+            if (from) finish(s); else begin(s);
+            offset = 0;
+            {
+                DeviceGuard guard(from ? main : peer);
+                for (auto t : transfers) {
+                    check(cudaMemcpyAsync(t.dst, bridge + offset, t.bytes, cudaMemcpyHostToDevice,
+                                          from ? s : stream));
+                    offset += t.bytes;
+                }
+            }
+            if (from) begin(s); else finish(s);
+            return;
+        }
         if (!sealed()) return direct(s, transfers, from);
         size_t bytes = 0;
         int to = 1 - from;
@@ -456,7 +506,7 @@ struct TensorParallel : PeerStream {
     }
 
     void prepare(cudaStream_t s) {
-        if (!nccl) return;
+        if (!staged || hostLink) return;
         const int lastPower = linkPower(linkBytes);
         for (int power = MinLinkPower; power <= lastPower; ++power) {
             size_t n = std::min(linkBytes, size_t(1) << power);
@@ -506,7 +556,7 @@ struct TensorParallel : PeerStream {
         Work part = row;
         part.input = work.input;
         size_t bytes = size_t(n) * Hidden * sizeof(BF);
-        if (!nccl) {
+        if (!staged) {
             fork(s, [&] {
                 part.logits += Vocab / 2;
                 copy(part.input, row.input, bytes);
@@ -697,7 +747,7 @@ struct TensorParallel : PeerStream {
         const auto *records = Peer ? l.peerRecords : l.records;
         Work row = Peer ? work : w;
         if constexpr (Grouped) {
-            if (Peer && first && !nccl) {
+            if (Peer && first && !staged) {
                 copy(row.latent, w.latent, size_t(n) * Latent * sizeof(BF));
                 copy(row.order, w.order, size_t(n) * Selected * sizeof(int));
             }
@@ -710,14 +760,14 @@ struct TensorParallel : PeerStream {
                 row.sorted = w.sorted;
                 EmitJobs<<<1, Experts, 0, s>>>(row, phase, l.placement, Peer);
             } else {
-                PlaceJobs<<<1, Experts, 0, s>>>(row, l.placement, Peer, Peer && nccl ? peerJobs : w.jobs,
-                                              Peer && nccl ? peerCount : w.numJobs);
+                PlaceJobs<<<1, Experts, 0, s>>>(row, l.placement, Peer, Peer && staged ? peerJobs : w.jobs,
+                                              Peer && staged ? peerCount : w.numJobs);
             }
             if (Peer) l.records = l.peerRecords;
             tensorExperts<false>(row, l, n, jobs, s);
-            if (Peer && !nccl) ReturnExperts<<<dim3(1, jobs, TensorGroup), Latent / 8, 0, s>>>(row, w.expertDown);
+            if (Peer && !staged) ReturnExperts<<<dim3(1, jobs, TensorGroup), Latent / 8, 0, s>>>(row, w.expertDown);
         } else {
-            if (Peer && !nccl) {
+            if (Peer && !staged) {
                 PullRoutes<<<(n * (Latent / 8) + 127) / 128, 128, 0, s>>>(row, w, n);
                 row.expertDown = w.expertDown;
             }
@@ -727,7 +777,7 @@ struct TensorParallel : PeerStream {
 
     template <bool Grouped>
     void experts(Work w, Layer l, int n, int jobs, cudaStream_t s, bool firstTile = true) {
-        if (nccl) {
+        if (staged) {
             begin(s);
             Transfer inputs{w.latent, work.latent, size_t(n) * Latent * sizeof(BF)};
             if constexpr (Grouped) {

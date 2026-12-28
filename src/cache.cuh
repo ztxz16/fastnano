@@ -71,7 +71,7 @@ struct Cache {
 
     void fillRank(Layer l, dim3 grid, bool peer, cudaStream_t s, Expert *stage = nullptr) const {
         int *plan = peer ? transport->cachePlan : missing;
-        if (peer && !transport->nccl) {
+        if (peer && !transport->staged) {
             int words = 2 * view.slots + 1;
             PullTile<<<(words + 255) / 256, 256, 0, s>>>(plan, missing, words, words);
         }
@@ -85,7 +85,7 @@ struct Cache {
         // directly from the same portable, mapped host expert records.
         auto &tp = *transport;
         tp.begin(s);
-        if (tp.nccl)
+        if (tp.staged)
             tp.exchange(s, {{missing, tp.cachePlan, size_t(2 * view.slots + 1) * sizeof(int)}});
         fillRank(l, grid, false, s);
         {
@@ -145,7 +145,7 @@ struct Cache {
     bool canPipeline(const Layer &l, int n) const {
         // Borrowed slots can disappear between graph replays. Only
         // permanent slots count towards the single-pass guarantee.
-        if (!l.placement.total || transport->nccl) return false;
+        if (!l.placement.total || transport->staged) return false;
         if (!l.backing) return true;
         return hostRow && l.residentSlots >= Experts / 2 &&
                n * Selected >= 3 * Experts;

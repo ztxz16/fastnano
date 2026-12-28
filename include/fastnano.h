@@ -29,7 +29,7 @@ struct Prompt {
     int token = -1, reused = 0;
 };
 struct Stats {
-    uint64_t hits, misses, gpuBytes, hostBytes, slots, reused, baseSlots, elastic, backend;
+    uint64_t hits, misses, gpuBytes, hostBytes, slots, reused, baseSlots, elastic, backend; // 0 off, 1 P2P, 2 NCCL, 3 host
 };
 // Larger batches use ordinary decode or adaptive greedy verification.
 inline constexpr int MaxUniformDraftBatch = 4;

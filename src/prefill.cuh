@@ -542,7 +542,7 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             projectSpans(*batch, w.mix, Queries, w.update, Hidden, w.projected, temp, s, output);
         else output(n, w.mix, w.update);
     } else {
-        PeerStream *peer = tp && !tp->nccl ? tp : nullptr;
+        PeerStream *peer = tp && !tp->staged ? tp : nullptr;
         auto qkv = [&](int m, BF *in, BF *out) { blas.gemm(m, QKV, Hidden, l.project, in, out, Hidden, GDP); };
         if (blas.planning && blas.planBatch && n <= PrefillBatch::SmallRows) qkv(n, w.sharedUp, w.expertUp);
         if (batch && (batch->small || PrefillBatch::SeparateProjections))
