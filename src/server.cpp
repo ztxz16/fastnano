@@ -318,11 +318,15 @@ struct Service {
         return true;
     }
     bool configure(Client &c,const Json &j) {
+        auto neutral=[&](const char *key,double value) {
+            const auto &v=field(j,key);
+            return v.IsNull() || (v.IsNumber() && v.GetDouble()==value);
+        };
         if(!j.IsObject() || (!field(j,"model").IsNull() && !field(j,"model").IsString()) ||
            (!get(j,"model").empty() && get(j,"model")!=opt.name) ||
            integer(j,"n",1)!=1 || integer(j,"min_tokens",0)!=0 ||
-           real(j,"frequency_penalty",0)!=0 || real(j,"presence_penalty",0)!=0 ||
-           real(j,"repetition_penalty",1)!=1) return false;
+           !neutral("frequency_penalty",0) || !neutral("presence_penalty",0) ||
+           !neutral("repetition_penalty",1)) return false;
         if(auto fmt=get(field(j,"response_format"),"type");!fmt.empty() && fmt!="text") return false;
         c.stream=flag(j,"stream"); c.parallel=flag(j,"parallel_tool_calls",true);
         c.sample={real(j,"temperature",opt.sampling.temperature),integer(j,"top_k",opt.sampling.topK),
